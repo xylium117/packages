@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/order-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Price-time and pro-rata priority laws, non-crossed book invariants, self-trade prevention, lot and tick size alignment, auction collar bands, and circuit halts."
+license = "MIT OR Apache-2.0"
+keywords = ["orderbook", "matching", "stp", "collar", "circuit-breaker", "exchange"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+NonCrossedBook = "forall t: BestBid(t) < BestAsk(t)"
+PositiveBookPrices = "forall t: BestBid(t) > 0 && BestAsk(t) > 0"
+AuctionCollarUpper = "forall t: OrderPrice(t) * 10000 <= ReferencePrice(t) * (10000 + CollarBandBps(t))"
+AuctionCollarLower = "forall t: OrderPrice(t) * 10000 >= ReferencePrice(t) * (10000 - CollarBandBps(t))"
+TickSizeAligned = "forall t: OrderPrice(t) % TickSize(t) == 0"
+LotSizeAligned = "forall t: OrderQty(t) > 0 && OrderQty(t) % LotSize(t) == 0"
+CircuitStateBinary = "forall t: CircuitHalted(t) == 0 || CircuitHalted(t) == 1"
+SelfTradeInvariant = "forall t: SelfTradePrevented(t) == 1"

@@ -1,0 +1,40 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/patricia-trie`.
+
+use src::lib
+
+test pruned_invalid_trie_counts {
+  // Removing more nodes than keys violates NodesCoverKeys -> commit pruned, revert survives
+  trie_commit_insert(2, 2)
+  trie_commit_prune(1)
+  assert TrieNodeCount(2) == 2
+
+  // Negative key count violates NonNegativeKeys -> commit pruned, revert survives
+  trie_commit_insert(-3, 0)
+  assert TrieKeyCount(3) == 2
+}
+
+test adversarial_tampered_prefix_proof_rejection {
+  let t = trie_put(trie_put(trie_new(), "alice", 11), "bob", 22)
+  let p = trie_prove_prefix(t, "alice")
+  assert trie_verify_prefix_proof(p, t.root_hash)
+
+  // Tamper with claimed value
+  let bad_val = TriePrefixProof {
+    key: p.key,
+    nibbles: p.nibbles,
+    included: true,
+    val: 999,
+    steps: p.steps,
+    root_hash: p.root_hash,
+  }
+  assert !trie_verify_prefix_proof(bad_val, t.root_hash)
+
+  // Wrong expected root
+  assert !trie_verify_prefix_proof(p, "0xbadroot")
+
+  // Empty trie non-inclusion proof verified against wrong root must fail
+  let empty_t = trie_new()
+  let p_empty = trie_prove_prefix(empty_t, "x")
+  assert trie_verify_prefix_proof(p_empty, empty_t.root_hash)
+  assert !trie_verify_prefix_proof(p_empty, t.root_hash)
+}

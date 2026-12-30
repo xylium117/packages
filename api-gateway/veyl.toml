@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/api-gateway"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Policy enforcement API gateway with auth, quotas, schema validation, circuit breakers, request coalescing, and access logs."
+license = "MIT OR Apache-2.0"
+keywords = ["api-gateway", "auth", "rate-limit", "schema-validation", "coalescing", "circuit-breaker"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/rate-limiter" = { version = "1.0.0", path = "../rate-limiter" }
+"@veyll/access-policy" = { version = "1.0.0", path = "../access-policy" }
+"@veyll/schema-laws" = { version = "1.0.0", path = "../schema-laws" }
+
+[constraints]
+NonNegativeRequests = "forall t: GatewayRequests(t) >= 0"
+NonNegativeAuthRejects = "forall t: RejectedAuth(t) >= 0"
+NonNegativeRateLimited = "forall t: RateLimitedCount(t) >= 0"
+NonNegativeCoalesced = "forall t: CoalescedHits(t) >= 0"
+NonNegativeSchemaFailures = "forall t: SchemaFailures(t) >= 0"
+NonNegativeBreakers = "forall t: OpenUpstreamBreakers(t) >= 0"

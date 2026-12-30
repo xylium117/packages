@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/climate-box"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-layer atmosphere/ocean/carbon energy-balance box model with radiative forcing, ice-albedo feedbacks, and symplectic energy-drift bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["climate", "energy-balance", "radiative-forcing", "albedo", "carbon-cycle", "symplectic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/energy-laws" = { version = "1.0.0", path = "../energy-laws" }
+"@veyll/symplectic" = { version = "1.0.0", path = "../symplectic" }
+"@veyll/unit-bounds" = { version = "1.0.0", path = "../unit-bounds" }
+
+[constraints]
+YearNonNeg = "forall t: SimYear(t) >= 0"
+TempSurfacePhysical = "forall t: TempSurfaceMilliK(t) >= 150000 && TempSurfaceMilliK(t) <= 450000"
+TempDeepPhysical = "forall t: TempDeepMilliK(t) >= 200000 && TempDeepMilliK(t) <= 400000"
+DriftWithinBound = "forall t: EnergyDriftMicro(t) >= 0 && EnergyDriftMicro(t) <= EnergyDriftTolMicro(t)"
+AlbedoPhysical = "forall t: AlbedoBps(t) >= 0 && AlbedoBps(t) <= 10000"

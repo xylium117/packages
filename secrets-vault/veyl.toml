@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/secrets-vault"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Dynamic secrets leasing, versioned KV, seal/unseal shamir policies, lease revocation cascades, and access audit."
+license = "MIT OR Apache-2.0"
+keywords = ["secrets", "vault", "shamir", "leasing", "kv", "revocation", "audit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/key-rotation" = { version = "1.0.0", path = "../key-rotation" }
+"@veyll/lease-timer" = { version = "1.0.0", path = "../lease-timer" }
+"@veyll/audit-trail" = { version = "1.0.0", path = "../audit-trail" }
+
+[constraints]
+ValidSealFlag = "forall t: SealedState(t) >= 0 && SealedState(t) <= 1"
+NonNegativeActiveLeases = "forall t: ActiveLeases(t) >= 0"
+NoLeasesWhileSealed = "forall t: !(SealedState(t) == 1 && ActiveLeases(t) > 0)"
+AuditCoversLeases = "forall t: AuditEvents(t) >= ActiveLeases(t)"

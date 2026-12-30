@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/stream-join"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Temporal window inner, left, outer, and ASOF joins with late-event buffering, watermark eviction, and deterministic tie-breaking."
+license = "MIT OR Apache-2.0"
+keywords = ["stream-join", "temporal-join", "asof-join", "outer-join", "watermark", "streaming"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+LeftBufNonNegative = "forall t: LeftBuffered(t) >= 0"
+RightBufNonNegative = "forall t: RightBuffered(t) >= 0"
+MatchedNonNegative = "forall t: MatchedPairs(t) >= 0"
+OuterNonNegative = "forall t: OuterUnmatched(t) >= 0"

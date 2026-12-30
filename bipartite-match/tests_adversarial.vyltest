@@ -1,0 +1,49 @@
+use src::lib
+
+fn build_hall_violating_graph() : BipartiteGraph {
+  let g = new_bipartite_graph(4, 3)
+  let g = add_bipartite_edge(g, 0, 0)
+  let g = add_bipartite_edge(g, 1, 0)
+  let g = add_bipartite_edge(g, 2, 0)
+  let g = add_bipartite_edge(g, 3, 1)
+  let g = add_bipartite_edge(g, 3, 2)
+  return g
+}
+
+test pruned_negative_matching_branch {
+  record_matching_step(-2)
+  assert MatchCardinality(1) == 0
+}
+
+test adversarial_empty_and_hall_violating_graphs {
+  let empty_g = new_bipartite_graph(3, 3)
+  let empty_res = hopcroft_karp(empty_g)
+  assert empty_res.cardinality == 0
+
+  let hall_g = build_hall_violating_graph()
+  let hall_res = hopcroft_karp(hall_g)
+  assert hall_res.cardinality == 2
+}
+
+test adversarial_rectangular_hungarian {
+  let cost = [
+    [10.0, 2.0],
+    [1.0, 9.0],
+    [5.0, 4.0],
+    [8.0, 7.0],
+  ]
+  let res = hungarian_min_cost(cost)
+  assert abs(res.total_cost - 3.0) < 0.0000000010
+  assert res.row_to_col[1] == 0
+  assert res.row_to_col[0] == 1
+}
+
+test adversarial_negative_weight_matroid_intersection {
+  let edges = [
+    MatroidEdge { id: 10, left_part: 0, right_part: 0, weight: 5.0 },
+    MatroidEdge { id: 11, left_part: 1, right_part: 1, weight: -3.0 },
+  ]
+  let res = weighted_partition_matroid_intersection(edges, [1, 1], [1, 1])
+  assert res.cardinality == 1
+  assert abs(res.total_weight - 5.0) < 0.0000000010
+}

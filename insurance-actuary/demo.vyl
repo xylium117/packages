@@ -1,0 +1,32 @@
+/// Runnable example for `@veyll/insurance-actuary`.
+
+use src::lib
+
+fn main() : Int {
+  let b0 = book_new()
+  let b1 = match underwrite_policy(b0, 101, 1, LineOfBusiness::Property, 500000, 10000, 8000, 11000, 202601, 202612) {
+    Option::Some(b) => b,
+    Option::None => b0
+  }
+  let b2 = match add_treaty(b1, 1, 2000, 100000, 300000) {
+    Option::Some(b) => b,
+    Option::None => b1
+  }
+  let b3 = match adjudicate_claim(b2, 5001, 101, 202605, 1, 200000) {
+    Option::Some(b) => b,
+    Option::None => b2
+  }
+  let tri = [
+  [1000, 1500, 1650],
+  [1200, 1800],
+  [1400]
+  ]
+  let b4 = match set_triangle_data(b3, tri, [3000, 3500, 4000], [6500, 6500, 6500]) {
+    Option::Some(b) => b,
+    Option::None => b3
+  }
+  let rows = run_reserve_valuation(b4)
+  assert len(rows) == 3
+  assert b4.total_paid_claims > 0
+  return 0
+}

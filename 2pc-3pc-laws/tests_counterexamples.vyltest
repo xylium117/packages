@@ -1,0 +1,66 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/2pc-3pc-laws`.
+
+use std::io
+use src::lib
+
+// Adversarial branch: partial commit (2 commit, 1 abort) must be PRUNED by AllCommitOrAllAbort.
+branch adversarial_partial_commit() {
+  commit ~> CommitCount(t + 1) = 2
+  commit ~> AbortCount(t + 1) = 1
+  revert ~> CommitCount(t + 1) = CommitCount(t)
+  revert ~> AbortCount(t + 1) = AbortCount(t)
+}
+
+// Adversarial branch: commit without durable votes must be PRUNED by DurableVotePrecondition.
+branch adversarial_commit_without_votes() {
+  commit ~> DurableYesVotes(t + 1) = 1
+  commit ~> DurableNoVotes(t + 1) = 1
+  revert ~> DurableYesVotes(t + 1) = DurableYesVotes(t)
+  revert ~> DurableNoVotes(t + 1) = DurableNoVotes(t)
+}
+
+// Adversarial branch: unresolved orphan tx must be PRUNED by OrphanTxResolved.
+branch adversarial_orphan_unresolved() {
+  commit ~> OrphanTxUnresolved(t + 1) = 1
+  revert ~> OrphanTxUnresolved(t + 1) = OrphanTxUnresolved(t)
+}
+
+test pruned_adversarial_2pc_3pc_branches {
+  adversarial_partial_commit()
+  assert CommitCount(1) == 3
+  assert AbortCount(1) == 0
+  adversarial_commit_without_votes()
+  assert DurableYesVotes(2) == 3
+  adversarial_orphan_unresolved()
+  assert OrphanTxUnresolved(3) == 0
+}
+
+test counterexamples_protocol_violations {
+  let split_cohort = TwoPcCohort {
+    participants: 3,
+    yes_votes: 3,
+    no_votes: 0,
+    committed: 2,
+    aborted: 1,
+    wal_flushed: true,
+  }
+  assert !twopc_atomicity_valid(split_cohort)
+
+  let unflushed = TwoPcCohort {
+    participants: 3,
+    yes_votes: 3,
+    no_votes: 0,
+    committed: 3,
+    aborted: 0,
+    wal_flushed: false,
+  }
+  assert !twopc_durable_precondition_valid(unflushed)
+
+  assert !threepc_can_transition(ThreePcPhase::CanCommit, ThreePcPhase::DoCommit)
+  assert !threepc_can_transition(ThreePcPhase::Aborted, ThreePcPhase::DoCommit)
+
+  let empty_wal = effect_log_new()
+  assert !coordinator_failover_safe(1, 2, empty_wal, "tx-99", 1)
+  assert !coordinator_failover_safe(2, 2, empty_wal, "tx-99", 1)
+  assert !orphan_resolution_valid(false, ThreePcPhase::DoCommit)
+}

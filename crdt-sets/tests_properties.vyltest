@@ -1,0 +1,106 @@
+/// Property-based, semilattice & delta-state tests (● VERIFIED) for `@veyll/crdt-sets`.
+
+use src::lib
+
+test property_gcounter_and_pncounter_semilattice {
+  let a0 = gcounter_inc(gcounter_new(), "r1", 3)
+  let b0 = gcounter_inc(gcounter_new(), "r2", 5)
+  let c0 = gcounter_inc(gcounter_inc(gcounter_new(), "r1", 7), "r3", 2)
+
+  // Commutativity: merge(a, b) == merge(b, a)
+  let ab = gcounter_merge(a0, b0)
+  let ba = gcounter_merge(b0, a0)
+  assert gcounter_value(ab) == 8
+  assert gcounter_value(ab) == gcounter_value(ba)
+
+  // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
+  let ab_c = gcounter_merge(ab, c0)
+  let a_bc = gcounter_merge(a0, gcounter_merge(b0, c0))
+  assert gcounter_value(ab_c) == 14
+  assert gcounter_value(ab_c) == gcounter_value(a_bc)
+
+  // Idempotence: merge(x, x) == x
+  assert gcounter_value(gcounter_merge(ab_c, ab_c)) == 14
+
+  // Delta-state equivalence
+  let d = gcounter_delta(a0, ab_c)
+  assert gcounter_value(gcounter_apply_delta(a0, d)) == 14
+
+  // PNCounter
+  let p1 = pncounter_dec(pncounter_inc(pncounter_new(), "r1", 10), "r1", 4)
+  let p2 = pncounter_dec(pncounter_inc(pncounter_new(), "r2", 3), "r2", 8)
+  let pm = pncounter_merge(p1, p2)
+  assert pncounter_value(pm) == 1
+  assert pncounter_value(pncounter_merge(p2, p1)) == 1
+}
+
+test property_gset_twopset_and_lwwset {
+  let g1 = gset_add(gset_add(gset_new(), "apple"), "banana")
+  let g2 = gset_add(gset_add(gset_new(), "banana"), "cherry")
+  let gm = gset_merge(g1, g2)
+  assert gset_elements(gm).len() == 3
+  assert gset_contains(gm, "cherry")
+
+  // 2PSet: remove is permanent
+  let t1 = twopset_remove(twopset_add(twopset_new(), "x"), "x")
+  let t2 = twopset_add(twopset_new(), "x")
+  let tm = twopset_merge(t1, t2)
+  assert !twopset_contains(tm, "x")
+  assert twopset_elements(tm).len() == 0
+
+  // LWWElementSet with add-bias at equal timestamps
+  let l1 = lwwset_add(lwwset_new(true), "k", 10)
+  let l2 = lwwset_remove(lwwset_new(true), "k", 10)
+  let lm = lwwset_merge(l1, l2)
+  assert lwwset_contains(lm, "k")
+  let lm2 = lwwset_remove(lm, "k", 11)
+  assert !lwwset_contains(lm2, "k")
+}
+
+test property_causal_context_compression {
+  let cc = cc_new()
+  // Insert out-of-order dots 1, 3, then 2 -> should compress into compact_vv["r1"] == 3 with empty dot_cloud
+  let cc = cc_insert(cc, Dot { replica: "r1", seq: 1 })
+  let cc = cc_insert(cc, Dot { replica: "r1", seq: 3 })
+  assert cc.dot_cloud.len() == 1
+  let cc = cc_insert(cc, Dot { replica: "r1", seq: 2 })
+  assert cc.dot_cloud.len() == 0
+  assert cc_max_seq(cc, "r1") == 3
+  assert cc_contains(cc, Dot { replica: "r1", seq: 2 })
+}
+
+test property_orset_and_aworset_add_wins_and_deltas {
+  // Concurrent add & remove on ORSet -> add wins
+  let base = aworset_add(aworset_new(), "r1", "item")
+  let rem_branch = aworset_remove(base, "item")
+  let add_branch = aworset_add(base, "r2", "item")
+
+  let m12 = aworset_merge(rem_branch, add_branch)
+  let m21 = aworset_merge(add_branch, rem_branch)
+  assert aworset_contains(m12, "item")
+  assert aworset_contains(m21, "item")
+  assert aworset_elements(m12).len() == 1
+
+  // Delta-state add and remove
+  let d_add = aworset_delta_add(aworset_new(), "r1", "alpha")
+  let s1 = aworset_apply_delta(aworset_new(), d_add)
+  assert aworset_contains(s1, "alpha")
+  let d_rem = aworset_delta_remove(s1, "alpha")
+  let s2 = aworset_apply_delta(s1, d_rem)
+  assert !aworset_contains(s2, "alpha")
+
+  // ORSet concurrent add & remove
+  let o0 = orset_add(orset_new(), "r1", "z")
+  let o_rem = orset_remove(o0, "z")
+  let o_add = orset_add(o0, "r2", "z")
+  let om = orset_merge(o_rem, o_add)
+  assert orset_contains(om, "z")
+}
+
+test witness_reversible_crdt_strand {
+  record_dot(2, 0)
+  bump_clock(5)
+  assert ActiveDots(1) == 2
+  assert CausalVersion(1) == 2
+  assert MergeClock(2) == 5
+}

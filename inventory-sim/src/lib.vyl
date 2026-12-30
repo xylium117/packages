@@ -1,0 +1,320 @@
+/// `@veyll/inventory-sim` — Multi-Echelon Supply-Chain & Bullwhip Simulator (Weave).
+
+use std::math
+use std::collections
+use std::stats
+
+state SimDay(t) : Int = 0
+state TotalOnHand(t) : Int = 0
+state TotalInTransit(t) : Int = 0
+state CumulativeBackorders(t) : Int = 0
+state FillRateBps(t) : Int = 10000
+state BullwhipRatioMilli(t) : Int = 1000
+
+constraint DayNonNeg {
+  forall t: SimDay(t) >= 0
+}
+
+constraint OnHandNonNeg {
+  forall t: TotalOnHand(t) >= 0
+}
+
+constraint InTransitNonNeg {
+  forall t: TotalInTransit(t) >= 0
+}
+
+constraint BackordersNonNeg {
+  forall t: CumulativeBackorders(t) >= 0
+}
+
+constraint FillRateBounded {
+  forall t: FillRateBps(t) >= 0 && FillRateBps(t) <= 10000
+}
+
+constraint BullwhipPositive {
+  forall t: BullwhipRatioMilli(t) >= 0
+}
+
+branch record_inventory_step(
+days: Int,
+on_hand: Int,
+in_transit: Int,
+backorders: Int,
+fill_bps: Int,
+bullwhip_milli: Int
+) {
+  commit ~> SimDay(t + 1) = SimDay(t) + days
+  commit ~> TotalOnHand(t + 1) = on_hand
+  commit ~> TotalInTransit(t + 1) = in_transit
+  commit ~> CumulativeBackorders(t + 1) = backorders
+  commit ~> FillRateBps(t + 1) = fill_bps
+  commit ~> BullwhipRatioMilli(t + 1) = bullwhip_milli
+  revert ~> SimDay(t + 1) = SimDay(t)
+  revert ~> TotalOnHand(t + 1) = TotalOnHand(t)
+  revert ~> TotalInTransit(t + 1) = TotalInTransit(t)
+  revert ~> CumulativeBackorders(t + 1) = CumulativeBackorders(t)
+  revert ~> FillRateBps(t + 1) = FillRateBps(t)
+  revert ~> BullwhipRatioMilli(t + 1) = BullwhipRatioMilli(t)
+}
+
+pub enum PolicyKind {
+  SQ,
+  RS,
+}
+
+pub struct EchelonPolicy {
+  kind: PolicyKind,
+  reorder_point_s: Int,
+  order_qty_q: Int,
+  review_period_r: Int,
+  order_up_to_s: Int,
+  base_lead_days: Int,
+  lead_jitter_days: Int,
+}
+
+pub struct PipelineOrder {
+  qty: Int,
+  eta_day: Int,
+}
+
+pub struct EchelonState {
+  name: String,
+  day: Int,
+  on_hand: Int,
+  backorder: Int,
+  pipeline: List<PipelineOrder>,
+  total_demand: Int,
+  total_fulfilled: Int,
+  stockout_days: Int,
+  last_order_qty: Int,
+}
+
+pub struct ChainStepResult {
+  echelons: List<EchelonState>,
+  rng_state: Int,
+  total_on_hand: Int,
+  total_in_transit: Int,
+  total_backorders: Int,
+}
+
+pub struct MonteCarloSummary {
+  trials: Int,
+  mean_fill_rate: Float,
+  stockout_prob: Float,
+  bullwhip_ratio: Float,
+}
+
+pub fn lcg_next(seed: Int) : Int {
+  let raw = (seed * 1103515245 + 12345) % 2147483647
+  if raw < 0 {
+    return -raw
+  }
+  return raw
+}
+
+pub fn sample_bounded_int(seed: Int, low: Int, high: Int) : List<Int> {
+  let next_seed = lcg_next(seed)
+  if high <= low {
+    return [low, next_seed]
+  }
+  let span = high - low + 1
+  let val = low + (next_seed % span)
+  return [val, next_seed]
+}
+
+pub fn pipeline_qty(pipeline: List<PipelineOrder>) : Int {
+  let sum = 0
+  let i = 0
+  while i < pipeline.len() {
+    let sum = sum + pipeline[i].qty
+    let i = i + 1
+  }
+  return sum
+}
+
+pub fn step_echelon(
+st: EchelonState,
+pol: EchelonPolicy,
+demand: Int,
+rng_seed: Int
+) : List<EchelonState> {
+  // Returns single-element list? Better: return EchelonState; caller advances rng separately.
+  let next_day = st.day + 1
+  let arrived = 0
+  let remaining_pipe : List<PipelineOrder> = []
+  let i = 0
+  while i < st.pipeline.len() {
+    let ord = st.pipeline[i]
+    if ord.eta_day <= next_day {
+      let arrived = arrived + ord.qty
+    } else {
+      let remaining_pipe = push(remaining_pipe, ord)
+    }
+    let i = i + 1
+  }
+
+  let available = st.on_hand + arrived
+  let need = st.backorder + (if demand > 0 { demand } else { 0 })
+  let fulfilled = if available >= need { need } else { available }
+  let new_on_hand = available - fulfilled
+  let new_backorder = need - fulfilled
+  let stocked_out = if new_backorder > 0 { 1 } else { 0 }
+
+  let in_transit = pipeline_qty(remaining_pipe)
+  let inv_pos = new_on_hand + in_transit - new_backorder
+
+  let order_qty = match pol.kind {
+    PolicyKind::SQ => {
+      if inv_pos <= pol.reorder_point_s { pol.order_qty_q } else { 0 }
+    }
+    PolicyKind::RS => {
+      let r_per = if pol.review_period_r <= 0 { 1 } else { pol.review_period_r }
+      if next_day % r_per == 0 && inv_pos < pol.order_up_to_s {
+        pol.order_up_to_s - inv_pos
+      } else {
+        0
+      }
+    }
+  }
+
+  let next_pipe = remaining_pipe
+  if order_qty > 0 {
+    let lt_res = sample_bounded_int(rng_seed, 0, pol.lead_jitter_days)
+    let lt = pol.base_lead_days + lt_res[0]
+    let next_pipe = push(next_pipe, PipelineOrder {
+      qty: order_qty,
+      eta_day: next_day + lt,
+    })
+  }
+
+  let next_st = EchelonState {
+    name: st.name,
+    day: next_day,
+    on_hand: new_on_hand,
+    backorder: new_backorder,
+    pipeline: next_pipe,
+    total_demand: st.total_demand + (if demand > 0 { demand } else { 0 }),
+    total_fulfilled: st.total_fulfilled + fulfilled,
+    stockout_days: st.stockout_days + stocked_out,
+    last_order_qty: order_qty,
+  }
+  return [next_st]
+}
+
+pub fn step_multi_echelon(
+echelons: List<EchelonState>,
+policies: List<EchelonPolicy>,
+end_demand: Int,
+rng_seed: Int
+) : ChainStepResult {
+  let n = echelons.len()
+  let next_list : List<EchelonState> = []
+  let curr_demand = end_demand
+  let seed = rng_seed
+  let sum_oh = 0
+  let sum_it = 0
+  let sum_bo = 0
+  let i = 0
+  while i < n {
+    let seed = lcg_next(seed + i * 7919)
+    let res = step_echelon(echelons[i], policies[i], curr_demand, seed)
+    let updated = res[0]
+    let next_list = push(next_list, updated)
+    let curr_demand = updated.last_order_qty
+    let sum_oh = sum_oh + updated.on_hand
+    let sum_it = sum_it + pipeline_qty(updated.pipeline)
+    let sum_bo = sum_bo + updated.backorder
+    let i = i + 1
+  }
+  return ChainStepResult {
+    echelons: next_list,
+    rng_state: seed,
+    total_on_hand: sum_oh,
+    total_in_transit: sum_it,
+    total_backorders: sum_bo,
+  }
+}
+
+pub fn sample_variance(xs: List<Float>) : Float {
+  let n = xs.len()
+  if n <= 1 {
+    return 0.0
+  }
+  let sum = 0.0
+  let i = 0
+  while i < n {
+    let sum = sum + xs[i]
+    let i = i + 1
+  }
+  let mean = sum / int_to_float(n)
+  let sq = 0.0
+  let j = 0
+  while j < n {
+    let d = xs[j] - mean
+    let sq = sq + d * d
+    let j = j + 1
+  }
+  return sq / int_to_float(n - 1)
+}
+
+pub fn compute_bullwhip_ratio(upstream_orders: List<Float>, end_demands: List<Float>) : Float {
+  let v_up = sample_variance(upstream_orders)
+  let v_down = sample_variance(end_demands)
+  if v_down <= 0.000001 {
+    return 1.0
+  }
+  return v_up / v_down
+}
+
+pub fn run_monte_carlo_stockout_sim(
+initial_echelons: List<EchelonState>,
+policies: List<EchelonPolicy>,
+days: Int,
+trials: Int,
+base_demand: Int,
+demand_jitter: Int,
+seed_init: Int
+) : MonteCarloSummary {
+  let seed = seed_init
+  let fill_sum = 0.0
+  let stockout_trials = 0
+  let bullwhip_sum = 0.0
+  let tr = 0
+  while tr < trials {
+    let curr = initial_echelons
+    let demands_f : List<Float> = []
+    let orders_f : List<Float> = []
+    let d = 0
+    while d < days {
+      let samp = sample_bounded_int(seed, base_demand - demand_jitter, base_demand + demand_jitter)
+      let dem = samp[0]
+      let seed = samp[1]
+      let step_res = step_multi_echelon(curr, policies, dem, seed)
+      let curr = step_res.echelons
+      let seed = step_res.rng_state
+      let demands_f = push(demands_f, int_to_float(dem))
+      let last_idx = curr.len() - 1
+      let orders_f = push(orders_f, int_to_float(curr[last_idx].last_order_qty))
+      let d = d + 1
+    }
+    let retailer = curr[0]
+    let fill = if retailer.total_demand > 0 {
+      int_to_float(retailer.total_fulfilled) / int_to_float(retailer.total_demand)
+    } else {
+      1.0
+    }
+    let fill_sum = fill_sum + fill
+    if retailer.stockout_days > 0 {
+      let stockout_trials = stockout_trials + 1
+    }
+    let bullwhip_sum = bullwhip_sum + compute_bullwhip_ratio(orders_f, demands_f)
+    let tr = tr + 1
+  }
+  let t_f = if trials > 0 { int_to_float(trials) } else { 1.0 }
+  return MonteCarloSummary {
+    trials: trials,
+    mean_fill_rate: fill_sum / t_f,
+    stockout_prob: int_to_float(stockout_trials) / t_f,
+    bullwhip_ratio: bullwhip_sum / t_f,
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/fft-radix2"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Mixed-radix FFT, real FFT, DCT, STFT, window functions, and overlap-add convolution engine"
+license = "MIT OR Apache-2.0"
+keywords = ["fft", "rfft", "dct", "stft", "window", "convolution", "dsp"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+TransformsNonNeg = "forall t: FftTransforms(t) >= 0"
+FftSizeNonNeg = "forall t: LastFftSize(t) >= 0"
+EnergyValidFlag = "forall t: ParsevalValid(t) >= 0"

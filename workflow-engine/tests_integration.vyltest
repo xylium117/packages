@@ -1,0 +1,50 @@
+/// Integration tests for `@veyll/workflow-engine`.
+
+use src::lib
+
+test saga_forward_execution_and_reverse_compensation {
+  let wf = new_workflow("wf-1")
+  let wf = add_saga_step(wf, "s1", "Debit", "Credit", [])
+  let wf = add_saga_step(wf, "s2", "BookFlight", "CancelFlight", ["s1"])
+
+  start_workflow()
+  let wf = execute_next_step(wf, 10)
+  record_step_exec()
+  let wf = execute_next_step(wf, 20)
+  record_step_exec()
+
+  assert len(wf.compensation_stack) == 2
+
+  begin_compensation()
+  let wf = trigger_compensation(wf, "payment-declined", 30)
+  record_compensation()
+  record_compensation()
+  fail_workflow()
+
+  assert wf.phase == "compensated"
+  assert wf.steps[0].status == "compensated"
+  assert wf.steps[1].status == "compensated"
+  assert(replay_history_deterministic(wf.history))
+}
+
+test durable_timers_and_external_signals {
+  let wf = new_workflow("wf-timers")
+  start_workflow()
+  let wf = register_timer(wf, "t1", 1000, 100)
+  arm_timer()
+
+  let wf = poll_due_timers(wf, 500)
+  assert(!wf.timers[0].fired)
+
+  let wf = poll_due_timers(wf, 1000)
+  fire_timer()
+  assert(wf.timers[0].fired)
+
+  let wf = send_signal(wf, "approval", "approved-by-ops", 1100)
+  enqueue_signal()
+  let sig = consume_signal_by_name(wf, "approval")
+  consume_signal()
+  let sig_val = match sig { Option::Some(v) => v, Option::None => "" }
+  assert sig_val == "approved-by-ops"
+  complete_workflow()
+}

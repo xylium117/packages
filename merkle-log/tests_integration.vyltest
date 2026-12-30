@@ -1,0 +1,116 @@
+/// Integration & Replay Verification Suite (● VERIFIED) for `@veyll/merkle-log`.
+
+use src::lib
+
+fn unwrap_log(opt: Option<TransparencyLog>, fallback: TransparencyLog) : TransparencyLog {
+  return match opt {
+    Option::Some(l) => l,
+    Option::None => fallback,
+  }
+}
+
+fn check_inclusion_across_sizes() : Bool {
+  let l0 = tlog_new("tlog.veyll.dev")
+  let l1_opt = tlog_append(l0, "e0", 10, "s", "sk")
+  if l1_opt.is_none() { return false }
+  let l1 = unwrap_log(l1_opt, l0)
+  let l2_opt = tlog_append(l1, "e1", 20, "s", "sk")
+  if l2_opt.is_none() { return false }
+  let l2 = unwrap_log(l2_opt, l1)
+  let l3_opt = tlog_append(l2, "e2", 30, "s", "sk")
+  if l3_opt.is_none() { return false }
+  let l3 = unwrap_log(l3_opt, l2)
+  let l4_opt = tlog_append(l3, "e3", 40, "s", "sk")
+  if l4_opt.is_none() { return false }
+  let l4 = unwrap_log(l4_opt, l3)
+  let l5_opt = tlog_append(l4, "e4", 50, "s", "sk")
+  if l5_opt.is_none() { return false }
+  let log = unwrap_log(l5_opt, l4)
+
+  let sth_opt = tlog_latest_sth(log)
+  let p0_opt = tlog_prove_inclusion(log, 0)
+  let p3_opt = tlog_prove_inclusion(log, 3)
+  let p4_opt = tlog_prove_inclusion(log, 4)
+  if sth_opt.is_none() || p0_opt.is_none() || p3_opt.is_none() || p4_opt.is_none() { return false }
+
+  let root = match sth_opt {
+    Option::Some(s) => s.head.root_hash,
+    Option::None => "",
+  }
+  let sth_ok = match sth_opt {
+    Option::Some(s) => verify_sth(s, "sk"),
+    Option::None => false,
+  }
+  let ok0 = match p0_opt { Option::Some(p) => tlog_verify_inclusion(root, "e0", p), Option::None => false }
+  let ok3 = match p3_opt { Option::Some(p) => tlog_verify_inclusion(root, "e3", p), Option::None => false }
+  let ok4 = match p4_opt { Option::Some(p) => tlog_verify_inclusion(root, "e4", p), Option::None => false }
+  return sth_ok && ok0 && ok3 && ok4
+}
+
+fn check_consistency_proofs_1_to_5() : Bool {
+  let l0 = tlog_new("tlog.veyll.dev")
+  let l1_opt = tlog_append(l0, "a", 1, "s", "sk")
+  if l1_opt.is_none() { return false }
+  let l1 = unwrap_log(l1_opt, l0)
+  let r1 = l1.sth_history[0].head.root_hash
+  let l2_opt = tlog_append(l1, "b", 2, "s", "sk")
+  if l2_opt.is_none() { return false }
+  let l2 = unwrap_log(l2_opt, l1)
+  let r2 = l2.sth_history[1].head.root_hash
+  let l3_opt = tlog_append(l2, "c", 3, "s", "sk")
+  if l3_opt.is_none() { return false }
+  let l3 = unwrap_log(l3_opt, l2)
+  let r3 = l3.sth_history[2].head.root_hash
+  let l4_opt = tlog_append(l3, "d", 4, "s", "sk")
+  if l4_opt.is_none() { return false }
+  let l4 = unwrap_log(l4_opt, l3)
+  let l5_opt = tlog_append(l4, "e", 5, "s", "sk")
+  if l5_opt.is_none() { return false }
+  let l5 = unwrap_log(l5_opt, l4)
+  let r5 = l5.sth_history[4].head.root_hash
+
+  let c15_opt = tlog_prove_consistency(l5, 1, 5)
+  let c25_opt = tlog_prove_consistency(l5, 2, 5)
+  let c35_opt = tlog_prove_consistency(l5, 3, 5)
+  if c15_opt.is_none() || c25_opt.is_none() || c35_opt.is_none() { return false }
+
+  let ok15 = match c15_opt { Option::Some(p) => tlog_verify_consistency(r1, r5, p), Option::None => false }
+  let ok25 = match c25_opt { Option::Some(p) => tlog_verify_consistency(r2, r5, p), Option::None => false }
+  let ok35 = match c35_opt { Option::Some(p) => tlog_verify_consistency(r3, r5, p), Option::None => false }
+  return ok15 && ok25 && ok35
+}
+
+fn check_witness_quorum_gossip() : Bool {
+  let l1_opt = tlog_append(tlog_new("gossip.test"), "ev1", 100, "s", "sk")
+  if l1_opt.is_none() { return false }
+  let log = unwrap_log(l1_opt, tlog_new("gossip.test"))
+  let sth = log.sth_history[0]
+  let w1 = witness_cosign(sth.head, "w1", "k1", 105)
+  let w2 = witness_cosign(sth.head, "w2", "k2", 106)
+  let keys = map_insert(map_insert(map_empty(), "w1", "k1"), "w2", "k2")
+  let reg_opt = gossip_registry_new(2)
+  if reg_opt.is_none() { return false }
+  let reg = match reg_opt {
+    Option::Some(r) => r,
+    Option::None => GossipRegistry { quorum_threshold: 2, seen_roots_by_size: map_empty(), split_view_detected: false },
+  }
+  let rep = gossip_submit_sth(reg, sth, "sk", [w1, w2], keys)
+  return rep.accepted && rep.valid_cosigs == 2
+}
+
+test verified_rfc6962_inclusion_and_sth {
+  assert check_inclusion_across_sizes()
+  append_log_branch(5, 1)
+  assert LogTreeSize(1) >= PrevLogTreeSize(1)
+  assert SthValid(1) == 1
+}
+
+test verified_rfc6962_consistency_proofs {
+  assert check_consistency_proofs_1_to_5()
+}
+
+test verified_witness_gossip_quorum {
+  assert check_witness_quorum_gossip()
+  record_witness_quorum(2, 2)
+  assert WitnessCount(1) >= RequiredWitnesses(1)
+}

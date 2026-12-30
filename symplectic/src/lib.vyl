@@ -1,0 +1,348 @@
+/// `@veyll/symplectic` — Symplectic & Geometric ODE Integrator Suite (Weave).
+///
+/// Implements structure-preserving Hamiltonian integrators:
+/// - Velocity Verlet (2nd order)
+/// - Leapfrog (2nd order)
+/// - Forest-Ruth (4th order, 3-stage)
+/// - Yoshida 4th order (3-stage), 6th order (7-stage), and 8th order (15-stage)
+/// - Implicit Midpoint (2nd order Gauss-Legendre, fixed-point solver)
+/// Tracks Hamiltonian energy drift, angular momentum conservation, and phase-space volume preservation.
+
+use std::collections
+use std::linalg
+use std::math
+use std::physics
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state IntegrationSteps(t) : Int = 0
+state EnergyDriftMicro(t) : Int = 0
+state MaxDriftMicro(t) : Int = 10000
+state StepSizeMicro(t) : Int = 1000
+state PhaseVolumeErrorMicro(t) : Int = 0
+state MaxVolumeErrorMicro(t) : Int = 500
+
+constraint NonNegativeSteps {
+  forall t: IntegrationSteps(t) >= 0
+}
+
+constraint SymplecticDriftBounded {
+  forall t: EnergyDriftMicro(t) <= MaxDriftMicro(t)
+}
+
+constraint PositiveStepSize {
+  forall t: StepSizeMicro(t) >= 1
+}
+
+constraint JacobianDetPreserved {
+  forall t: PhaseVolumeErrorMicro(t) <= MaxVolumeErrorMicro(t)
+}
+
+branch record_integration_step(steps_delta: Int, dt_micro: Int, drift_micro: Int, vol_err_micro: Int) {
+  commit ~> IntegrationSteps(t + 1) = IntegrationSteps(t) + steps_delta
+  commit ~> StepSizeMicro(t + 1) = dt_micro
+  commit ~> EnergyDriftMicro(t + 1) = drift_micro
+  commit ~> PhaseVolumeErrorMicro(t + 1) = vol_err_micro
+  revert ~> IntegrationSteps(t + 1) = IntegrationSteps(t)
+  revert ~> StepSizeMicro(t + 1) = StepSizeMicro(t)
+  revert ~> EnergyDriftMicro(t + 1) = EnergyDriftMicro(t)
+  revert ~> PhaseVolumeErrorMicro(t + 1) = PhaseVolumeErrorMicro(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum HamiltonianSystem {
+  HarmonicOscillator, // 1D: V(q) = 0.5 * q^2
+  NonlinearPendulum,  // 1D: V(q) = 1 - cos(q)
+  Kepler2D,           // 2D: V(q) = -1 / sqrt(qx^2 + qy^2)
+  DoubleWell,         // 1D: V(q) = 0.25 * q^4 - 0.5 * q^2
+}
+
+pub enum IntegratorKind {
+  VelocityVerlet,
+  Leapfrog,
+  ForestRuth4,
+  Yoshida4,
+  Yoshida6,
+  Yoshida8,
+  ImplicitMidpoint,
+}
+
+pub struct PhaseState {
+  q: List<Float>,
+  p: List<Float>,
+  mass: Float,
+  sim_time: Float,
+}
+
+pub struct TrajectoryResult {
+  final_state: PhaseState,
+  initial_energy: Float,
+  final_energy: Float,
+  max_energy_drift: Float,
+  max_ang_mom_drift: Float,
+  energy_history: List<Float>,
+  steps_taken: Int,
+}
+
+// ── Potential, Kinetic Energy, Force & Angular Momentum ───────────────────
+
+pub fn eval_potential(sys: HamiltonianSystem, q: List<Float>) : Float {
+  return match sys {
+    HamiltonianSystem::HarmonicOscillator => 0.5 * q[0] * q[0],
+    HamiltonianSystem::NonlinearPendulum => 1.0 - cos_f(q[0]),
+    HamiltonianSystem::Kepler2D => -1.0 / sqrt_f(max(0.000000000001, q[0] * q[0] + q[1] * q[1])),
+    HamiltonianSystem::DoubleWell => 0.25 * q[0] * q[0] * q[0] * q[0] - 0.5 * q[0] * q[0],
+  }
+}
+
+pub fn eval_force(sys: HamiltonianSystem, q: List<Float>) : List<Float> {
+  return match sys {
+    HamiltonianSystem::HarmonicOscillator => [-q[0]],
+    HamiltonianSystem::NonlinearPendulum => [-sin_f(q[0])],
+    HamiltonianSystem::Kepler2D => eval_kepler_force(q[0], q[1]),
+    HamiltonianSystem::DoubleWell => [q[0] - q[0] * q[0] * q[0]],
+  }
+}
+
+fn eval_kepler_force(qx: Float, qy: Float) : List<Float> {
+  let r2 = max(0.000000000001, qx * qx + qy * qy)
+  let r3 = r2 * sqrt_f(r2)
+  return [-qx / r3, -qy / r3]
+}
+
+pub fn eval_kinetic(p: List<Float>, mass: Float) : Float {
+  let n = p.len()
+  let p2 = 0.0
+  for i in 0..n {
+    let p2 = p2 + p[i] * p[i]
+  }
+  return 0.5 * p2 / mass
+}
+
+pub fn eval_hamiltonian(sys: HamiltonianSystem, st: PhaseState) : Float {
+  return eval_kinetic(st.p, st.mass) + eval_potential(sys, st.q)
+}
+
+pub fn eval_angular_momentum_2d(st: PhaseState) : Float {
+  if st.q.len() < 2 || st.p.len() < 2 {
+    return 0.0
+  }
+  return st.q[0] * st.p[1] - st.q[1] * st.p[0]
+}
+
+// ── Vector Helpers ────────────────────────────────────────────────────────
+
+fn vec_add_scaled(a: List<Float>, b: List<Float>, s: Float) : List<Float> {
+  let n = a.len()
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, a[i] + s * b[i])
+  }
+  return out
+}
+
+fn vec_midpoint(a: List<Float>, b: List<Float>) : List<Float> {
+  let n = a.len()
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, 0.5 * (a[i] + b[i]))
+  }
+  return out
+}
+
+// ── Elementary Symplectic Building Blocks ─────────────────────────────────
+
+/// Single 2nd-order Velocity Verlet step (drift-kick-drift / kick-drift-kick).
+pub fn step_velocity_verlet(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let f0 = eval_force(sys, st.q)
+  let p_half = vec_add_scaled(st.p, f0, 0.5 * dt)
+  let q_next = vec_add_scaled(st.q, p_half, dt / st.mass)
+  let f1 = eval_force(sys, q_next)
+  let p_next = vec_add_scaled(p_half, f1, 0.5 * dt)
+  return PhaseState {
+    q: q_next,
+    p: p_next,
+    mass: st.mass,
+    sim_time: st.sim_time + dt,
+  }
+}
+
+/// Single 2nd-order Leapfrog step (drift half, kick full, drift half).
+pub fn step_leapfrog(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let q_half = vec_add_scaled(st.q, st.p, 0.5 * dt / st.mass)
+  let f_half = eval_force(sys, q_half)
+  let p_next = vec_add_scaled(st.p, f_half, dt)
+  let q_next = vec_add_scaled(q_half, p_next, 0.5 * dt / st.mass)
+  return PhaseState {
+    q: q_next,
+    p: p_next,
+    mass: st.mass,
+    sim_time: st.sim_time + dt,
+  }
+}
+
+/// Symmetric composition of 2nd-order Verlet steps with weights `ws`.
+fn step_composed_verlet(sys: HamiltonianSystem, st: PhaseState, dt: Float, ws: List<Float>) : PhaseState {
+  let cur = st
+  let k = ws.len()
+  for i in 0..k {
+    let cur = step_velocity_verlet(sys, cur, ws[i] * dt)
+  }
+  return PhaseState {
+    q: cur.q,
+    p: cur.p,
+    mass: cur.mass,
+    sim_time: st.sim_time + dt,
+  }
+}
+
+/// Forest-Ruth 4th-order symplectic step.
+pub fn step_forest_ruth_4(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let theta = 1.3512071919596578
+  let ws = [theta, 1.0 - 2.0 * theta, theta]
+  return step_composed_verlet(sys, st, dt, ws)
+}
+
+/// Yoshida 4th-order symplectic step (3-stage composition).
+pub fn step_yoshida_4(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let w1 = 1.3512071919596578
+  let w0 = -1.7024143839193153
+  let ws = [w1, w0, w1]
+  return step_composed_verlet(sys, st, dt, ws)
+}
+
+/// Yoshida 6th-order symplectic step (7-stage symmetric composition, Solution A).
+pub fn step_yoshida_6(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let w1 = -1.17767998417887
+  let w2 = 0.235573213359357
+  let w3 = 0.784513610477560
+  let w0 = 1.0 - 2.0 * (w1 + w2 + w3)
+  let ws = [w3, w2, w1, w0, w1, w2, w3]
+  return step_composed_verlet(sys, st, dt, ws)
+}
+
+/// Yoshida 8th-order symplectic step (15-stage symmetric composition, Solution A).
+pub fn step_yoshida_8(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let w1 = -1.61582374150097
+  let w2 = -2.44699182370524
+  let w3 = -0.00716989419708120
+  let w4 = 2.44002732616735
+  let w5 = 0.157739928123617
+  let w6 = 1.82020630970714
+  let w7 = 1.04242620869991
+  let w0 = 1.0 - 2.0 * (w1 + w2 + w3 + w4 + w5 + w6 + w7)
+  let ws = [w7, w6, w5, w4, w3, w2, w1, w0, w1, w2, w3, w4, w5, w6, w7]
+  return step_composed_verlet(sys, st, dt, ws)
+}
+
+/// Implicit Midpoint (2nd-order Gauss-Legendre) via fixed-point iteration.
+pub fn step_implicit_midpoint(sys: HamiltonianSystem, st: PhaseState, dt: Float) : PhaseState {
+  let q_next = st.q
+  let p_next = st.p
+  for _iter in 0..16 {
+    let q_mid = vec_midpoint(st.q, q_next)
+    let p_mid = vec_midpoint(st.p, p_next)
+    let f_mid = eval_force(sys, q_mid)
+    let q_next = vec_add_scaled(st.q, p_mid, dt / st.mass)
+    let p_next = vec_add_scaled(st.p, f_mid, dt)
+  }
+  return PhaseState {
+    q: q_next,
+    p: p_next,
+    mass: st.mass,
+    sim_time: st.sim_time + dt,
+  }
+}
+
+pub fn step_integrator(sys: HamiltonianSystem, kind: IntegratorKind, st: PhaseState, dt: Float) : PhaseState {
+  return match kind {
+    IntegratorKind::VelocityVerlet => step_velocity_verlet(sys, st, dt),
+    IntegratorKind::Leapfrog => step_leapfrog(sys, st, dt),
+    IntegratorKind::ForestRuth4 => step_forest_ruth_4(sys, st, dt),
+    IntegratorKind::Yoshida4 => step_yoshida_4(sys, st, dt),
+    IntegratorKind::Yoshida6 => step_yoshida_6(sys, st, dt),
+    IntegratorKind::Yoshida8 => step_yoshida_8(sys, st, dt),
+    IntegratorKind::ImplicitMidpoint => step_implicit_midpoint(sys, st, dt),
+  }
+}
+
+// ── Trajectory Integration & Symplectic Diagnostics ───────────────────────
+
+fn expected_dim(sys: HamiltonianSystem) : Int {
+  return match sys {
+    HamiltonianSystem::Kepler2D => 2,
+    _ => 1,
+  }
+}
+
+/// Finite-difference 1D phase-space Jacobian determinant check `det(J) - 1`.
+pub fn estimate_phase_volume_error(sys: HamiltonianSystem, kind: IntegratorKind, st: PhaseState, dt: Float) : Float {
+  let eps = 0.00001
+  let q0 = st.q
+  let p0 = st.p
+  let q_plus = vec_add_scaled(q0, [1.0], eps)
+  let q_minus = vec_add_scaled(q0, [1.0], -eps)
+  let p_plus = vec_add_scaled(p0, [1.0], eps)
+  let p_minus = vec_add_scaled(p0, [1.0], -eps)
+
+  let s_qp = step_integrator(sys, kind, PhaseState { q: q_plus, p: p0, mass: st.mass, sim_time: st.sim_time }, dt)
+  let s_qm = step_integrator(sys, kind, PhaseState { q: q_minus, p: p0, mass: st.mass, sim_time: st.sim_time }, dt)
+  let s_pp = step_integrator(sys, kind, PhaseState { q: q0, p: p_plus, mass: st.mass, sim_time: st.sim_time }, dt)
+  let s_pm = step_integrator(sys, kind, PhaseState { q: q0, p: p_minus, mass: st.mass, sim_time: st.sim_time }, dt)
+
+  let dq_dq = (s_qp.q[0] - s_qm.q[0]) / (2.0 * eps)
+  let dp_dq = (s_qp.p[0] - s_qm.p[0]) / (2.0 * eps)
+  let dq_dp = (s_pp.q[0] - s_pm.q[0]) / (2.0 * eps)
+  let dp_dp = (s_pp.p[0] - s_pm.p[0]) / (2.0 * eps)
+
+  let det_j = dq_dq * dp_dp - dq_dp * dp_dq
+  return abs(det_j - 1.0)
+}
+
+pub fn integrate_trajectory(
+sys: HamiltonianSystem,
+kind: IntegratorKind,
+q0: List<Float>,
+p0: List<Float>,
+mass: Float,
+dt: Float,
+steps: Int
+) : Option<TrajectoryResult> {
+  let dim = expected_dim(sys)
+  if q0.len() != dim || p0.len() != dim || mass <= 0.0 || dt <= 0.0 || steps <= 0 {
+    return Option::None
+  }
+  let cur = PhaseState { q: q0, p: p0, mass: mass, sim_time: 0.0 }
+  let e0 = eval_hamiltonian(sys, cur)
+  let l0 = eval_angular_momentum_2d(cur)
+  let max_e_drift = 0.0
+  let max_l_drift = 0.0
+  let e_hist : List<Float> = [e0]
+
+  for _s in 0..steps {
+    let cur = step_integrator(sys, kind, cur, dt)
+    let e = eval_hamiltonian(sys, cur)
+    let l = eval_angular_momentum_2d(cur)
+    let ed = abs(e - e0)
+    let ld = abs(l - l0)
+    if ed > max_e_drift {
+      let max_e_drift = ed
+    }
+    if ld > max_l_drift {
+      let max_l_drift = ld
+    }
+    let e_hist = list_push(e_hist, e)
+  }
+
+  let ef = eval_hamiltonian(sys, cur)
+  return Option::Some(TrajectoryResult {
+    final_state: cur,
+    initial_energy: e0,
+    final_energy: ef,
+    max_energy_drift: max_e_drift,
+    max_ang_mom_drift: max_l_drift,
+    energy_history: e_hist,
+    steps_taken: steps,
+  })
+}

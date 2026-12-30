@@ -1,0 +1,32 @@
+/// Demonstration of `@veyll/tsdb-engine` Gorilla compression, downsampling, and retention.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let db0 = tsdb_new("cpu.util", 100, 10)
+  let db1 = match tsdb_ingest(db0, 10, 0.25) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db0,
+  }
+  let db2 = match tsdb_ingest(db1, 20, 0.50) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db1,
+  }
+  let db3 = match tsdb_ingest(db2, 30, 0.75) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db2,
+  }
+  let db4 = match tsdb_seal_block(db3) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db3,
+  }
+  return tsdb_invariants_hold(db4) && db4.blocks.len() == 1
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_tsdb_engine {
+  assert run_demo()
+}

@@ -1,0 +1,29 @@
+use src::lib
+
+test pruned_negative_solver_step {
+  record_solver_step(-5, 4, 1)
+  assert SolverIters(1) == 0
+}
+
+test adversarial_zero_rhs_and_1x1 {
+  let a1 = csr_from_triplets(1, 1, [Triplet { row: 0, col: 0, val: 7.0 }])
+  let r1 = solve_cg(a1, [21.0], [0.0], 0.000000000001, 10)
+  let r2 = solve_bicgstab(a1, [21.0], [0.0], 0.000000000001, 10)
+  let r3 = solve_gmres(a1, [21.0], [0.0], 1, 0.000000000001, 10)
+  assert r1.converged && r2.converged && r3.converged
+  assert abs(r1.x[0] - 3.0) < 0.0000000001
+  assert abs(r2.x[0] - 3.0) < 0.0000000001
+  assert abs(r3.x[0] - 3.0) < 0.0000000001
+}
+
+test adversarial_singular_zero_matrix {
+  let a = csr_from_triplets(2, 2, [])
+  let b = [1.0, 1.0]
+  let x0 = [0.0, 0.0]
+  let r_cg = solve_cg(a, b, x0, 0.0000000001, 5)
+  assert !r_cg.converged
+  let r_bi = solve_bicgstab(a, b, x0, 0.0000000001, 5)
+  assert !r_bi.converged
+  let r_gm = solve_gmres(a, b, x0, 2, 0.0000000001, 5)
+  assert !r_gm.converged
+}

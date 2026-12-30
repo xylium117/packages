@@ -1,0 +1,58 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/subscription-mgr`.
+
+use src::lib
+
+test pruned_invalid_trial_conversion_and_negative_mrr {
+  // Converting a trial when TrialSubs(0) == 0 violates NonNegativeTrialSubs -> pruned
+  convert_trial(5000, 500)
+  assert ActiveSubs(1) == 0
+  assert TotalMrrCents(1) == 0
+
+  // Pausing when ActiveSubs(1) == 0 violates NonNegativeActiveSubs -> pruned
+  pause_active(5000)
+  assert PausedSubs(2) == 0
+}
+
+test adversarial_coupon_exhaustion_and_invalid_transitions {
+  let e0 = engine_new()
+  let p = Plan {
+    plan_id: 1,
+    name: "Base",
+    cycle: BillingCycle::Monthly,
+    base_price_cents: 5000,
+    seat_price_cents: 1000,
+    trial_days: 0,
+    cycle_days: 30,
+  }
+  let c = Coupon {
+    coupon_id: 99,
+    code: "ONCE",
+    kind: CouponKind::FixedCents,
+    amount: 1000,
+    max_redemptions: 1,
+    redeemed_count: 0,
+    active: true,
+  }
+  let e1 = match engine_add_plan(e0, p) { Option::Some(x) => x, Option::None => e0 }
+  let e2 = match engine_add_coupon(e1, c) { Option::Some(x) => x, Option::None => e1 }
+  let e3 = match engine_create_subscription(e2, 1, 10, 1, 1, 0, 5, 0, 840) {
+    Option::Some(x) => x,
+    Option::None => e2,
+  }
+  let e4 = match engine_create_subscription(e3, 2, 11, 1, 1, 0, 5, 0, 840) {
+    Option::Some(x) => x,
+    Option::None => e3,
+  }
+
+  // First coupon redemption succeeds; second exceeds max_redemptions
+  let e5 = match engine_apply_coupon(e4, 1, 99) { Option::Some(x) => x, Option::None => e4 }
+  assert engine_apply_coupon(e5, 2, 99).is_none()
+
+  // Early renewal before period_end_day rejected
+  assert engine_renew_subscription(e5, 1, 15).is_none()
+
+  // Cancel then attempt pause/renew rejected
+  let e6 = match engine_cancel_subscription(e5, 1) { Option::Some(x) => x, Option::None => e5 }
+  assert engine_pause_subscription(e6, 1, 10).is_none()
+  assert engine_renew_subscription(e6, 1, 35).is_none()
+}

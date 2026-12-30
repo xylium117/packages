@@ -1,0 +1,88 @@
+use src::lib
+
+fn max_vec_diff(a: List<Float>, b: List<Float>) : Float {
+  let m = 0.0
+  for i in 0..a.len() {
+    let d = abs(a[i] - b[i])
+    if d > m {
+      let m = d
+    }
+  }
+  return m
+}
+
+test property_lu_solve_and_inverse {
+  let a = mat_from_rows([
+    [2.0, 1.0, -1.0],
+    [-3.0, -1.0, 2.0],
+    [-2.0, 1.0, 2.0],
+  ])
+  let b = [8.0, -11.0, -3.0]
+  let lu = lu_decompose(a)
+  assert !lu.singular
+  let x = lu_solve(lu, b)
+  assert max_vec_diff(x, [2.0, 3.0, -1.0]) < 0.00000000010
+
+  let inv_res = lu_inv(a)
+  assert inv_res[0]
+  let prod = mat_mul(a, inv_res[1])
+  let err = mat_norm_fro(mat_sub(prod, mat_eye(3)))
+  assert err < 0.00000000010
+}
+
+test property_cholesky_spd_solve {
+  let a = mat_from_rows([
+    [4.0, 12.0, -16.0],
+    [12.0, 37.0, -43.0],
+    [-16.0, -43.0, 98.0],
+  ])
+  let chol = cholesky_decompose(a)
+  assert chol.is_spd
+  let b = [1.0, 2.0, 3.0]
+  let x = cholesky_solve(chol, b)
+  let ax = mat_vec(a, x)
+  assert max_vec_diff(ax, b) < 0.00000000010
+}
+
+test property_qr_reconstruction_and_least_squares {
+  let a = mat_from_rows([
+    [1.0, 1.0],
+    [1.0, 2.0],
+    [1.0, 3.0],
+  ])
+  let qr = qr_decompose(a)
+  let recon = mat_mul(qr.q, qr.r)
+  assert mat_norm_fro(mat_sub(recon, a)) < 0.00000000010
+
+  let qtq = mat_mul(mat_transpose(qr.q), qr.q)
+  assert mat_norm_fro(mat_sub(qtq, mat_eye(3))) < 0.00000000010
+
+  let x = qr_solve(qr, [3.0, 5.0, 7.0])
+  assert max_vec_diff(x, [1.0, 2.0]) < 0.00000000010
+}
+
+test property_jacobi_eigen_and_svd_pinv {
+  let s_mat = mat_from_rows([
+    [3.0, 1.0],
+    [1.0, 3.0],
+  ])
+  let eig = jacobi_eigen(s_mat)
+  assert abs(eig.values[0] - 4.0) < 0.00000000010
+  assert abs(eig.values[1] - 2.0) < 0.00000000010
+
+  let rect = mat_from_rows([
+    [1.0, 2.0, 0.0],
+    [0.0, 1.0, 1.0],
+  ])
+  let svd = svd_decompose(rect)
+  let p_inv = pinv(rect, 0.0000000000010)
+  let apa = mat_mul(mat_mul(rect, p_inv), rect)
+  assert mat_norm_fro(mat_sub(apa, rect)) < 0.0000000010
+  assert svd.rank == 2
+}
+
+test witness_reversible_factorization_branch {
+  record_factorization(1)
+  assert FactorizationsDone(1) == 1
+  assert IllConditionedWarnings(1) == 1
+}

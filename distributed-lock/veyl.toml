@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/distributed-lock"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Fencing-token distributed lock & semaphore service with lease renewal, FIFO wait queues, wait-for graph deadlock detection, and deterministic audit replay."
+license = "MIT OR Apache-2.0"
+keywords = ["distributed-lock", "fencing-token", "lease", "semaphore", "deadlock-detection", "audit-replay"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/mutex-laws" = { version = "1.0.0", path = "../mutex-laws" }
+"@veyll/leader-lease" = { version = "1.0.0", path = "../leader-lease" }
+"@veyll/tarjan-scc" = { version = "1.0.0", path = "../tarjan-scc" }
+
+[constraints]
+MutualExclusion = "forall t: HoldersInCritical(t) <= 1 && HoldersInCritical(t) >= 0"
+SemaphoreBounded = "forall t: SemaphoreUsed(t) >= 0 && SemaphoreUsed(t) <= SemaphoreCapacity(t)"
+FencingMonotonic = "forall t: FencingToken(t) >= PrevFencingToken(t)"
+DeadlockFreedom = "forall t: WaitGraphCycles(t) == 0"

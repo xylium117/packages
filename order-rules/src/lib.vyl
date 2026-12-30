@@ -1,0 +1,240 @@
+/// `@veyll/order-rules` — Formal Order Book & Market Microstructure Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::state_machine`.
+/// Covers:
+/// - Non-crossed limit order book invariants (`best_bid < best_ask`)
+/// - Price-time and pro-rata matching priority laws
+/// - Self-trade prevention (STP) detection & enforcement
+/// - Tick size and lot size alignment
+/// - Auction collar price bands
+/// - Circuit-breaker trading halt FSM
+
+use std::decimal
+use std::state_machine
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum OrderSide {
+  Buy,
+  Sell,
+}
+
+pub enum MatchingPriority {
+  PriceTime,
+  ProRata,
+}
+
+pub enum StpMode {
+  CancelNewest,
+  CancelOldest,
+  CancelBoth,
+  DecrementAndCancel,
+}
+
+pub struct LimitOrder {
+  order_id: Int,
+  trader_id: Int,
+  side: OrderSide,
+  price: Decimal,
+  qty: Int,
+  timestamp_ns: Int,
+}
+
+pub struct BookTop {
+  best_bid: Decimal,
+  best_ask: Decimal,
+  tick_size: Decimal,
+  lot_size: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state BestBid(t) : Int = 9990
+state BestAsk(t) : Int = 10010
+state ReferencePrice(t) : Int = 10000
+state CollarBandBps(t) : Int = 1000
+state OrderPrice(t) : Int = 10000
+state TickSize(t) : Int = 5
+state LotSize(t) : Int = 10
+state OrderQty(t) : Int = 100
+state CircuitHalted(t) : Int = 0
+state SelfTradePrevented(t) : Int = 1
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Continuous book must never be crossed or locked (`best_bid < best_ask`).
+constraint NonCrossedBook {
+  forall t: BestBid(t) < BestAsk(t)
+}
+
+/// Top-of-book prices must be strictly positive.
+constraint PositiveBookPrices {
+  forall t: BestBid(t) > 0 && BestAsk(t) > 0
+}
+
+/// Submitted order price must not exceed upper auction collar band.
+constraint AuctionCollarUpper {
+  forall t: OrderPrice(t) * 10000 <= ReferencePrice(t) * (10000 + CollarBandBps(t))
+}
+
+/// Submitted order price must not fall below lower auction collar band.
+constraint AuctionCollarLower {
+  forall t: OrderPrice(t) * 10000 >= ReferencePrice(t) * (10000 - CollarBandBps(t))
+}
+
+/// Order price must be an exact integer multiple of `TickSize`.
+constraint TickSizeAligned {
+  forall t: OrderPrice(t) % TickSize(t) == 0
+}
+
+/// Order quantity must be strictly positive and aligned to `LotSize`.
+constraint LotSizeAligned {
+  forall t: OrderQty(t) > 0 && OrderQty(t) % LotSize(t) == 0
+}
+
+/// Circuit-breaker halt state must remain binary (0 = active, 1 = halted).
+constraint CircuitStateBinary {
+  forall t: CircuitHalted(t) == 0 || CircuitHalted(t) == 1
+}
+
+/// Self-trade prevention invariant must remain enforced (`1`).
+constraint SelfTradeInvariant {
+  forall t: SelfTradePrevented(t) == 1
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify top-of-book is positive and strictly non-crossed (`best_bid < best_ask`).
+pub fn book_non_crossed(top: BookTop) : Bool {
+  return dec_is_positive(top.best_bid) && dec_is_positive(top.best_ask) && dec_lt(top.best_bid, top.best_ask)
+}
+
+/// Verify `price` is a positive integer multiple of `tick_size`.
+pub fn price_tick_aligned(price: Decimal, tick_size: Decimal) : Bool {
+  if !dec_is_positive(price) || !dec_is_positive(tick_size) {
+    return false
+  }
+  let q = dec_div(price, tick_size, 0, RoundingMode::Floor)
+  let reconstructed = dec_mul(q, tick_size)
+  return dec_eq(price, reconstructed)
+}
+
+/// Verify `qty` is positive and an exact multiple of `lot_size`.
+pub fn qty_lot_aligned(qty: Int, lot_size: Int) : Bool {
+  return qty > 0 && lot_size > 0 && (qty % lot_size) == 0
+}
+
+/// Return `true` if order `a` has strictly higher price-time priority than `b` on the same side.
+pub fn price_time_beats(a: LimitOrder, b: LimitOrder) : Bool {
+  let same_side = match a.side {
+    OrderSide::Buy => match b.side {
+      OrderSide::Buy => true,
+      OrderSide::Sell => false,
+    },
+    OrderSide::Sell => match b.side {
+      OrderSide::Buy => false,
+      OrderSide::Sell => true,
+    },
+  }
+  if !same_side {
+    return false
+  }
+  let better_price = match a.side {
+    OrderSide::Buy => dec_gt(a.price, b.price),
+    OrderSide::Sell => dec_lt(a.price, b.price),
+  }
+  if better_price {
+    return true
+  }
+  if dec_eq(a.price, b.price) {
+    if a.timestamp_ns < b.timestamp_ns {
+      return true
+    }
+    if a.timestamp_ns == b.timestamp_ns {
+      return a.order_id < b.order_id
+    }
+  }
+  return false
+}
+
+/// Compute pro-rata integer fill allocations across resting `order_qtys`, conserving `total_fill`.
+pub fn pro_rata_allocation(total_fill: Int, order_qtys: List<Int>) : List<Int> {
+  let n = order_qtys.len()
+  if n == 0 || total_fill <= 0 {
+    let empty : List<Int> = []
+    return empty
+  }
+  let sum_q = 0
+  for i in 0..n {
+    if order_qtys[i] > 0 {
+      let sum_q = sum_q + order_qtys[i]
+    }
+  }
+  if sum_q == 0 {
+    let empty : List<Int> = []
+    return empty
+  }
+  let target = if total_fill > sum_q { sum_q } else { total_fill }
+  let out : List<Int> = []
+  let allocated = 0
+  for i in 0..n {
+    if i + 1 == n {
+      let out = list_push(out, target - allocated)
+    } else {
+      let q = if order_qtys[i] > 0 { order_qtys[i] } else { 0 }
+      let share = (target * q) / sum_q
+      let allocated = allocated + share
+      let out = list_push(out, share)
+    }
+  }
+  return out
+}
+
+/// Detect whether `maker` and `taker` belong to the same `trader_id` on opposite sides.
+pub fn self_trade_detected(maker: LimitOrder, taker: LimitOrder) : Bool {
+  if maker.trader_id != taker.trader_id {
+    return false
+  }
+  return match maker.side {
+    OrderSide::Buy => match taker.side {
+      OrderSide::Sell => true,
+      OrderSide::Buy => false,
+    },
+    OrderSide::Sell => match taker.side {
+      OrderSide::Buy => true,
+      OrderSide::Sell => false,
+    },
+  }
+}
+
+/// Verify `price` lies within `[ref_price * (1 - collar_bps/10000), ref_price * (1 + collar_bps/10000)]`.
+pub fn auction_within_collar(price: Decimal, ref_price: Decimal, collar_bps: Int) : Bool {
+  if !dec_is_positive(price) || !dec_is_positive(ref_price) || collar_bps < 0 || collar_bps >= 10000 {
+    return false
+  }
+  let band = match dec_percent_bps(ref_price, collar_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let lo = dec_sub(ref_price, band)
+  let hi = dec_add(ref_price, band)
+  return dec_ge(price, lo) && dec_le(price, hi)
+}
+
+/// Build the canonical exchange circuit-breaker finite state machine (`std::state_machine`).
+pub fn market_circuit_fsm() : Fsm {
+  let rules = [
+  rule_new("Auction", "open_market", "Continuous"),
+  rule_new("Continuous", "circuit_trip", "Halted"),
+  rule_new("Halted", "resume_auction", "Auction"),
+  rule_new("Continuous", "close_market", "Closed"),
+  rule_new("Halted", "close_market", "Closed"),
+  ]
+  return fsm_new("Auction", rules)
+}
+
+/// Return `true` if orders may be submitted in the current FSM state (`Auction` or `Continuous`).
+pub fn can_submit_order(m: Fsm) : Bool {
+  let st = fsm_state(m)
+  return st == "Auction" || st == "Continuous"
+}

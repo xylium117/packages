@@ -1,0 +1,38 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/monte-carlo`.
+
+use src::lib
+
+test pruned_negative_samples_or_zero_seed {
+  // Negative sample delta violates NonNegativeSamples -> pruned
+  record_mc_run(-10, 5, 100)
+  assert SamplesDrawn(1) == 0
+
+  // Seed <= 0 violates PositiveSeed -> pruned
+  record_mc_run(10, 0, 100)
+  assert RngSeedState(2) == 1
+
+  // Negative variance violates VarianceNonNegative -> pruned
+  record_mc_run(10, 5, -1)
+  assert VarianceEstimateMicro(3) == 0
+}
+
+test pruned_mcmc_acceptance_exceeds_proposals {
+  // Accepted > Proposals violates AcceptanceCountBounded -> pruned
+  record_mcmc_step(2)
+  assert McmcAccepted(1) == 0
+  assert McmcProposals(1) == 0
+}
+
+test adversarial_invalid_inputs_rejected {
+  assert mc_crude_estimate(IntegrandKind::ExpUnit, 0, 1).is_none()
+  assert mc_crude_estimate(IntegrandKind::ExpUnit, 1, 1).is_none()
+  assert mc_antithetic_estimate(IntegrandKind::ExpUnit, 1, 1, 1.0).is_none()
+  assert mc_control_variate_estimate(IntegrandKind::ExpUnit, 2, 1, 1.0).is_none()
+  assert lhs_generate_samples(0, 2, 1).is_none()
+  assert lhs_generate_samples(10, 0, 1).is_none()
+  assert sobol_sequence_2d(0).is_none()
+  assert mc_sobol_estimate(IntegrandKind::QuarterCircle, 1, 1.0).is_none()
+  assert mcmc_metropolis_hastings(TargetDensityKind::StandardNormal, 0.0, 0.0, 10, 100, 1).is_none()
+  assert mcmc_metropolis_hastings(TargetDensityKind::StandardNormal, 0.0, 1.0, -1, 100, 1).is_none()
+  assert mcmc_metropolis_hastings(TargetDensityKind::StandardNormal, 0.0, 1.0, 10, 1, 1).is_none()
+}

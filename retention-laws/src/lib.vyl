@@ -1,0 +1,182 @@
+/// `@veyll/retention-laws` — Formal Data Retention & Lifecycle Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time` and `std::graph`.
+/// Covers:
+/// - Legal-hold overrides prohibiting deletion
+/// - Tiered Hot -> Warm -> Cold -> Purged transitions & archive-before-delete proofs
+/// - Minimum audit retention floor
+/// - Maximum TTL purge deadlines (when not under legal hold)
+/// - Cascade erasure completeness over dependency DAGs
+
+use std::time
+use std::graph
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum Tier {
+  Hot,
+  Warm,
+  Cold,
+  Purged,
+}
+
+pub struct RetentionPolicy {
+  min_audit_ticks: Int,
+  warm_after_ticks: Int,
+  cold_after_ticks: Int,
+  max_ttl_ticks: Int,
+  require_archive_before_delete: Bool,
+}
+
+pub struct RecordState {
+  record_id: String,
+  created_tick: Int,
+  current_tick: Int,
+  tier: Tier,
+  archived: Bool,
+  legal_hold: Bool,
+  deleted: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state LegalHoldActive(t) : Int = 0
+state Deleted(t) : Int = 0
+state Archived(t) : Int = 1
+state StorageTier(t) : Int = 0
+state AgeTicks(t) : Int = 0
+state MinAuditTicks(t) : Int = 30
+state MaxTtlTicks(t) : Int = 365
+state OrphanChildren(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Active legal hold strictly overrides and forbids deletion.
+constraint LegalHoldOverridesDelete {
+  forall t: !(LegalHoldActive(t) == 1 && Deleted(t) == 1)
+}
+
+/// Deletion requires prior archival proof.
+constraint ArchiveBeforeDelete {
+  forall t: !(Deleted(t) == 1 && Archived(t) == 0)
+}
+
+/// Records cannot be deleted before reaching `MinAuditTicks`.
+constraint MinAuditRetention {
+  forall t: !(Deleted(t) == 1 && AgeTicks(t) < MinAuditTicks(t))
+}
+
+/// Records exceeding `MaxTtlTicks` without legal hold must be purged.
+constraint MaxTtlPurgeDeadline {
+  forall t: !(LegalHoldActive(t) == 0 && AgeTicks(t) > MaxTtlTicks(t) && Deleted(t) == 0)
+}
+
+/// Storage tier must be Hot (0), Warm (1), Cold (2), or Purged (3).
+constraint TierBounds {
+  forall t: StorageTier(t) >= 0 && StorageTier(t) <= 3
+}
+
+/// Deleting a parent record must leave zero orphan dependent records.
+constraint CascadeErasureComplete {
+  forall t: !(Deleted(t) == 1 && OrphanChildren(t) > 0)
+}
+
+// ── Pure Domain Validators & Calculators ───────────────────────────────────
+
+/// Map `Tier` to monotonic lifecycle rank (`Hot=0 .. Purged=3`).
+pub fn tier_rank(t: Tier) : Int {
+  return match t {
+    Tier::Hot => 0,
+    Tier::Warm => 1,
+    Tier::Cold => 2,
+    Tier::Purged => 3,
+  }
+}
+
+/// Validate `RetentionPolicy` threshold ordering.
+pub fn policy_valid(p: RetentionPolicy) : Bool {
+  if p.min_audit_ticks < 0 || p.warm_after_ticks < 0 || p.cold_after_ticks < 0 || p.max_ttl_ticks <= 0 {
+    return false
+  }
+  if p.warm_after_ticks > p.cold_after_ticks || p.cold_after_ticks > p.max_ttl_ticks {
+    return false
+  }
+  return p.min_audit_ticks <= p.max_ttl_ticks
+}
+
+/// Compute non-negative record age using `std::time::duration_new`.
+pub fn record_age(r: RecordState) : Int {
+  return duration_new(r.current_tick - r.created_tick).ticks
+}
+
+/// Return `true` if `r` is legally eligible for deletion under `p`.
+pub fn can_delete(r: RecordState, p: RetentionPolicy) : Bool {
+  if r.legal_hold {
+    return false
+  }
+  if p.require_archive_before_delete && !r.archived {
+    return false
+  }
+  return record_age(r) >= p.min_audit_ticks
+}
+
+/// Return `true` if `r` has exceeded `max_ttl_ticks` without legal hold and must be purged.
+pub fn must_purge(r: RecordState, p: RetentionPolicy) : Bool {
+  if r.legal_hold {
+    return false
+  }
+  return record_age(r) > p.max_ttl_ticks
+}
+
+/// Return `true` if `r` satisfies all retention, hold, archive, and TTL invariants under `p`.
+pub fn record_compliant(r: RecordState, p: RetentionPolicy) : Bool {
+  if !policy_valid(p) || r.current_tick < r.created_tick {
+    return false
+  }
+  if r.deleted {
+    if r.legal_hold {
+      return false
+    }
+    if p.require_archive_before_delete && !r.archived {
+      return false
+    }
+    if record_age(r) < p.min_audit_ticks {
+      return false
+    }
+    return tier_rank(r.tier) == 3
+  }
+  if must_purge(r, p) {
+    return false
+  }
+  return tier_rank(r.tier) < 3
+}
+
+/// Return `true` if tier transition `from -> to` is monotonically non-regressing.
+pub fn tier_transition_legal(from: Tier, to: Tier) : Bool {
+  return tier_rank(to) >= tier_rank(from)
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+/// Verify cascade erasure completeness: every node reachable from `root_id` in `g` is in `deleted_ids`.
+pub fn cascade_erasure_complete(g: Graph, root_id: String, deleted_ids: List<String>) : Bool {
+  let reachable = graph_bfs_reachable(g, root_id)
+  let n = reachable.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    if !str_in_list(deleted_ids, reachable[i]) {
+      return false
+    }
+  }
+  return true
+}

@@ -1,0 +1,36 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/hlc-clock`.
+
+use src::lib
+
+test pruned_invalid_hlc_transitions {
+  // Negative physical time violates NonNegativePhysical -> commit pruned
+  hlc_advance(-5, 0)
+  assert HlcPhysical(1) == 0
+
+  // Negative drift violation delta violates NonNegativeDriftViolations -> commit pruned
+  record_drift_violation(-1)
+  assert DriftViolations(2) == 0
+}
+
+test adversarial_excessive_drift_and_negative_wall_time {
+  let c = hlc_new(1, 100, 20)
+
+  // Negative wall time rejected
+  assert match hlc_now(c, -1) {
+    Result::Err(HlcError::NegativePhysicalTime) => true,
+    _ => false,
+  }
+
+  // Remote timestamp 50 ticks ahead exceeds max_drift(20) -> ExcessiveDrift
+  let far_remote = HlcTimestamp { physical: 150, logical: 0, node_id: 2 }
+  assert match hlc_receive(c, 100, far_remote) {
+    Result::Err(HlcError::ExcessiveDrift) => true,
+    _ => false,
+  }
+
+  // Non-monotonic trace fails audit
+  let a = HlcTimestamp { physical: 10, logical: 2, node_id: 1 }
+  let b = HlcTimestamp { physical: 10, logical: 1, node_id: 1 }
+  assert !hlc_audit_monotonicity([a, b])
+  assert hlc_invariants_hold(c)
+}

@@ -1,0 +1,34 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/bitemporal-log`.
+
+use src::lib
+
+test pruned_invalid_fact_and_retraction_branches {
+  // Retracting 1 from 0 active facts violates NonNegativeActiveFacts -> pruned, revert survives
+  retract_fact(1)
+  assert ActiveFactCount(1) == 0
+  assert TxClock(1) == 0
+
+  // Recording delta_active > delta_total violates TotalFactsDominateActive -> pruned, revert survives
+  record_fact(3, 1)
+  assert ActiveFactCount(2) == 0
+  assert TotalFactCount(2) == 0
+}
+
+test adversarial_invalid_intervals_and_backward_tx {
+  let b0 = bilog_new()
+  // Inverted or empty valid-time interval must be rejected
+  assert bilog_insert(b0, "k", 1, 20, 20, 1).is_none()
+  assert bilog_insert(b0, "k", 1, 30, 10, 1).is_none()
+
+  let b5 = match bilog_insert(b0, "k", 42, 10, 50, 5) {
+    Option::Some(v) => v,
+    Option::None => b0,
+  }
+  // Writing at tx_tick < current tx_tick must be rejected
+  assert bilog_insert(b5, "k", 99, 10, 50, 3).is_none()
+  assert bilog_correct_retroactive(b5, "k", 99, 10, 20, 4).is_none()
+  assert bilog_retract(b5, "k", 10, 20, 4).is_none()
+
+  // Inverted range query returns empty
+  assert bilog_as_between(b5, "k", 40, 20, 5).len() == 0
+}

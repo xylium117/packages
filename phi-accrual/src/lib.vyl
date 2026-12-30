@@ -1,0 +1,256 @@
+/// `@veyll/phi-accrual` — Deterministic Φ-Accrual Failure Detector (Strand).
+///
+/// Implements Hayashibara Φ-accrual failure detection with sliding inter-arrival
+/// sample windows, `std::stats` mean/stddev estimation, `std::math` tail probability
+/// scoring, adaptive threshold tuning, and deterministic outage trace replays.
+
+use std::collections
+use std::math
+use std::stats
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state SampleCount(t) : Int = 0
+state PhiThresholdScaled(t) : Int = 800
+state SuspectState(t) : Int = 0
+state WindowCap(t) : Int = 32
+
+constraint NonNegativeSamples {
+  forall t: SampleCount(t) >= 0
+}
+
+constraint PositiveThreshold {
+  forall t: PhiThresholdScaled(t) >= 100
+}
+
+constraint ValidSuspectState {
+  forall t: SuspectState(t) == 0 || SuspectState(t) == 1
+}
+
+constraint PositiveWindowCap {
+  forall t: WindowCap(t) >= 1
+}
+
+branch record_heartbeat(delta: Int) {
+  commit ~> SampleCount(t + 1) = SampleCount(t) + delta
+  revert ~> SampleCount(t + 1) = SampleCount(t)
+}
+
+branch tune_threshold(new_scaled: Int) {
+  commit ~> PhiThresholdScaled(t + 1) = new_scaled
+  revert ~> PhiThresholdScaled(t + 1) = PhiThresholdScaled(t)
+}
+
+branch set_suspect(next_state: Int) {
+  commit ~> SuspectState(t + 1) = next_state
+  revert ~> SuspectState(t + 1) = SuspectState(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub struct PhiDetector {
+  intervals: List<Float>,
+  window_size: Int,
+  last_heartbeat_ms: Option<Int>,
+  min_std_dev_ms: Float,
+  threshold: Float,
+  min_threshold: Float,
+  max_threshold: Float,
+  false_positive_count: Int,
+  total_heartbeats: Int,
+}
+
+pub struct PhiEvaluation {
+  phi: Float,
+  is_suspect: Bool,
+  mean_ms: Float,
+  stddev_ms: Float,
+}
+
+// ── Core Detector Operations ───────────────────────────────────────────────
+
+/// Construct a new `PhiDetector` with bounded sliding window and initial `threshold`.
+pub fn phi_new(
+window_size: Int,
+min_std_dev_ms: Float,
+init_threshold: Float
+) : PhiDetector {
+  let w = max(2, window_size)
+  let min_sd = if min_std_dev_ms > 1.0 { min_std_dev_ms } else { 1.0 }
+  let th = if init_threshold >= 1.0 { init_threshold } else { 1.0 }
+  return PhiDetector {
+    intervals: [],
+    window_size: w,
+    last_heartbeat_ms: Option::None,
+    min_std_dev_ms: min_sd,
+    threshold: th,
+    min_threshold: 2.0,
+    max_threshold: 16.0,
+    false_positive_count: 0,
+    total_heartbeats: 0,
+  }
+}
+
+/// Record a heartbeat arriving at `ts_ms`. Rejects out-of-order timestamps (`Option::None`).
+pub fn phi_heartbeat(det: PhiDetector, ts_ms: Int) : Option<PhiDetector> {
+  if ts_ms < 0 {
+    return Option::None
+  }
+  let valid_ts = match det.last_heartbeat_ms {
+    Option::Some(last) => ts_ms >= last,
+    Option::None => true,
+  }
+  if !valid_ts {
+    return Option::None
+  }
+
+  let next_intervals = match det.last_heartbeat_ms {
+    Option::None => det.intervals,
+    Option::Some(last) => {
+      let dt = int_to_float(ts_ms - last)
+      let pushed = list_push(det.intervals, dt)
+      let n = pushed.len()
+      if n > det.window_size {
+        list_slice(pushed, n - det.window_size, n)
+      } else {
+        pushed
+      }
+    },
+  }
+
+  return Option::Some(PhiDetector {
+    intervals: next_intervals,
+    window_size: det.window_size,
+    last_heartbeat_ms: Option::Some(ts_ms),
+    min_std_dev_ms: det.min_std_dev_ms,
+    threshold: det.threshold,
+    min_threshold: det.min_threshold,
+    max_threshold: det.max_threshold,
+    false_positive_count: det.false_positive_count,
+    total_heartbeats: det.total_heartbeats + 1,
+  })
+}
+
+/// Compute `Φ(now_ms) = -log10(P_later(now_ms - last_heartbeat))`.
+pub fn phi_compute(det: PhiDetector, now_ms: Int) : PhiEvaluation {
+  let has_last = match det.last_heartbeat_ms {
+    Option::Some(_) => true,
+    Option::None => false,
+  }
+  if !has_last || det.intervals.len() == 0 {
+    return PhiEvaluation {
+      phi: 0.0,
+      is_suspect: false,
+      mean_ms: 0.0,
+      stddev_ms: det.min_std_dev_ms,
+    }
+  }
+
+  let last_ms = match det.last_heartbeat_ms {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  let t_diff = if now_ms > last_ms { int_to_float(now_ms - last_ms) } else { 0.0 }
+
+  let mean_ms = match stats_mean(det.intervals) {
+    Result::Ok(m) => m,
+    Result::Err(_) => 100.0,
+  }
+  let raw_sd = match stats_stddev(det.intervals) {
+    Result::Ok(s) => s,
+    Result::Err(_) => det.min_std_dev_ms,
+  }
+  let sd = if raw_sd >= det.min_std_dev_ms { raw_sd } else { det.min_std_dev_ms }
+
+  let y = (t_diff - mean_ms) / sd
+  let z = y * (1.5976 + 0.070566 * y * y)
+  let p_later = if z > 27.0 {
+    0.000000000001
+  } else {
+    if z < -27.0 {
+      1.0
+    } else {
+      let raw_p = 1.0 / (1.0 + exp(z))
+      if raw_p < 0.000000000001 { 0.000000000001 } else { raw_p }
+    }
+  }
+  let phi = -log10(p_later)
+  let safe_phi = if phi < 0.0 { 0.0 } else { phi }
+
+  return PhiEvaluation {
+    phi: safe_phi,
+    is_suspect: safe_phi >= det.threshold,
+    mean_ms: mean_ms,
+    stddev_ms: sd,
+  }
+}
+
+/// Adaptively tune the Φ suspicion threshold based on observed healthy peaks or false positives.
+pub fn phi_tune_adaptive(
+det: PhiDetector,
+observed_healthy_phi: Float,
+false_positive: Bool
+) : PhiDetector {
+  let target = if false_positive {
+    max(det.threshold + 0.5, observed_healthy_phi + 1.0)
+  } else {
+    if det.threshold > observed_healthy_phi + 3.0 {
+      det.threshold - 0.25
+    } else {
+      det.threshold
+    }
+  }
+  let clamped = if target < det.min_threshold {
+    det.min_threshold
+  } else {
+    if target > det.max_threshold { det.max_threshold } else { target }
+  }
+  let next_fp = if false_positive { det.false_positive_count + 1 } else { det.false_positive_count }
+  return PhiDetector {
+    intervals: det.intervals,
+    window_size: det.window_size,
+    last_heartbeat_ms: det.last_heartbeat_ms,
+    min_std_dev_ms: det.min_std_dev_ms,
+    threshold: clamped,
+    min_threshold: det.min_threshold,
+    max_threshold: det.max_threshold,
+    false_positive_count: next_fp,
+    total_heartbeats: det.total_heartbeats,
+  }
+}
+
+/// Replay a sequence of heartbeat timestamps and evaluate Φ at each `probe_ms` timestamp.
+pub fn phi_replay_trace(
+det: PhiDetector,
+heartbeats_ms: List<Int>,
+probe_ms: List<Int>
+) : List<PhiEvaluation> {
+  let cur = det
+  let hn = heartbeats_ms.len()
+  for i in 0..hn {
+    let cur = match phi_heartbeat(cur, heartbeats_ms[i]) {
+      Option::Some(next) => next,
+      Option::None => cur,
+    }
+  }
+  let out : List<PhiEvaluation> = []
+  let pn = probe_ms.len()
+  for j in 0..pn {
+    let out = list_push(out, phi_compute(cur, probe_ms[j]))
+  }
+  return out
+}
+
+/// Verify structural invariants of `PhiDetector`.
+pub fn phi_invariants_hold(det: PhiDetector) : Bool {
+  if det.window_size < 2 || det.intervals.len() > det.window_size {
+    return false
+  }
+  if det.min_std_dev_ms < 1.0 || det.threshold < 1.0 {
+    return false
+  }
+  if det.false_positive_count < 0 || det.total_heartbeats < 0 {
+    return false
+  }
+  return true
+}

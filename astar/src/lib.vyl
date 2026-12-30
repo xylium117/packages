@@ -1,0 +1,927 @@
+use std::math
+use std::collections
+
+state AStarExpansions(t) : Int = 0
+state ReplanCycles(t) : Int = 0
+state JpsJumps(t) : Int = 0
+
+constraint NonNegativeExpansions {
+  forall t: AStarExpansions(t) >= 0
+}
+
+constraint NonNegativeReplans {
+  forall t: ReplanCycles(t) >= 0
+}
+
+constraint NonNegativeJumps {
+  forall t: JpsJumps(t) >= 0
+}
+
+branch record_replan(expansions: Int, jumps: Int) {
+  commit ~> AStarExpansions(t + 1) = AStarExpansions(t) + expansions
+  commit ~> ReplanCycles(t + 1) = ReplanCycles(t) + 1
+  commit ~> JpsJumps(t + 1) = JpsJumps(t) + jumps
+  revert ~> AStarExpansions(t + 1) = AStarExpansions(t)
+  revert ~> ReplanCycles(t + 1) = ReplanCycles(t)
+  revert ~> JpsJumps(t + 1) = JpsJumps(t)
+}
+
+pub struct GridMap {
+  width: Int,
+  height: Int,
+  blocked: List<Bool>,
+}
+
+pub struct GridPathResult {
+  found: Bool,
+  cost: Int,
+  path: List<Int>,
+}
+
+struct AStarNode {
+  f: Int,
+  h: Int,
+  id: Int,
+}
+
+struct DStarKeyNode {
+  k1: Int,
+  k2: Int,
+  id: Int,
+}
+
+pub struct DStarLite {
+  grid: GridMap,
+  start_id: Int,
+  goal_id: Int,
+  last_start_id: Int,
+  km: Int,
+  g: List<Int>,
+  rhs: List<Int>,
+  open_list: List<DStarKeyNode>,
+}
+
+fn inf_val() : Int {
+  return 1000000000
+}
+
+fn cost_cardinal() : Int {
+  return 10
+}
+
+fn cost_diagonal() : Int {
+  return 14
+}
+
+fn make_int_list(n: Int, val: Int) : List<Int> {
+  let res : List<Int> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+fn make_bool_list(n: Int, val: Bool) : List<Bool> {
+  let res : List<Bool> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+pub fn grid_new(width: Int, height: Int) : GridMap {
+  return GridMap { width: width, height: height, blocked: make_bool_list(width * height, false) }
+}
+
+pub fn grid_id(grid: GridMap, x: Int, y: Int) : Int {
+  return y * grid.width + x
+}
+
+pub fn grid_x(grid: GridMap, id: Int) : Int {
+  return id % grid.width
+}
+
+pub fn grid_y(grid: GridMap, id: Int) : Int {
+  return id / grid.width
+}
+
+pub fn grid_in_bounds(grid: GridMap, x: Int, y: Int) : Bool {
+  if x < 0 || x >= grid.width {
+    return false
+  }
+  if y < 0 || y >= grid.height {
+    return false
+  }
+  return true
+}
+
+pub fn grid_is_passable(grid: GridMap, x: Int, y: Int) : Bool {
+  if !grid_in_bounds(grid, x, y) {
+    return false
+  }
+  let idx = grid_id(grid, x, y)
+  return !grid.blocked[idx]
+}
+
+pub fn grid_set_blocked(grid: GridMap, x: Int, y: Int, val: Bool) : GridMap {
+  if !grid_in_bounds(grid, x, y) {
+    return grid
+  }
+  let idx = grid_id(grid, x, y)
+  let next_blocked = list_set(grid.blocked, idx, val)
+  return GridMap { width: grid.width, height: grid.height, blocked: next_blocked }
+}
+
+pub fn manhattan_dist(grid: GridMap, a: Int, b: Int) : Int {
+  let dx = abs(grid_x(grid, a) - grid_x(grid, b))
+  let dy = abs(grid_y(grid, a) - grid_y(grid, b))
+  return (dx + dy) * cost_cardinal()
+}
+
+pub fn chebyshev_dist(grid: GridMap, a: Int, b: Int) : Int {
+  let dx = abs(grid_x(grid, a) - grid_x(grid, b))
+  let dy = abs(grid_y(grid, a) - grid_y(grid, b))
+  return max(dx, dy) * cost_cardinal()
+}
+
+pub fn octile_dist_scaled(grid: GridMap, a: Int, b: Int) : Int {
+  let dx = abs(grid_x(grid, a) - grid_x(grid, b))
+  let dy = abs(grid_y(grid, a) - grid_y(grid, b))
+  let lo = min(dx, dy)
+  let hi = max(dx, dy)
+  return lo * cost_diagonal() + (hi - lo) * cost_cardinal()
+}
+
+fn heuristic_for_mode(grid: GridMap, a: Int, b: Int, allow_diag: Bool) : Int {
+  if allow_diag {
+    return octile_dist_scaled(grid, a, b)
+  }
+  return manhattan_dist(grid, a, b)
+}
+
+fn astar_heap_less(a: AStarNode, b: AStarNode) : Bool {
+  if a.f != b.f {
+    return a.f < b.f
+  }
+  if a.h != b.h {
+    return a.h < b.h
+  }
+  return a.id < b.id
+}
+
+fn astar_heap_push(heap: List<AStarNode>, item: AStarNode) : List<AStarNode> {
+  let h = list_push(heap, item)
+  let idx = h.len() - 1
+  let done = false
+  while idx > 0 && !done {
+    let p = (idx - 1) / 2
+    if astar_heap_less(h[idx], h[p]) {
+      let tmp = h[p]
+      let h = list_set(h, p, h[idx])
+      let h = list_set(h, idx, tmp)
+      let idx = p
+    } else {
+      let done = true
+    }
+  }
+  return h
+}
+
+fn astar_heap_pop(heap: List<AStarNode>) : (AStarNode, List<AStarNode>) {
+  let top = heap[0]
+  let n = heap.len()
+  if n == 1 {
+    return (top, [])
+  }
+  let h = list_set(heap, 0, heap[n - 1])
+  let h = list_slice(h, 0, n - 1)
+  let sz = h.len()
+  let idx = 0
+  let done = false
+  while !done {
+    let left = 2 * idx + 1
+    let right = 2 * idx + 2
+    let smallest = idx
+    if left < sz {
+      if astar_heap_less(h[left], h[smallest]) {
+        let smallest = left
+      }
+    }
+    if right < sz {
+      if astar_heap_less(h[right], h[smallest]) {
+        let smallest = right
+      }
+    }
+    if smallest != idx {
+      let tmp = h[idx]
+      let h = list_set(h, idx, h[smallest])
+      let h = list_set(h, smallest, tmp)
+      let idx = smallest
+    } else {
+      let done = true
+    }
+  }
+  return (top, h)
+}
+
+fn reverse_int_list(v: List<Int>) : List<Int> {
+  let out : List<Int> = []
+  let i = v.len() - 1
+  while i >= 0 {
+    let out = list_push(out, v[i])
+    let i = i - 1
+  }
+  return out
+}
+
+fn build_grid_path(parent: List<Int>, start_id: Int, goal_id: Int) : List<Int> {
+  let rev : List<Int> = []
+  let cur = goal_id
+  let done = false
+  while cur != -1 && !done {
+    let rev = list_push(rev, cur)
+    if cur == start_id {
+      let done = true
+    } else {
+      let cur = parent[cur]
+    }
+  }
+  if rev.len() == 0 {
+    return []
+  }
+  if rev[rev.len() - 1] != start_id {
+    return []
+  }
+  return reverse_int_list(rev)
+}
+
+fn can_step_diag(grid: GridMap, x: Int, y: Int, dx: Int, dy: Int) : Bool {
+  if !grid_is_passable(grid, x + dx, y + dy) {
+    return false
+  }
+  if dx != 0 && dy != 0 {
+    if !grid_is_passable(grid, x + dx, y) {
+      return false
+    }
+    if !grid_is_passable(grid, x, y + dy) {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn astar_grid(grid: GridMap, start_id: Int, goal_id: Int, allow_diag: Bool) : GridPathResult {
+  let inf = inf_val()
+  let n = grid.width * grid.height
+  if start_id < 0 || start_id >= n || goal_id < 0 || goal_id >= n {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if grid.blocked[start_id] || grid.blocked[goal_id] {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if start_id == goal_id {
+    return GridPathResult { found: true, cost: 0, path: [start_id] }
+  }
+
+  let g_score = list_set(make_int_list(n, inf), start_id, 0)
+  let parent = make_int_list(n, -1)
+  let closed = make_bool_list(n, false)
+  let h0 = heuristic_for_mode(grid, start_id, goal_id, allow_diag)
+  let heap = astar_heap_push([], AStarNode { f: h0, h: h0, id: start_id })
+
+  let dxs = [1, -1, 0, 0, 1, 1, -1, -1]
+  let dys = [0, 0, 1, -1, 1, -1, 1, -1]
+  let limit_dirs = if allow_diag { 8 } else { 4 }
+  let reached = false
+
+  while heap.len() > 0 && !reached {
+    let popped = astar_heap_pop(heap)
+    let cur = popped[0]
+    let heap = popped[1]
+    let u = cur.id
+    if !closed[u] {
+      let closed = list_set(closed, u, true)
+      if u == goal_id {
+        let reached = true
+      } else {
+        let ux = grid_x(grid, u)
+        let uy = grid_y(grid, u)
+        for d in 0..limit_dirs {
+          let dx = dxs[d]
+          let dy = dys[d]
+          if can_step_diag(grid, ux, uy, dx, dy) {
+            let v = grid_id(grid, ux + dx, uy + dy)
+            if !closed[v] {
+              let step_cost = if dx != 0 && dy != 0 { cost_diagonal() } else { cost_cardinal() }
+              let tent_g = g_score[u] + step_cost
+              if tent_g < g_score[v] || (tent_g == g_score[v] && u < parent[v]) {
+                let g_score = list_set(g_score, v, tent_g)
+                let parent = list_set(parent, v, u)
+                let hv = heuristic_for_mode(grid, v, goal_id, allow_diag)
+                let heap = astar_heap_push(heap, AStarNode { f: tent_g + hv, h: hv, id: v })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if g_score[goal_id] >= inf {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  return GridPathResult { found: true, cost: g_score[goal_id], path: build_grid_path(parent, start_id, goal_id) }
+}
+
+fn ida_dfs(
+grid: GridMap,
+u: Int,
+goal_id: Int,
+g_val: Int,
+bound: Int,
+allow_diag: Bool,
+on_path: List<Bool>,
+path: List<Int>
+) : (Int, List<Int>) {
+  let inf = inf_val()
+  let f = g_val + heuristic_for_mode(grid, u, goal_id, allow_diag)
+  if f > bound {
+    return (f, path)
+  }
+  if u == goal_id {
+    return (-1, path)
+  }
+
+  let dxs = [1, -1, 0, 0, 1, 1, -1, -1]
+  let dys = [0, 0, 1, -1, 1, -1, 1, -1]
+  let limit_dirs = if allow_diag { 8 } else { 4 }
+  let ux = grid_x(grid, u)
+  let uy = grid_y(grid, u)
+  let min_exceeded = inf
+  let found_path = path
+
+  for d in 0..limit_dirs {
+    if min_exceeded != -1 {
+      let dx = dxs[d]
+      let dy = dys[d]
+      if can_step_diag(grid, ux, uy, dx, dy) {
+        let v = grid_id(grid, ux + dx, uy + dy)
+        if !on_path[v] {
+          let step_cost = if dx != 0 && dy != 0 { cost_diagonal() } else { cost_cardinal() }
+          let next_on_path = list_set(on_path, v, true)
+          let next_path = list_push(path, v)
+          let rec = ida_dfs(grid, v, goal_id, g_val + step_cost, bound, allow_diag, next_on_path, next_path)
+          let t = rec[0]
+          if t == -1 {
+            let min_exceeded = -1
+            let found_path = rec[1]
+          } else {
+            if t < min_exceeded {
+              let min_exceeded = t
+            }
+          }
+        }
+      }
+    }
+  }
+  return (min_exceeded, found_path)
+}
+
+pub fn ida_star_grid(grid: GridMap, start_id: Int, goal_id: Int, allow_diag: Bool) : GridPathResult {
+  let inf = inf_val()
+  let n = grid.width * grid.height
+  if start_id < 0 || start_id >= n || goal_id < 0 || goal_id >= n {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if grid.blocked[start_id] || grid.blocked[goal_id] {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if start_id == goal_id {
+    return GridPathResult { found: true, cost: 0, path: [start_id] }
+  }
+
+  let on_path = list_set(make_bool_list(n, false), start_id, true)
+  let bound = heuristic_for_mode(grid, start_id, goal_id, allow_diag)
+  let done = false
+  let final_res = GridPathResult { found: false, cost: inf, path: [] }
+
+  while bound < inf && !done {
+    let rec = ida_dfs(grid, start_id, goal_id, 0, bound, allow_diag, on_path, [start_id])
+    let t = rec[0]
+    if t == -1 {
+      let path = rec[1]
+      let cost = 0
+      for i in 1..path.len() {
+        let x0 = grid_x(grid, path[i - 1])
+        let y0 = grid_y(grid, path[i - 1])
+        let x1 = grid_x(grid, path[i])
+        let y1 = grid_y(grid, path[i])
+        if x0 != x1 && y0 != y1 {
+          let cost = cost + cost_diagonal()
+        } else {
+          let cost = cost + cost_cardinal()
+        }
+      }
+      let final_res = GridPathResult { found: true, cost: cost, path: path }
+      let done = true
+    } else {
+      if t >= inf {
+        let done = true
+      } else {
+        let bound = t
+      }
+    }
+  }
+  return final_res
+}
+
+fn jps_jump(grid: GridMap, x: Int, y: Int, dx: Int, dy: Int, goal_id: Int) : Int {
+  let nx = x + dx
+  let ny = y + dy
+  if !can_step_diag(grid, x, y, dx, dy) {
+    return -1
+  }
+  let nid = grid_id(grid, nx, ny)
+  if nid == goal_id {
+    return nid
+  }
+  if dx != 0 && dy != 0 {
+    if (grid_is_passable(grid, nx - dx, ny + dy) && !grid_is_passable(grid, nx - dx, ny)) ||
+    (grid_is_passable(grid, nx + dx, ny - dy) && !grid_is_passable(grid, nx, ny - dy)) {
+      return nid
+    }
+    if jps_jump(grid, nx, ny, dx, 0, goal_id) != -1 {
+      return nid
+    }
+    if jps_jump(grid, nx, ny, 0, dy, goal_id) != -1 {
+      return nid
+    }
+  } else {
+    if dx != 0 {
+      if (grid_is_passable(grid, nx - dx, ny + 1) == false && grid_is_passable(grid, nx, ny + 1)) ||
+      (grid_is_passable(grid, nx - dx, ny - 1) == false && grid_is_passable(grid, nx, ny - 1)) {
+        return nid
+      }
+    } else {
+      if (grid_is_passable(grid, nx + 1, ny - dy) == false && grid_is_passable(grid, nx + 1, ny)) ||
+      (grid_is_passable(grid, nx - 1, ny - dy) == false && grid_is_passable(grid, nx - 1, ny)) {
+        return nid
+      }
+    }
+  }
+  return jps_jump(grid, nx, ny, dx, dy, goal_id)
+}
+
+fn jps_step_cost(grid: GridMap, a: Int, b: Int) : Int {
+  let dx = abs(grid_x(grid, a) - grid_x(grid, b))
+  let dy = abs(grid_y(grid, a) - grid_y(grid, b))
+  let lo = min(dx, dy)
+  let hi = max(dx, dy)
+  return lo * cost_diagonal() + (hi - lo) * cost_cardinal()
+}
+
+pub fn jps_grid(grid: GridMap, start_id: Int, goal_id: Int) : GridPathResult {
+  let inf = inf_val()
+  let n = grid.width * grid.height
+  if start_id < 0 || start_id >= n || goal_id < 0 || goal_id >= n {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if grid.blocked[start_id] || grid.blocked[goal_id] {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  if start_id == goal_id {
+    return GridPathResult { found: true, cost: 0, path: [start_id] }
+  }
+
+  let g_score = list_set(make_int_list(n, inf), start_id, 0)
+  let parent = make_int_list(n, -1)
+  let closed = make_bool_list(n, false)
+  let h0 = octile_dist_scaled(grid, start_id, goal_id)
+  let heap = astar_heap_push([], AStarNode { f: h0, h: h0, id: start_id })
+  let all_dx = [1, -1, 0, 0, 1, 1, -1, -1]
+  let all_dy = [0, 0, 1, -1, 1, -1, 1, -1]
+  let reached = false
+
+  while heap.len() > 0 && !reached {
+    let popped = astar_heap_pop(heap)
+    let cur = popped[0]
+    let heap = popped[1]
+    let u = cur.id
+    if !closed[u] {
+      let closed = list_set(closed, u, true)
+      if u == goal_id {
+        let reached = true
+      } else {
+        let ux = grid_x(grid, u)
+        let uy = grid_y(grid, u)
+        let succs : List<Int> = []
+        if parent[u] == -1 {
+          for d in 0..8 {
+            let jp = jps_jump(grid, ux, uy, all_dx[d], all_dy[d], goal_id)
+            if jp != -1 {
+              let succs = list_push(succs, jp)
+            }
+          }
+        } else {
+          let px = grid_x(grid, parent[u])
+          let py = grid_y(grid, parent[u])
+          let dx = clamp_int(ux - px, -1, 1)
+          let dy = clamp_int(uy - py, -1, 1)
+          if dx != 0 && dy != 0 {
+            let jp_diag = jps_jump(grid, ux, uy, dx, dy, goal_id)
+            if jp_diag != -1 { let succs = list_push(succs, jp_diag) }
+            let jp_x = jps_jump(grid, ux, uy, dx, 0, goal_id)
+            if jp_x != -1 { let succs = list_push(succs, jp_x) }
+            let jp_y = jps_jump(grid, ux, uy, 0, dy, goal_id)
+            if jp_y != -1 { let succs = list_push(succs, jp_y) }
+            if !grid_is_passable(grid, ux - dx, uy) {
+              let jf1 = jps_jump(grid, ux, uy, -dx, dy, goal_id)
+              if jf1 != -1 { let succs = list_push(succs, jf1) }
+            }
+            if !grid_is_passable(grid, ux, uy - dy) {
+              let jf2 = jps_jump(grid, ux, uy, dx, -dy, goal_id)
+              if jf2 != -1 { let succs = list_push(succs, jf2) }
+            }
+          } else {
+            if dx != 0 {
+              let jp_fwd = jps_jump(grid, ux, uy, dx, 0, goal_id)
+              if jp_fwd != -1 { let succs = list_push(succs, jp_fwd) }
+              if !grid_is_passable(grid, ux - dx, uy + 1) {
+                let jf1 = jps_jump(grid, ux, uy, 0, 1, goal_id)
+                if jf1 != -1 { let succs = list_push(succs, jf1) }
+              }
+              if !grid_is_passable(grid, ux - dx, uy - 1) {
+                let jf2 = jps_jump(grid, ux, uy, 0, -1, goal_id)
+                if jf2 != -1 { let succs = list_push(succs, jf2) }
+              }
+            } else {
+              let jp_fwd = jps_jump(grid, ux, uy, 0, dy, goal_id)
+              if jp_fwd != -1 { let succs = list_push(succs, jp_fwd) }
+              if !grid_is_passable(grid, ux + 1, uy - dy) {
+                let jf1 = jps_jump(grid, ux, uy, 1, 0, goal_id)
+                if jf1 != -1 { let succs = list_push(succs, jf1) }
+              }
+              if !grid_is_passable(grid, ux - 1, uy - dy) {
+                let jf2 = jps_jump(grid, ux, uy, -1, 0, goal_id)
+                if jf2 != -1 { let succs = list_push(succs, jf2) }
+              }
+            }
+          }
+        }
+
+        for i in 0..succs.len() {
+          let v = succs[i]
+          if !closed[v] {
+            let tent_g = g_score[u] + jps_step_cost(grid, u, v)
+            if tent_g < g_score[v] {
+              let g_score = list_set(g_score, v, tent_g)
+              let parent = list_set(parent, v, u)
+              let hv = octile_dist_scaled(grid, v, goal_id)
+              let heap = astar_heap_push(heap, AStarNode { f: tent_g + hv, h: hv, id: v })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if g_score[goal_id] >= inf {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  return GridPathResult { found: true, cost: g_score[goal_id], path: build_grid_path(parent, start_id, goal_id) }
+}
+
+fn dstar_key_less(a: DStarKeyNode, b: DStarKeyNode) : Bool {
+  if a.k1 != b.k1 {
+    return a.k1 < b.k1
+  }
+  if a.k2 != b.k2 {
+    return a.k2 < b.k2
+  }
+  return a.id < b.id
+}
+
+fn dstar_calc_key(ds: DStarLite, u: Int) : DStarKeyNode {
+  let m = min(ds.g[u], ds.rhs[u])
+  let h = manhattan_dist(ds.grid, ds.start_id, u)
+  return DStarKeyNode { k1: m + h + ds.km, k2: m, id: u }
+}
+
+fn dstar_remove_node(open_list: List<DStarKeyNode>, u: Int) : List<DStarKeyNode> {
+  let out : List<DStarKeyNode> = []
+  for i in 0..open_list.len() {
+    if open_list[i].id != u {
+      let out = list_push(out, open_list[i])
+    }
+  }
+  return out
+}
+
+fn dstar_top_key(ds: DStarLite) : DStarKeyNode {
+  let inf = inf_val()
+  if ds.open_list.len() == 0 {
+    return DStarKeyNode { k1: inf, k2: inf, id: -1 }
+  }
+  let best = ds.open_list[0]
+  for i in 1..ds.open_list.len() {
+    if dstar_key_less(ds.open_list[i], best) {
+      let best = ds.open_list[i]
+    }
+  }
+  return best
+}
+
+fn dstar_pop_best(open_list: List<DStarKeyNode>) : (DStarKeyNode, List<DStarKeyNode>) {
+  let best_idx = 0
+  for i in 1..open_list.len() {
+    if dstar_key_less(open_list[i], open_list[best_idx]) {
+      let best_idx = i
+    }
+  }
+  let best = open_list[best_idx]
+  let n = open_list.len()
+  let next_list = list_set(open_list, best_idx, open_list[n - 1])
+  let next_list = list_slice(next_list, 0, n - 1)
+  return (best, next_list)
+}
+
+fn dstar_update_vertex(ds: DStarLite, u: Int) : DStarLite {
+  let inf = inf_val()
+  let rhs = ds.rhs
+  if u != ds.goal_id {
+    let ux = grid_x(ds.grid, u)
+    let uy = grid_y(ds.grid, u)
+    let dxs = [1, -1, 0, 0]
+    let dys = [0, 0, 1, -1]
+    let best_rhs = inf
+    if !ds.grid.blocked[u] {
+      for d in 0..4 {
+        let nx = ux + dxs[d]
+        let ny = uy + dys[d]
+        if grid_is_passable(ds.grid, nx, ny) {
+          let v = grid_id(ds.grid, nx, ny)
+          let cand = ds.g[v] + cost_cardinal()
+          if cand < best_rhs {
+            let best_rhs = cand
+          }
+        }
+      }
+    }
+    let rhs = list_set(rhs, u, best_rhs)
+  }
+  let open_list = dstar_remove_node(ds.open_list, u)
+  let next_ds = DStarLite {
+    grid: ds.grid,
+    start_id: ds.start_id,
+    goal_id: ds.goal_id,
+    last_start_id: ds.last_start_id,
+    km: ds.km,
+    g: ds.g,
+    rhs: rhs,
+    open_list: open_list,
+  }
+  if next_ds.g[u] != next_ds.rhs[u] {
+    let next_open = list_push(next_ds.open_list, dstar_calc_key(next_ds, u))
+    return DStarLite {
+      grid: next_ds.grid,
+      start_id: next_ds.start_id,
+      goal_id: next_ds.goal_id,
+      last_start_id: next_ds.last_start_id,
+      km: next_ds.km,
+      g: next_ds.g,
+      rhs: next_ds.rhs,
+      open_list: next_open,
+    }
+  }
+  return next_ds
+}
+
+pub fn dstar_lite_init(grid: GridMap, start_id: Int, goal_id: Int) : DStarLite {
+  let inf = inf_val()
+  let n = grid.width * grid.height
+  let g = make_int_list(n, inf)
+  let rhs = list_set(make_int_list(n, inf), goal_id, 0)
+  let ds0 = DStarLite {
+    grid: grid,
+    start_id: start_id,
+    goal_id: goal_id,
+    last_start_id: start_id,
+    km: 0,
+    g: g,
+    rhs: rhs,
+    open_list: [],
+  }
+  let k0 = dstar_calc_key(ds0, goal_id)
+  return DStarLite {
+    grid: grid,
+    start_id: start_id,
+    goal_id: goal_id,
+    last_start_id: start_id,
+    km: 0,
+    g: g,
+    rhs: rhs,
+    open_list: [k0],
+  }
+}
+
+pub fn dstar_lite_compute_shortest_path(ds_in: DStarLite) : DStarLite {
+  let inf = inf_val()
+  let ds = ds_in
+  let done = false
+  let dxs = [1, -1, 0, 0]
+  let dys = [0, 0, 1, -1]
+
+  while ds.open_list.len() > 0 && !done {
+    let k_old = dstar_top_key(ds)
+    let k_start = dstar_calc_key(ds, ds.start_id)
+    if !dstar_key_less(k_old, k_start) && ds.rhs[ds.start_id] == ds.g[ds.start_id] {
+      let done = true
+    } else {
+      let popped = dstar_pop_best(ds.open_list)
+      let u = popped[0].id
+      let ds = DStarLite {
+        grid: ds.grid,
+        start_id: ds.start_id,
+        goal_id: ds.goal_id,
+        last_start_id: ds.last_start_id,
+        km: ds.km,
+        g: ds.g,
+        rhs: ds.rhs,
+        open_list: popped[1],
+      }
+      let k_new = dstar_calc_key(ds, u)
+      if dstar_key_less(k_old, k_new) {
+        let ds = DStarLite {
+          grid: ds.grid,
+          start_id: ds.start_id,
+          goal_id: ds.goal_id,
+          last_start_id: ds.last_start_id,
+          km: ds.km,
+          g: ds.g,
+          rhs: ds.rhs,
+          open_list: list_push(ds.open_list, k_new),
+        }
+      } else {
+        let ux = grid_x(ds.grid, u)
+        let uy = grid_y(ds.grid, u)
+        if ds.g[u] > ds.rhs[u] {
+          let next_g = list_set(ds.g, u, ds.rhs[u])
+          let ds = DStarLite {
+            grid: ds.grid,
+            start_id: ds.start_id,
+            goal_id: ds.goal_id,
+            last_start_id: ds.last_start_id,
+            km: ds.km,
+            g: next_g,
+            rhs: ds.rhs,
+            open_list: ds.open_list,
+          }
+          for d in 0..4 {
+            let nx = ux + dxs[d]
+            let ny = uy + dys[d]
+            if grid_in_bounds(ds.grid, nx, ny) {
+              let ds = dstar_update_vertex(ds, grid_id(ds.grid, nx, ny))
+            }
+          }
+        } else {
+          let next_g = list_set(ds.g, u, inf)
+          let ds = DStarLite {
+            grid: ds.grid,
+            start_id: ds.start_id,
+            goal_id: ds.goal_id,
+            last_start_id: ds.last_start_id,
+            km: ds.km,
+            g: next_g,
+            rhs: ds.rhs,
+            open_list: ds.open_list,
+          }
+          let ds = dstar_update_vertex(ds, u)
+          for d in 0..4 {
+            let nx = ux + dxs[d]
+            let ny = uy + dys[d]
+            if grid_in_bounds(ds.grid, nx, ny) {
+              let ds = dstar_update_vertex(ds, grid_id(ds.grid, nx, ny))
+            }
+          }
+        }
+      }
+    }
+  }
+  return ds
+}
+
+pub fn dstar_lite_set_obstacle(ds_in: DStarLite, x: Int, y: Int, blocked: Bool) : DStarLite {
+  if !grid_in_bounds(ds_in.grid, x, y) {
+    return ds_in
+  }
+  let next_km = ds_in.km + manhattan_dist(ds_in.grid, ds_in.last_start_id, ds_in.start_id)
+  let next_grid = grid_set_blocked(ds_in.grid, x, y, blocked)
+  let ds = DStarLite {
+    grid: next_grid,
+    start_id: ds_in.start_id,
+    goal_id: ds_in.goal_id,
+    last_start_id: ds_in.start_id,
+    km: next_km,
+    g: ds_in.g,
+    rhs: ds_in.rhs,
+    open_list: ds_in.open_list,
+  }
+  let u = grid_id(ds.grid, x, y)
+  let ds = dstar_update_vertex(ds, u)
+  let dxs = [1, -1, 0, 0]
+  let dys = [0, 0, 1, -1]
+  for d in 0..4 {
+    let nx = x + dxs[d]
+    let ny = y + dys[d]
+    if grid_in_bounds(ds.grid, nx, ny) {
+      let ds = dstar_update_vertex(ds, grid_id(ds.grid, nx, ny))
+    }
+  }
+  return dstar_lite_compute_shortest_path(ds)
+}
+
+pub fn dstar_lite_extract_path(ds: DStarLite) : GridPathResult {
+  let inf = inf_val()
+  if ds.g[ds.start_id] >= inf {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  let path : List<Int> = [ds.start_id]
+  let cur = ds.start_id
+  let max_steps = ds.grid.width * ds.grid.height + 1
+  let steps = 0
+  let dxs = [1, -1, 0, 0]
+  let dys = [0, 0, 1, -1]
+  let failed = false
+
+  while cur != ds.goal_id && steps < max_steps && !failed {
+    let cx = grid_x(ds.grid, cur)
+    let cy = grid_y(ds.grid, cur)
+    let best_next = -1
+    let best_val = inf
+    for d in 0..4 {
+      let nx = cx + dxs[d]
+      let ny = cy + dys[d]
+      if grid_is_passable(ds.grid, nx, ny) {
+        let v = grid_id(ds.grid, nx, ny)
+        if ds.g[v] < best_val {
+          let best_val = ds.g[v]
+          let best_next = v
+        }
+      }
+    }
+    if best_next == -1 || best_val >= inf {
+      let failed = true
+    } else {
+      let path = list_push(path, best_next)
+      let cur = best_next
+      let steps = steps + 1
+    }
+  }
+  if failed || cur != ds.goal_id {
+    return GridPathResult { found: false, cost: inf, path: [] }
+  }
+  return GridPathResult { found: true, cost: ds.g[ds.start_id], path: path }
+}
+
+pub fn verify_admissible(grid: GridMap, goal_id: Int, allow_diag: Bool) : Bool {
+  let n = grid.width * grid.height
+  for u in 0..n {
+    if !grid.blocked[u] {
+      let res = astar_grid(grid, u, goal_id, allow_diag)
+      if res.found {
+        let h = heuristic_for_mode(grid, u, goal_id, allow_diag)
+        if h > res.cost {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+pub fn verify_consistent(grid: GridMap, goal_id: Int, allow_diag: Bool) : Bool {
+  let n = grid.width * grid.height
+  let dxs = [1, -1, 0, 0, 1, 1, -1, -1]
+  let dys = [0, 0, 1, -1, 1, -1, 1, -1]
+  let limit_dirs = if allow_diag { 8 } else { 4 }
+  for u in 0..n {
+    if !grid.blocked[u] {
+      let ux = grid_x(grid, u)
+      let uy = grid_y(grid, u)
+      let hu = heuristic_for_mode(grid, u, goal_id, allow_diag)
+      for d in 0..limit_dirs {
+        let dx = dxs[d]
+        let dy = dys[d]
+        if can_step_diag(grid, ux, uy, dx, dy) {
+          let v = grid_id(grid, ux + dx, uy + dy)
+          let step_cost = if dx != 0 && dy != 0 { cost_diagonal() } else { cost_cardinal() }
+          let hv = heuristic_for_mode(grid, v, goal_id, allow_diag)
+          if hu > step_cost + hv {
+            return false
+          }
+        }
+      }
+    }
+  }
+  return true
+}

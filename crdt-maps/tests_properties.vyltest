@@ -1,0 +1,60 @@
+/// Property-based, convergence, GC & JSON-Patch tests (● VERIFIED) for `@veyll/crdt-maps`.
+
+use std::json
+use src::lib
+
+test property_awormap_nested_dot_kernel_convergence {
+  let m0 = awormap_put(awormap_new(), ["user", "profile"], "name", json_str("Alice"), "r1")
+  let m1 = awormap_put(m0, ["user", "profile"], "active", json_bool(true), "r1")
+
+  // Concurrent branch A: removes submap ["user", "profile"]
+  let branch_a = awormap_remove_submap(m1, ["user"], "profile")
+  // Concurrent branch B: adds a new key inside ["user", "profile"]
+  let branch_b = awormap_put(m1, ["user", "profile"], "role", json_str("admin"), "r2")
+
+  // Add-wins recursive dot-kernel convergence (commutative)
+  let merged_ab = awormap_merge(branch_a, branch_b)
+  let merged_ba = awormap_merge(branch_b, branch_a)
+  assert json_eq_canonical(awormap_to_json(merged_ab), awormap_to_json(merged_ba))
+
+  // "role" survives; "name" was observed by branch_a so it stays removed
+  assert awormap_get(merged_ab, ["user", "profile"], "name").is_none()
+  assert match awormap_get(merged_ab, ["user", "profile"], "role") {
+    Option::Some(v) => match json_as_str(v) { Option::Some(s) => s == "admin", Option::None => false },
+    Option::None => false,
+  }
+}
+
+test property_awormap_gc_and_json_patch_export {
+  let m0 = awormap_put(awormap_new(), ["cfg"], "theme", json_str("light"), "r1")
+  let m1 = awormap_put(m0, ["cfg"], "retries", json_num(3.0), "r1")
+  let m2 = awormap_put(m1, ["cfg"], "theme", json_str("dark"), "r1")
+  let m3 = awormap_remove(m2, ["cfg"], "retries")
+  let m4 = awormap_put(m3, ["cfg"], "lang", json_str("en"), "r1")
+
+  let gc_m = awormap_gc(m4)
+  assert json_eq_canonical(awormap_to_json(m4), awormap_to_json(gc_m))
+  assert gc_m.ctx.cloud.len() == 0
+
+  let patch = awormap_json_patch(m0, gc_m)
+  // Expect add /cfg/lang and replace /cfg/theme
+  assert json_array_len(patch) == 2
+}
+
+test property_lwwmap_merge_tombstone_and_gc {
+  let a = lwwmap_put(lwwmap_new(), "a/x", json_str("v1"), 10, "r1")
+  let b = lwwmap_remove(lwwmap_new(), "a/x", 12, "r2")
+  let m = lwwmap_merge(a, b)
+  assert lwwmap_get(m, "a/x").is_none()
+
+  let gc = lwwmap_gc(m, 12)
+  assert map_len(gc.entries) == 0
+}
+
+test witness_reversible_map_strand {
+  apply_map_mutation(3, 1)
+  run_gc_cycle(1)
+  assert LiveEntries(2) == 3
+  assert TombstoneCount(2) == 0
+  assert GcEpoch(2) == 2
+}

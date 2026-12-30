@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/linalg-sparse"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "CSR/CSC sparse matrix engine with Conjugate Gradient, GMRES, BiCGSTAB, and incomplete LU preconditioners"
+license = "MIT OR Apache-2.0"
+keywords = ["sparse", "linalg", "csr", "csc", "cg", "gmres", "bicgstab", "ilu"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+SolverItersNonNeg = "forall t: SolverIters(t) >= 0"
+ActiveRowsNonNeg = "forall t: ActiveRows(t) >= 0"
+ConvergenceFlagValid = "forall t: LastConverged(t) >= 0"

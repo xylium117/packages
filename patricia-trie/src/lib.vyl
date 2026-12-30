@@ -1,0 +1,972 @@
+/// `@core/patricia-trie` — Canonical Nibble-Compressed Patricia Merkle Trie (Strand).
+///
+/// Implements:
+/// - Nibble-compressed `Leaf`, `Extension`, and 16-way `Branch` nodes in a persistent arena
+/// - Automatic path splitting on insert and canonical re-compression on delete
+/// - Deterministic BLAKE3 Merkle node hashing (`std::hash`)
+/// - Prefix/inclusion/non-inclusion proofs (`trie_prove_prefix`, `trie_verify_prefix_proof`)
+/// - Structural state diffs (`trie_diff`), mark-and-sweep pruning (`trie_prune`),
+///   and deterministic snapshot serialization (`trie_snapshot`).
+
+use std::collections
+use std::hash
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state TrieTick(t) : Int = 0
+state TrieKeyCount(t) : Int = 0
+state TrieNodeCount(t) : Int = 0
+state TrieRootValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: TrieTick(t) >= 0
+}
+
+constraint NonNegativeKeys {
+  forall t: TrieKeyCount(t) >= 0
+}
+
+constraint NodesCoverKeys {
+  forall t: TrieNodeCount(t) >= TrieKeyCount(t)
+}
+
+constraint RootIntegrity {
+  forall t: TrieRootValid(t) == 1
+}
+
+branch trie_commit_insert(delta_keys: Int, delta_nodes: Int) {
+  commit ~> TrieTick(t + 1) = TrieTick(t) + 1
+  commit ~> TrieKeyCount(t + 1) = TrieKeyCount(t) + delta_keys
+  commit ~> TrieNodeCount(t + 1) = TrieNodeCount(t) + delta_nodes
+  revert ~> TrieTick(t + 1) = TrieTick(t)
+  revert ~> TrieKeyCount(t + 1) = TrieKeyCount(t)
+  revert ~> TrieNodeCount(t + 1) = TrieNodeCount(t)
+}
+
+branch trie_commit_prune(removed_nodes: Int) {
+  commit ~> TrieTick(t + 1) = TrieTick(t) + 1
+  commit ~> TrieNodeCount(t + 1) = TrieNodeCount(t) - removed_nodes
+  revert ~> TrieTick(t + 1) = TrieTick(t)
+  revert ~> TrieNodeCount(t + 1) = TrieNodeCount(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum NodeKind {
+  Leaf,
+  Extension,
+  Branch,
+}
+
+pub struct TrieNode {
+  kind: NodeKind,
+  path: List<Int>,
+  key: String,
+  val: Int,
+  has_val: Bool,
+  child: Int,
+  children: List<Int>,
+  hash: String,
+}
+
+pub struct PatriciaTrie {
+  nodes: List<TrieNode>,
+  root_id: Int,
+  root_hash: String,
+  key_count: Int,
+  tick: Int,
+}
+
+pub struct TrieEntry {
+  key: String,
+  val: Int,
+}
+
+pub enum TrieDiffKind {
+  Added,
+  Removed,
+  Modified,
+}
+
+pub struct TrieDiffEntry {
+  key: String,
+  kind: TrieDiffKind,
+  old_val: Option<Int>,
+  new_val: Option<Int>,
+}
+
+pub struct TrieProofStep {
+  kind: NodeKind,
+  path: List<Int>,
+  key: String,
+  val: Int,
+  has_val: Bool,
+  child_idx: Int,
+  child_hashes: List<String>,
+  node_hash: String,
+}
+
+pub struct TriePrefixProof {
+  key: String,
+  nibbles: List<Int>,
+  included: Bool,
+  val: Int,
+  steps: List<TrieProofStep>,
+  root_hash: String,
+}
+
+pub struct TrieSnapshot {
+  root_hash: String,
+  key_count: Int,
+  node_count: Int,
+  serialized: String,
+  digest: String,
+}
+
+// ── Nibble & Hashing Helpers ───────────────────────────────────────────────
+
+fn empty_hash() : String {
+  return blake3_str("MPT_EMPTY_NODE_V1")
+}
+
+fn hex_nibble(ch: String) : Int {
+  if ch == "0" { return 0 }
+  if ch == "1" { return 1 }
+  if ch == "2" { return 2 }
+  if ch == "3" { return 3 }
+  if ch == "4" { return 4 }
+  if ch == "5" { return 5 }
+  if ch == "6" { return 6 }
+  if ch == "7" { return 7 }
+  if ch == "8" { return 8 }
+  if ch == "9" { return 9 }
+  if ch == "a" || ch == "A" { return 10 }
+  if ch == "b" || ch == "B" { return 11 }
+  if ch == "c" || ch == "C" { return 12 }
+  if ch == "d" || ch == "D" { return 13 }
+  if ch == "e" || ch == "E" { return 14 }
+  return 15
+}
+
+fn nibble_hex(n: Int) : String {
+  if n == 0 { return "0" }
+  if n == 1 { return "1" }
+  if n == 2 { return "2" }
+  if n == 3 { return "3" }
+  if n == 4 { return "4" }
+  if n == 5 { return "5" }
+  if n == 6 { return "6" }
+  if n == 7 { return "7" }
+  if n == 8 { return "8" }
+  if n == 9 { return "9" }
+  if n == 10 { return "a" }
+  if n == 11 { return "b" }
+  if n == 12 { return "c" }
+  if n == 13 { return "d" }
+  if n == 14 { return "e" }
+  return "f"
+}
+
+/// Convert `key` to its canonical 64-nibble BLAKE3 path.
+pub fn key_to_nibbles(key: String) : List<Int> {
+  let dig = blake3_str(key)
+  let out : List<Int> = []
+  let start = if str_starts_with(dig, "0x") { 2 } else { 0 }
+  for i in 0..64 {
+    let ch = str_slice_chars(dig, start + i, start + i + 1)
+    let out = list_push(out, hex_nibble(ch))
+  }
+  return out
+}
+
+fn nibbles_to_str(nibs: List<Int>) : String {
+  let out = ""
+  let n = nibs.len()
+  for i in 0..n {
+    let out = out + nibble_hex(nibs[i])
+  }
+  return out
+}
+
+fn common_prefix_len(a: List<Int>, b: List<Int>) : Int {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  let i = 0
+  let done = false
+  while i < n && !done {
+    if a[i] == b[i] {
+      let i = i + 1
+    } else {
+      let done = true
+    }
+  }
+  return i
+}
+
+fn nibbles_equal(a: List<Int>, b: List<Int>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  let n = a.len()
+  for i in 0..n {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+fn empty_children() : List<Int> {
+  let c : List<Int> = []
+  for i in 0..16 {
+    let c = list_push(c, -1)
+  }
+  return c
+}
+
+fn hash_leaf_node(path: List<Int>, key: String, val: Int) : String {
+  return blake3_str("MPT_LEAF:" + nibbles_to_str(path) + ":" + key + ":" + hash_state(val))
+}
+
+fn hash_ext_node(path: List<Int>, child_hash: String) : String {
+  return hash_pair(blake3_str("MPT_EXT:" + nibbles_to_str(path)), child_hash)
+}
+
+fn hash_branch_node(child_hashes: List<String>, has_val: Bool, val: Int) : String {
+  let acc = blake3_str("MPT_BRANCH")
+  for i in 0..16 {
+    let acc = hash_pair(acc, child_hashes[i])
+  }
+  let tail = if has_val { blake3_str("1:" + hash_state(val)) } else { blake3_str("0") }
+  return hash_pair(acc, tail)
+}
+
+fn node_hash_or_empty(nodes: List<TrieNode>, id: Int) : String {
+  if id < 0 {
+    return empty_hash()
+  }
+  return nodes[id].hash
+}
+
+fn make_leaf(nodes: List<TrieNode>, path: List<Int>, key: String, val: Int) : (List<TrieNode>, Int) {
+  let nd = TrieNode {
+    kind: NodeKind::Leaf,
+    path: path,
+    key: key,
+    val: val,
+    has_val: true,
+    child: -1,
+    children: [],
+    hash: hash_leaf_node(path, key, val),
+  }
+  let id = nodes.len()
+  return (list_push(nodes, nd), id)
+}
+
+fn make_ext(nodes: List<TrieNode>, path: List<Int>, child_id: Int) : (List<TrieNode>, Int) {
+  let ch_hash = node_hash_or_empty(nodes, child_id)
+  let nd = TrieNode {
+    kind: NodeKind::Extension,
+    path: path,
+    key: "",
+    val: 0,
+    has_val: false,
+    child: child_id,
+    children: [],
+    hash: hash_ext_node(path, ch_hash),
+  }
+  let id = nodes.len()
+  return (list_push(nodes, nd), id)
+}
+
+fn make_branch(nodes: List<TrieNode>, children: List<Int>, has_val: Bool, val: Int) : (List<TrieNode>, Int) {
+  let ch_hashes : List<String> = []
+  for i in 0..16 {
+    let ch_hashes = list_push(ch_hashes, node_hash_or_empty(nodes, children[i]))
+  }
+  let nd = TrieNode {
+    kind: NodeKind::Branch,
+    path: [],
+    key: "",
+    val: val,
+    has_val: has_val,
+    child: -1,
+    children: children,
+    hash: hash_branch_node(ch_hashes, has_val, val),
+  }
+  let id = nodes.len()
+  return (list_push(nodes, nd), id)
+}
+
+// ── Recursive Insert / Delete / Lookup ─────────────────────────────────────
+
+fn insert_at(
+nodes: List<TrieNode>,
+node_id: Int,
+rem: List<Int>,
+key: String,
+val: Int
+) : (List<TrieNode>, Int, Int) {
+  if node_id < 0 {
+    let res = make_leaf(nodes, rem, key, val)
+    return (res[0], res[1], 1)
+  }
+  let nd = nodes[node_id]
+  return match nd.kind {
+    NodeKind::Leaf => insert_into_leaf(nodes, nd, rem, key, val),
+    NodeKind::Extension => insert_into_ext(nodes, nd, rem, key, val),
+    NodeKind::Branch => insert_into_branch(nodes, nd, rem, key, val),
+  }
+}
+
+fn insert_into_leaf(
+nodes: List<TrieNode>,
+nd: TrieNode,
+rem: List<Int>,
+key: String,
+val: Int
+) : (List<TrieNode>, Int, Int) {
+  if nibbles_equal(nd.path, rem) {
+    let res = make_leaf(nodes, rem, key, val)
+    return (res[0], res[1], 0)
+  }
+  let lcp = common_prefix_len(nd.path, rem)
+  let children = empty_children()
+  let has_val = false
+  let bval = 0
+  let cur_nodes = nodes
+
+  if lcp == nd.path.len() {
+    let has_val = true
+    let bval = nd.val
+  } else {
+    let nib_old = nd.path[lcp]
+    let old_tail = list_slice(nd.path, lcp + 1, nd.path.len())
+    let r_old = make_leaf(cur_nodes, old_tail, nd.key, nd.val)
+    let cur_nodes = r_old[0]
+    let children = list_set(children, nib_old, r_old[1])
+  }
+
+  if lcp == rem.len() {
+    let has_val = true
+    let bval = val
+  } else {
+    let nib_new = rem[lcp]
+    let new_tail = list_slice(rem, lcp + 1, rem.len())
+    let r_new = make_leaf(cur_nodes, new_tail, key, val)
+    let cur_nodes = r_new[0]
+    let children = list_set(children, nib_new, r_new[1])
+  }
+
+  let r_br = make_branch(cur_nodes, children, has_val, bval)
+  let cur_nodes = r_br[0]
+  let br_id = r_br[1]
+  if lcp > 0 {
+    let pfx = list_slice(rem, 0, lcp)
+    let r_ext = make_ext(cur_nodes, pfx, br_id)
+    return (r_ext[0], r_ext[1], 1)
+  } else {
+    return (cur_nodes, br_id, 1)
+  }
+}
+
+fn insert_into_ext(
+nodes: List<TrieNode>,
+nd: TrieNode,
+rem: List<Int>,
+key: String,
+val: Int
+) : (List<TrieNode>, Int, Int) {
+  let lcp = common_prefix_len(nd.path, rem)
+  if lcp == nd.path.len() {
+    let sub_rem = list_slice(rem, lcp, rem.len())
+    let r_sub = insert_at(nodes, nd.child, sub_rem, key, val)
+    let r_ext = make_ext(r_sub[0], nd.path, r_sub[1])
+    return (r_ext[0], r_ext[1], r_sub[2])
+  }
+  let children = empty_children()
+  let cur_nodes = nodes
+  let old_nib = nd.path[lcp]
+  if lcp + 1 == nd.path.len() {
+    let children = list_set(children, old_nib, nd.child)
+  } else {
+    let old_tail = list_slice(nd.path, lcp + 1, nd.path.len())
+    let r_sub_ext = make_ext(cur_nodes, old_tail, nd.child)
+    let cur_nodes = r_sub_ext[0]
+    let children = list_set(children, old_nib, r_sub_ext[1])
+  }
+
+  let has_val = false
+  let bval = 0
+  if lcp == rem.len() {
+    let has_val = true
+    let bval = val
+  } else {
+    let new_nib = rem[lcp]
+    let new_tail = list_slice(rem, lcp + 1, rem.len())
+    let r_leaf = make_leaf(cur_nodes, new_tail, key, val)
+    let cur_nodes = r_leaf[0]
+    let children = list_set(children, new_nib, r_leaf[1])
+  }
+
+  let r_br = make_branch(cur_nodes, children, has_val, bval)
+  let cur_nodes = r_br[0]
+  let br_id = r_br[1]
+  if lcp > 0 {
+    let pfx = list_slice(rem, 0, lcp)
+    let r_ext = make_ext(cur_nodes, pfx, br_id)
+    return (r_ext[0], r_ext[1], 1)
+  } else {
+    return (cur_nodes, br_id, 1)
+  }
+}
+
+fn insert_into_branch(
+nodes: List<TrieNode>,
+nd: TrieNode,
+rem: List<Int>,
+key: String,
+val: Int
+) : (List<TrieNode>, Int, Int) {
+  if rem.len() == 0 {
+    let delta = if nd.has_val { 0 } else { 1 }
+    let r_br = make_branch(nodes, nd.children, true, val)
+    return (r_br[0], r_br[1], delta)
+  }
+  let nib = rem[0]
+  let tail = list_slice(rem, 1, rem.len())
+  let r_sub = insert_at(nodes, nd.children[nib], tail, key, val)
+  let next_children = list_set(nd.children, nib, r_sub[1])
+  let r_br = make_branch(r_sub[0], next_children, nd.has_val, nd.val)
+  return (r_br[0], r_br[1], r_sub[2])
+}
+
+fn delete_at(nodes: List<TrieNode>, node_id: Int, rem: List<Int>) : (List<TrieNode>, Int, Int) {
+  if node_id < 0 {
+    return (nodes, -1, 0)
+  }
+  let nd = nodes[node_id]
+  return match nd.kind {
+    NodeKind::Leaf => delete_from_leaf(nodes, nd, node_id, rem),
+    NodeKind::Extension => delete_from_ext(nodes, nd, node_id, rem),
+    NodeKind::Branch => delete_from_branch(nodes, nd, rem),
+  }
+}
+
+fn delete_from_leaf(nodes: List<TrieNode>, nd: TrieNode, node_id: Int, rem: List<Int>) : (List<TrieNode>, Int, Int) {
+  if nibbles_equal(nd.path, rem) {
+    return (nodes, -1, 1)
+  }
+  return (nodes, node_id, 0)
+}
+
+fn delete_from_ext(nodes: List<TrieNode>, nd: TrieNode, node_id: Int, rem: List<Int>) : (List<TrieNode>, Int, Int) {
+  let lcp = common_prefix_len(nd.path, rem)
+  if lcp < nd.path.len() {
+    return (nodes, node_id, 0)
+  }
+  let tail = list_slice(rem, lcp, rem.len())
+  let r_sub = delete_at(nodes, nd.child, tail)
+  if r_sub[2] == 0 {
+    return (nodes, node_id, 0)
+  }
+  let cur_nodes = r_sub[0]
+  let new_child = r_sub[1]
+  if new_child < 0 {
+    return (cur_nodes, -1, 1)
+  }
+  let ch = cur_nodes[new_child]
+  return match ch.kind {
+    NodeKind::Leaf => merge_ext_leaf(cur_nodes, nd.path, ch),
+    NodeKind::Extension => merge_ext_ext(cur_nodes, nd.path, ch),
+    NodeKind::Branch => wrap_ext_branch(cur_nodes, nd.path, new_child),
+  }
+}
+
+fn merge_ext_leaf(nodes: List<TrieNode>, pfx: List<Int>, ch: TrieNode) : (List<TrieNode>, Int, Int) {
+  let r = make_leaf(nodes, list_concat(pfx, ch.path), ch.key, ch.val)
+  return (r[0], r[1], 1)
+}
+
+fn merge_ext_ext(nodes: List<TrieNode>, pfx: List<Int>, ch: TrieNode) : (List<TrieNode>, Int, Int) {
+  let r = make_ext(nodes, list_concat(pfx, ch.path), ch.child)
+  return (r[0], r[1], 1)
+}
+
+fn wrap_ext_branch(nodes: List<TrieNode>, pfx: List<Int>, br_id: Int) : (List<TrieNode>, Int, Int) {
+  let r = make_ext(nodes, pfx, br_id)
+  return (r[0], r[1], 1)
+}
+
+fn delete_from_branch(nodes: List<TrieNode>, nd: TrieNode, rem: List<Int>) : (List<TrieNode>, Int, Int) {
+  let cur_nodes = nodes
+  let next_children = nd.children
+  let next_has_val = nd.has_val
+  let next_val = nd.val
+  let deleted = 0
+
+  if rem.len() == 0 {
+    if nd.has_val {
+      let next_has_val = false
+      let next_val = 0
+      let deleted = 1
+    }
+  } else {
+    let nib = rem[0]
+    let tail = list_slice(rem, 1, rem.len())
+    let r_sub = delete_at(cur_nodes, nd.children[nib], tail)
+    let cur_nodes = r_sub[0]
+    let next_children = list_set(next_children, nib, r_sub[1])
+    let deleted = r_sub[2]
+  }
+
+  if deleted == 0 {
+    return (cur_nodes, -1, 0)
+  }
+
+  // Count remaining active slots for canonical compression
+  let active_count = if next_has_val { 1 } else { 0 }
+  let only_nib = -1
+  for i in 0..16 {
+    if next_children[i] >= 0 {
+      let active_count = active_count + 1
+      let only_nib = i
+    }
+  }
+
+  if active_count == 0 {
+    return (cur_nodes, -1, 1)
+  }
+  if active_count == 1 {
+    if next_has_val {
+      let r_leaf = make_leaf(cur_nodes, [], "", next_val)
+      return (r_leaf[0], r_leaf[1], 1)
+    }
+    let ch_id = next_children[only_nib]
+    let ch = cur_nodes[ch_id]
+    return match ch.kind {
+      NodeKind::Leaf => merge_ext_leaf(cur_nodes, [only_nib], ch),
+      NodeKind::Extension => merge_ext_ext(cur_nodes, [only_nib], ch),
+      NodeKind::Branch => wrap_ext_branch(cur_nodes, [only_nib], ch_id),
+    }
+  }
+
+  let r_br = make_branch(cur_nodes, next_children, next_has_val, next_val)
+  return (r_br[0], r_br[1], 1)
+}
+
+fn lookup_at(nodes: List<TrieNode>, node_id: Int, rem: List<Int>) : Option<Int> {
+  if node_id < 0 {
+    return Option::None
+  }
+  let nd = nodes[node_id]
+  return match nd.kind {
+    NodeKind::Leaf => if nibbles_equal(nd.path, rem) { Option::Some(nd.val) } else { Option::None },
+    NodeKind::Extension => if common_prefix_len(nd.path, rem) == nd.path.len() {
+      lookup_at(nodes, nd.child, list_slice(rem, nd.path.len(), rem.len()))
+    } else {
+      Option::None
+    },
+    NodeKind::Branch => if rem.len() == 0 {
+      if nd.has_val { Option::Some(nd.val) } else { Option::None }
+    } else {
+      lookup_at(nodes, nd.children[rem[0]], list_slice(rem, 1, rem.len()))
+    },
+  }
+}
+
+// ── Public API ─────────────────────────────────────────────────────────────
+
+/// Construct an empty `PatriciaTrie`.
+pub fn trie_new() : PatriciaTrie {
+  return PatriciaTrie {
+    nodes: [],
+    root_id: -1,
+    root_hash: empty_hash(),
+    key_count: 0,
+    tick: 0,
+  }
+}
+
+/// Insert or update `key -> val`, returning a new `PatriciaTrie`.
+pub fn trie_put(t: PatriciaTrie, key: String, val: Int) : PatriciaTrie {
+  let nibs = key_to_nibbles(key)
+  let res = insert_at(t.nodes, t.root_id, nibs, key, val)
+  let next_nodes = res[0]
+  let next_root = res[1]
+  let next_hash = node_hash_or_empty(next_nodes, next_root)
+  return PatriciaTrie {
+    nodes: next_nodes,
+    root_id: next_root,
+    root_hash: next_hash,
+    key_count: t.key_count + res[2],
+    tick: t.tick + 1,
+  }
+}
+
+/// Delete `key` from `t`, returning a new `PatriciaTrie`.
+pub fn trie_delete(t: PatriciaTrie, key: String) : PatriciaTrie {
+  let nibs = key_to_nibbles(key)
+  let res = delete_at(t.nodes, t.root_id, nibs)
+  if res[2] == 0 {
+    return t
+  }
+  let next_nodes = res[0]
+  let next_root = res[1]
+  let next_hash = node_hash_or_empty(next_nodes, next_root)
+  return PatriciaTrie {
+    nodes: next_nodes,
+    root_id: next_root,
+    root_hash: next_hash,
+    key_count: t.key_count - res[2],
+    tick: t.tick + 1,
+  }
+}
+
+/// Look up `key` in `t`.
+pub fn trie_get(t: PatriciaTrie, key: String) : Option<Int> {
+  return lookup_at(t.nodes, t.root_id, key_to_nibbles(key))
+}
+
+/// Collect all `(key, val)` entries in canonical sorted key order.
+pub fn trie_entries(t: PatriciaTrie) : List<TrieEntry> {
+  let m : Map<String, Int> = map_empty()
+  let m = collect_entries(t.nodes, t.root_id, m)
+  let ks = map_keys(m)
+  let out : List<TrieEntry> = []
+  let n = ks.len()
+  for i in 0..n {
+    let k = ks[i]
+    let v = map_get_or_int(m, k, 0)
+    let out = list_push(out, TrieEntry { key: k, val: v })
+  }
+  return out
+}
+
+fn collect_entries(nodes: List<TrieNode>, node_id: Int, acc: Map<String, Int>) : Map<String, Int> {
+  if node_id < 0 {
+    return acc
+  }
+  let nd = nodes[node_id]
+  return match nd.kind {
+    NodeKind::Leaf => map_insert(acc, nd.key, nd.val),
+    NodeKind::Extension => collect_entries(nodes, nd.child, acc),
+    NodeKind::Branch => collect_branch_entries(nodes, nd.children, acc),
+  }
+}
+
+fn collect_branch_entries(nodes: List<TrieNode>, children: List<Int>, acc: Map<String, Int>) : Map<String, Int> {
+  let cur = acc
+  for i in 0..16 {
+    if children[i] >= 0 {
+      let cur = collect_entries(nodes, children[i], cur)
+    }
+  }
+  return cur
+}
+
+/// Generate a prefix/inclusion/non-inclusion proof along the nibble path of `key`.
+pub fn trie_prove_prefix(t: PatriciaTrie, key: String) : TriePrefixProof {
+  let nibs = key_to_nibbles(key)
+  let steps : List<TrieProofStep> = []
+  let cur_id = t.root_id
+  let rem = nibs
+  let included = false
+  let val = 0
+  let done = false
+
+  while cur_id >= 0 && !done {
+    let nd = t.nodes[cur_id]
+    let step_child_hashes : List<String> = []
+    let child_idx = -1
+    let next_id = -1
+
+    let is_leaf = match nd.kind {
+      NodeKind::Leaf => true,
+      NodeKind::Extension => false,
+      NodeKind::Branch => false,
+    }
+    let is_ext = match nd.kind {
+      NodeKind::Leaf => false,
+      NodeKind::Extension => true,
+      NodeKind::Branch => false,
+    }
+
+    if is_leaf {
+      let steps = list_push(steps, TrieProofStep {
+        kind: NodeKind::Leaf,
+        path: nd.path,
+        key: nd.key,
+        val: nd.val,
+        has_val: true,
+        child_idx: -1,
+        child_hashes: [],
+        node_hash: nd.hash,
+      })
+      if nibbles_equal(nd.path, rem) {
+        let included = true
+        let val = nd.val
+      }
+      let done = true
+    } else {
+      if is_ext {
+        let ch_hash = node_hash_or_empty(t.nodes, nd.child)
+        let steps = list_push(steps, TrieProofStep {
+          kind: NodeKind::Extension,
+          path: nd.path,
+          key: "",
+          val: 0,
+          has_val: false,
+          child_idx: 0,
+          child_hashes: [ch_hash],
+          node_hash: nd.hash,
+        })
+        let lcp = common_prefix_len(nd.path, rem)
+        if lcp == nd.path.len() {
+          let rem = list_slice(rem, lcp, rem.len())
+          let cur_id = nd.child
+        } else {
+          let done = true
+        }
+      } else {
+        for i in 0..16 {
+          let step_child_hashes = list_push(step_child_hashes, node_hash_or_empty(t.nodes, nd.children[i]))
+        }
+        if rem.len() == 0 {
+          let steps = list_push(steps, TrieProofStep {
+            kind: NodeKind::Branch,
+            path: [],
+            key: "",
+            val: nd.val,
+            has_val: nd.has_val,
+            child_idx: -1,
+            child_hashes: step_child_hashes,
+            node_hash: nd.hash,
+          })
+          if nd.has_val {
+            let included = true
+            let val = nd.val
+          }
+          let done = true
+        } else {
+          let nib = rem[0]
+          let steps = list_push(steps, TrieProofStep {
+            kind: NodeKind::Branch,
+            path: [],
+            key: "",
+            val: nd.val,
+            has_val: nd.has_val,
+            child_idx: nib,
+            child_hashes: step_child_hashes,
+            node_hash: nd.hash,
+          })
+          let rem = list_slice(rem, 1, rem.len())
+          let cur_id = nd.children[nib]
+        }
+      }
+    }
+  }
+
+  return TriePrefixProof {
+    key: key,
+    nibbles: nibs,
+    included: included,
+    val: val,
+    steps: steps,
+    root_hash: t.root_hash,
+  }
+}
+
+/// Verify a `TriePrefixProof` against `expected_root`.
+pub fn trie_verify_prefix_proof(proof: TriePrefixProof, expected_root: String) : Bool {
+  if proof.root_hash != expected_root {
+    return false
+  }
+  let sn = proof.steps.len()
+  if sn == 0 {
+    return !proof.included && expected_root == empty_hash()
+  }
+  if proof.steps[0].node_hash != expected_root {
+    return false
+  }
+  for i in 0..sn {
+    let st = proof.steps[i]
+    let computed = match st.kind {
+      NodeKind::Leaf => hash_leaf_node(st.path, st.key, st.val),
+      NodeKind::Extension => if st.child_hashes.len() == 1 {
+        hash_ext_node(st.path, st.child_hashes[0])
+      } else {
+        ""
+      },
+      NodeKind::Branch => if st.child_hashes.len() == 16 {
+        hash_branch_node(st.child_hashes, st.has_val, st.val)
+      } else {
+        ""
+      },
+    }
+    if computed != st.node_hash {
+      return false
+    }
+    if i + 1 < sn {
+      let next_hash = proof.steps[i + 1].node_hash
+      let linked = match st.kind {
+        NodeKind::Leaf => false,
+        NodeKind::Extension => st.child_hashes[0] == next_hash,
+        NodeKind::Branch => if st.child_idx >= 0 && st.child_idx < 16 {
+          st.child_hashes[st.child_idx] == next_hash
+        } else {
+          false
+        },
+      }
+      if !linked {
+        return false
+      }
+    }
+  }
+  let last = proof.steps[sn - 1]
+  if proof.included {
+    let last_ok = match last.kind {
+      NodeKind::Leaf => last.key == proof.key && last.val == proof.val,
+      NodeKind::Extension => false,
+      NodeKind::Branch => last.has_val && last.val == proof.val,
+    }
+    return last_ok
+  }
+  return true
+}
+
+/// Compute exact structural diff between two `PatriciaTrie` states `a` and `b`.
+pub fn trie_diff(a: PatriciaTrie, b: PatriciaTrie) : List<TrieDiffEntry> {
+  let ea = trie_entries(a)
+  let eb = trie_entries(b)
+  let ma : Map<String, Int> = map_empty()
+  let mb : Map<String, Int> = map_empty()
+  for i in 0..ea.len() {
+    let ma = map_insert(ma, ea[i].key, ea[i].val)
+  }
+  for i in 0..eb.len() {
+    let mb = map_insert(mb, eb[i].key, eb[i].val)
+  }
+
+  let all_keys : Map<String, Int> = map_empty()
+  for i in 0..ea.len() {
+    let all_keys = map_insert(all_keys, ea[i].key, 1)
+  }
+  for i in 0..eb.len() {
+    let all_keys = map_insert(all_keys, eb[i].key, 1)
+  }
+  let keys = map_keys(all_keys)
+  let diffs : List<TrieDiffEntry> = []
+  for i in 0..keys.len() {
+    let k = keys[i]
+    let oa = map_lookup(ma, k)
+    let ob = map_lookup(mb, k)
+    let next_diffs = match oa {
+      Option::None => match ob {
+        Option::None => diffs,
+        Option::Some(nv) => list_push(diffs, TrieDiffEntry {
+          key: k,
+          kind: TrieDiffKind::Added,
+          old_val: Option::None,
+          new_val: Option::Some(nv),
+        }),
+      },
+      Option::Some(ov) => match ob {
+        Option::None => list_push(diffs, TrieDiffEntry {
+          key: k,
+          kind: TrieDiffKind::Removed,
+          old_val: Option::Some(ov),
+          new_val: Option::None,
+        }),
+        Option::Some(nv) => if ov != nv {
+          list_push(diffs, TrieDiffEntry {
+            key: k,
+            kind: TrieDiffKind::Modified,
+            old_val: Option::Some(ov),
+            new_val: Option::Some(nv),
+          })
+        } else {
+          diffs
+        },
+      },
+    }
+    let diffs = next_diffs
+  }
+  return diffs
+}
+
+fn clone_reachable(old_nodes: List<TrieNode>, new_nodes: List<TrieNode>, node_id: Int) : (List<TrieNode>, Int) {
+  if node_id < 0 {
+    return (new_nodes, -1)
+  }
+  let nd = old_nodes[node_id]
+  return match nd.kind {
+    NodeKind::Leaf => make_leaf(new_nodes, nd.path, nd.key, nd.val),
+    NodeKind::Extension => clone_ext(old_nodes, new_nodes, nd),
+    NodeKind::Branch => clone_branch(old_nodes, new_nodes, nd),
+  }
+}
+
+fn clone_ext(old_nodes: List<TrieNode>, new_nodes: List<TrieNode>, nd: TrieNode) : (List<TrieNode>, Int) {
+  let r_sub = clone_reachable(old_nodes, new_nodes, nd.child)
+  return make_ext(r_sub[0], nd.path, r_sub[1])
+}
+
+fn clone_branch(old_nodes: List<TrieNode>, new_nodes: List<TrieNode>, nd: TrieNode) : (List<TrieNode>, Int) {
+  let cur_nodes = new_nodes
+  let next_children = empty_children()
+  for i in 0..16 {
+    if nd.children[i] >= 0 {
+      let r_sub = clone_reachable(old_nodes, cur_nodes, nd.children[i])
+      let cur_nodes = r_sub[0]
+      let next_children = list_set(next_children, i, r_sub[1])
+    }
+  }
+  return make_branch(cur_nodes, next_children, nd.has_val, nd.val)
+}
+
+/// Mark-and-sweep prune unreachable arena nodes while preserving `root_hash` and all live entries.
+pub fn trie_prune(t: PatriciaTrie) : PatriciaTrie {
+  let res = clone_reachable(t.nodes, [], t.root_id)
+  let next_nodes = res[0]
+  let next_root = res[1]
+  return PatriciaTrie {
+    nodes: next_nodes,
+    root_id: next_root,
+    root_hash: node_hash_or_empty(next_nodes, next_root),
+    key_count: t.key_count,
+    tick: t.tick,
+  }
+}
+
+/// Produce a deterministic canonical snapshot serialization of `t`.
+pub fn trie_snapshot(t: PatriciaTrie) : TrieSnapshot {
+  let ents = trie_entries(t)
+  let parts : List<String> = []
+  for i in 0..ents.len() {
+    let parts = list_push(parts, ents[i].key + "=" + hash_state(ents[i].val))
+  }
+  let body = str_join(parts, ";")
+  let ser = t.root_hash + "|" + body
+  return TrieSnapshot {
+    root_hash: t.root_hash,
+    key_count: ents.len(),
+    node_count: t.nodes.len(),
+    serialized: ser,
+    digest: blake3_str(ser),
+  }
+}
+
+/// Verify structural invariants of `PatriciaTrie`.
+pub fn trie_invariants_hold(t: PatriciaTrie) : Bool {
+  if t.tick < 0 || t.key_count < 0 {
+    return false
+  }
+  if t.root_id < 0 {
+    return t.key_count == 0 && t.root_hash == empty_hash()
+  }
+  if t.root_id >= t.nodes.len() {
+    return false
+  }
+  return t.nodes[t.root_id].hash == t.root_hash
+}

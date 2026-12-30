@@ -1,0 +1,222 @@
+/// `@veyll/collateral-rules` — Formal Collateral, Margin & Liquidation Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::stats`.
+/// Covers:
+/// - Over-collateralization (OC) ratios and effective collateral valuation
+/// - Dynamic volatility-adjusted haircut curves
+/// - Wrong-way risk (WWR) exposure caps
+/// - Rehypothecation statutory/contractual limits
+/// - LTV liquidation trigger state transitions
+/// - Collateral substitution non-degradation legality
+
+use std::decimal
+use std::stats
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum CollateralTier {
+  SovereignCash,
+  InvestmentGradeBond,
+  EquityLargeCap,
+  DigitalAsset,
+  IlliquidStructured,
+}
+
+pub enum LiquidationState {
+  Healthy,
+  MarginCall,
+  Liquidatable,
+}
+
+pub struct CollateralPosition {
+  tier: CollateralTier,
+  market_value: Decimal,
+  haircut_bps: Int,
+  debt_notional: Decimal,
+  min_oc_bps: Int,
+  max_ltv_bps: Int,
+  wrong_way_corr_bps: Int,
+  rehypothecated: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CollateralMarketValue(t) : Int = 15000
+state DebtNotional(t) : Int = 10000
+state HaircutBps(t) : Int = 1000
+state EffectiveCollateral(t) : Int = 13500
+state MinOcRatioBps(t) : Int = 12500
+state WrongWayExposure(t) : Int = 500
+state WrongWayCap(t) : Int = 2000
+state RehypothecatedAmount(t) : Int = 6000
+state RehypothecationLimit(t) : Int = 14000
+state CurrentLtvBps(t) : Int = 6667
+state LiquidationLtvBps(t) : Int = 8500
+state SubstitutionDelta(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Effective (post-haircut) collateral must satisfy minimum over-collateralization ratio.
+constraint OverCollateralized {
+  forall t: EffectiveCollateral(t) * 10000 >= DebtNotional(t) * MinOcRatioBps(t)
+}
+
+/// Haircut percentage in basis points must lie within [0, 10000].
+constraint HaircutBounded {
+  forall t: HaircutBps(t) >= 0 && HaircutBps(t) <= 10000
+}
+
+/// Effective collateral cannot exceed raw market value.
+constraint EffectiveCollateralConserved {
+  forall t: EffectiveCollateral(t) <= CollateralMarketValue(t)
+}
+
+/// Wrong-way risk exposure must remain non-negative and within cap.
+constraint WrongWayRiskCapped {
+  forall t: WrongWayExposure(t) >= 0 && WrongWayExposure(t) <= WrongWayCap(t)
+}
+
+/// Rehypothecated collateral must not exceed statutory or contractual cap.
+constraint RehypothecationCapped {
+  forall t: RehypothecatedAmount(t) >= 0 && RehypothecatedAmount(t) <= RehypothecationLimit(t)
+}
+
+/// Current LTV must remain strictly below liquidation trigger threshold.
+constraint LtvBelowLiquidation {
+  forall t: CurrentLtvBps(t) >= 0 && CurrentLtvBps(t) < LiquidationLtvBps(t)
+}
+
+/// Debt notional and collateral market value must be non-negative.
+constraint NonNegativeDebt {
+  forall t: DebtNotional(t) >= 0 && CollateralMarketValue(t) >= 0
+}
+
+/// Collateral substitution must not degrade effective collateral coverage.
+constraint SubstitutionNonDegrading {
+  forall t: SubstitutionDelta(t) >= 0
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Baseline haircut in bps by collateral tier.
+pub fn base_haircut_bps(tier: CollateralTier) : Int {
+  return match tier {
+    CollateralTier::SovereignCash => 0,
+    CollateralTier::InvestmentGradeBond => 500,
+    CollateralTier::EquityLargeCap => 1500,
+    CollateralTier::DigitalAsset => 4000,
+    CollateralTier::IlliquidStructured => 6000,
+  }
+}
+
+/// Quality rank of collateral tier (higher = higher quality).
+pub fn tier_quality_rank(tier: CollateralTier) : Int {
+  return match tier {
+    CollateralTier::SovereignCash => 5,
+    CollateralTier::InvestmentGradeBond => 4,
+    CollateralTier::EquityLargeCap => 3,
+    CollateralTier::DigitalAsset => 2,
+    CollateralTier::IlliquidStructured => 1,
+  }
+}
+
+/// Compute volatility-adjusted dynamic haircut (capped at 9500 bps) using `std::stats`.
+pub fn dynamic_haircut_bps(base_bps: Int, return_series: List<Float>, vol_multiplier: Float) : Int {
+  let clamped_base = if base_bps < 0 { 0 } else { base_bps }
+  let addon = match stats_stddev(return_series) {
+    Result::Ok(sd) => float_to_int(sd * vol_multiplier * 10000.0),
+    Result::Err(_) => 0,
+  }
+  let total = clamped_base + (if addon < 0 { 0 } else { addon })
+  return if total > 9500 { 9500 } else { total }
+}
+
+/// Compute effective collateral value: `market_value * (10000 - haircut_bps) / 10000`.
+pub fn effective_collateral_value(market_value: Decimal, haircut_bps: Int) : Decimal {
+  if dec_is_negative(market_value) || haircut_bps < 0 || haircut_bps > 10000 {
+    return decimal_zero()
+  }
+  let keep_bps = 10000 - haircut_bps
+  return match dec_percent_bps(market_value, keep_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+}
+
+/// Verify over-collateralization: `effective_collateral >= debt * min_oc_bps / 10000`.
+pub fn over_collateralization_ok(pos: CollateralPosition) : Bool {
+  if dec_is_negative(pos.debt_notional) || dec_is_negative(pos.market_value) {
+    return false
+  }
+  if pos.haircut_bps < 0 || pos.haircut_bps > 10000 || pos.min_oc_bps < 10000 {
+    return false
+  }
+  let eff = effective_collateral_value(pos.market_value, pos.haircut_bps)
+  let req = match dec_percent_bps(pos.debt_notional, pos.min_oc_bps, RoundingMode::Ceil) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  return dec_ge(eff, req)
+}
+
+/// Compute Loan-to-Value in basis points (`debt / market_value * 10000`).
+pub fn ltv_bps(debt: Decimal, collateral_mv: Decimal) : Int {
+  if !dec_is_positive(collateral_mv) || dec_is_negative(debt) {
+    return 1000000
+  }
+  let scaled = dec_mul(debt, decimal_from_int(10000))
+  let ratio = dec_div(scaled, collateral_mv, 0, RoundingMode::Ceil)
+  return ratio.mantissa
+}
+
+/// Classify position liquidation status against `max_ltv_bps` and 90% margin-call warning.
+pub fn liquidation_status(pos: CollateralPosition) : LiquidationState {
+  let cur_ltv = ltv_bps(pos.debt_notional, pos.market_value)
+  if cur_ltv >= pos.max_ltv_bps {
+    return LiquidationState::Liquidatable
+  }
+  let warn_ltv = (pos.max_ltv_bps * 9) / 10
+  if cur_ltv >= warn_ltv {
+    return LiquidationState::MarginCall
+  }
+  return LiquidationState::Healthy
+}
+
+/// Verify wrong-way risk exposure stays within `max_wwr_bps` of total collateral.
+pub fn wrong_way_risk_ok(exposure: Decimal, total_collateral: Decimal, max_wwr_bps: Int, corr_bps: Int) : Bool {
+  if dec_is_negative(exposure) || !dec_is_positive(total_collateral) || max_wwr_bps < 0 {
+    return false
+  }
+  if corr_bps > 7500 && dec_is_positive(exposure) {
+    return false
+  }
+  let cap = match dec_percent_bps(total_collateral, max_wwr_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  return dec_le(exposure, cap)
+}
+
+/// Verify rehypothecation does not exceed `max_rehyp_bps` (e.g., 14000 = 140% cap) of posted collateral.
+pub fn rehypothecation_legal(rehypothecated: Decimal, posted_collateral: Decimal, max_rehyp_bps: Int) : Bool {
+  if dec_is_negative(rehypothecated) || dec_is_negative(posted_collateral) || max_rehyp_bps < 0 {
+    return false
+  }
+  let cap = match dec_percent_bps(posted_collateral, max_rehyp_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  return dec_le(rehypothecated, cap)
+}
+
+/// Verify collateral substitution legality: effective value and tier quality must not degrade.
+pub fn substitution_legal(
+old_mv: Decimal,
+old_tier: CollateralTier,
+new_mv: Decimal,
+new_tier: CollateralTier
+) : Bool {
+  let old_eff = effective_collateral_value(old_mv, base_haircut_bps(old_tier))
+  let new_eff = effective_collateral_value(new_mv, base_haircut_bps(new_tier))
+  return dec_ge(new_eff, old_eff) && tier_quality_rank(new_tier) >= tier_quality_rank(old_tier)
+}

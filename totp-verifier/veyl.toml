@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/totp-verifier"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "RFC 6238/4226 TOTP/HOTP and backup-code engine with drift skew, rate limits, replay blocking, and recovery flows"
+
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/uniqueness" = { version = "1.0.0", path = "../uniqueness" }
+"@veyll/rate-limits" = { version = "1.0.0", path = "../rate-limits" }
+
+[constraints]
+totp_replay_blocked = "A TOTP time-step equal to or older than last_accepted_step must be rejected"
+hotp_counter_monotonic = "HOTP counter must strictly advance on each accepted code"
+backup_code_single_use = "Each recovery backup code may be consumed at most once"
+rate_limit_lockout = "Exceeding max_attempts within window_sec locks verification until locked_until_sec"
+drift_skew_bounded = "Time-step drift checks are bounded by policy skew_steps"

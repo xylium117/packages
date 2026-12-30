@@ -1,0 +1,43 @@
+use std::collections
+use src::lib
+
+test reject_ingest_without_consent_or_after_withdrawal {
+    let v = new_gdpr_vault()
+    let denied = ingest_record(v, "r1", "eve", "marketing", "email", "ad_profile", 1000, 3600, false)
+    assert !denied.ok
+    assert denied.error_code == "CONSENT_REQUIRED"
+
+    let v = set_consent(v, "eve", "marketing", true, "consent", 1010)
+    let ok = ingest_record(v, "r1", "eve", "marketing", "email", "ad_profile", 1020, 3600, false)
+    assert ok.ok
+
+    let v_withdrawn = set_consent(ok.vault, "eve", "marketing", false, "consent", 1030)
+    let denied2 = ingest_record(v_withdrawn, "r2", "eve", "marketing", "email", "ad_profile_2", 1040, 3600, false)
+    assert !denied2.ok
+    assert denied2.error_code == "CONSENT_REQUIRED"
+}
+
+test dsar_isolation_prevents_cross_subject_leakage {
+    let v = new_gdpr_vault()
+    let v = set_consent(v, "alice", "analytics", true, "consent", 1000)
+    let v = set_consent(v, "bob", "analytics", true, "consent", 1000)
+    let r1 = ingest_record(v, "alice-rec", "alice", "analytics", "events", "a_data", 1010, 3600, false)
+    assert r1.ok
+    let r2 = ingest_record(r1.vault, "bob-rec", "bob", "analytics", "events", "b_data", 1020, 3600, false)
+    assert r2.ok
+
+    let alice_dsar = build_dsar_export(r2.vault, "alice", 1030)
+    assert alice_dsar.record_count == 1
+    assert alice_dsar.record_ids[0] == "alice-rec"
+}
+
+test legal_hold_blocks_premature_erasure {
+    let v = new_gdpr_vault()
+    let v = set_consent(v, "corp-user", "tax", true, "legal_obligation", 1000)
+    let r1 = ingest_record(v, "tax-2026", "corp-user", "tax", "ledger", "w2_form", 1010, 100, true)
+    assert r1.ok
+
+    let swept = enforce_retention_sweep(r1.vault, 5000)
+    let dsar = build_dsar_export(swept, "corp-user", 5005)
+    assert dsar.record_count == 1
+}

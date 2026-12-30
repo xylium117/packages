@@ -1,0 +1,114 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/zero-trust-laws`.
+
+use std::time
+use std::crypto
+use src::lib
+
+branch adversarial_unauth_and_ttl() {
+  commit ~> UnauthenticatedRequests(t + 1) = 1
+  commit ~> CredentialTtl(t + 1) = 900
+  revert ~> UnauthenticatedRequests(t + 1) = 0
+  revert ~> CredentialTtl(t + 1) = CredentialTtl(t)
+}
+
+branch adversarial_lateral_movement() {
+  commit ~> UnauthorizedRouteCount(t + 1) = 1
+  commit ~> LateralHopCount(t + 1) = 1
+  revert ~> UnauthorizedRouteCount(t + 1) = 0
+  revert ~> LateralHopCount(t + 1) = 0
+}
+
+test pruned_adversarial_zero_trust_branches {
+  adversarial_unauth_and_ttl()
+  assert UnauthenticatedRequests(1) == 0
+  assert CredentialTtl(1) <= MaxCredentialTtl(1)
+
+  adversarial_lateral_movement()
+  assert UnauthorizedRouteCount(2) == 0
+  assert LateralHopCount(2) == 0
+}
+
+test counterexamples_auth_and_ttl_failures {
+  let c_kp = ed25519_keypair_from_seed("c1")
+  let s_kp = ed25519_keypair_from_seed("s1")
+  let ch = "challenge-1"
+  let c_sig = ed25519_sign(c_kp, ch)
+  let bad_sig = ed25519_sign(s_kp, "wrong-challenge")
+  assert !verify_mutual_auth(c_kp.public_key, c_sig, s_kp.public_key, bad_sig, ch)
+
+  // Self-signed same keypair rejected
+  assert !verify_mutual_auth(c_kp.public_key, c_sig, c_kp.public_key, c_sig, ch)
+
+  // TTL > max_ttl rejected
+  let long_cred = EphemeralCredential {
+    subject: "svc",
+    issued_at: 100,
+    expires_at: 1000,
+    last_reauth_at: 200,
+    token_digest: "0x1",
+  }
+  assert !credential_ttl_valid(long_cred, 210, 300, 60)
+
+  // Expired credential rejected
+  let exp_cred = EphemeralCredential {
+    subject: "svc",
+    issued_at: 100,
+    expires_at: 200,
+    last_reauth_at: 190,
+    token_digest: "0x1",
+  }
+  assert !credential_ttl_valid(exp_cred, 200, 300, 60)
+}
+
+test counterexamples_posture_and_lateral_movement {
+  let key = "secret-k"
+  let rooted = DevicePosture {
+    device_id: "phone-1",
+    disk_encrypted: true,
+    edr_active: true,
+    is_rooted: true,
+    os_patch_level: 20,
+    attested_at: 100,
+    attestation_mac: "",
+  }
+  let mac = blake3_mac(key, posture_attestation_payload(rooted))
+  let rooted_signed = DevicePosture {
+    device_id: rooted.device_id,
+    disk_encrypted: true,
+    edr_active: true,
+    is_rooted: true,
+    os_patch_level: 20,
+    attested_at: 100,
+    attestation_mac: mac,
+  }
+  let pol = PosturePolicy {
+    min_os_patch: 10,
+    max_attestation_age: 50,
+    require_disk_encryption: true,
+    require_edr: true,
+  }
+  assert !device_posture_valid(rooted_signed, pol, 110, key)
+
+  // Same-tier lateral hop blocked even if route exists
+  let routes = [MicrosegRoute { src_zone: "db-a", dst_zone: "db-b", port: 5432, allow_cross_tier: false }]
+  let lateral = HopAttempt {
+    src_zone: "db-a",
+    dst_zone: "db-b",
+    src_tier: 3,
+    dst_tier: 3,
+    port: 5432,
+    reauthenticated: true,
+  }
+  assert !check_lateral_movement(lateral, routes)
+
+  // Unlisted route blocked
+  let unlisted = HopAttempt {
+    src_zone: "edge",
+    dst_zone: "db-a",
+    src_tier: 1,
+    dst_tier: 3,
+    port: 5432,
+    reauthenticated: true,
+  }
+  assert !check_lateral_movement(unlisted, routes)
+}

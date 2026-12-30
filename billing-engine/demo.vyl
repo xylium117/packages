@@ -1,0 +1,28 @@
+use src::lib
+
+fn main() {
+  let eng = billing_new(800)
+  let tiers = [
+  PriceTier { up_to_units: 100, unit_price_cents: 10 },
+  PriceTier { up_to_units: -1, unit_price_cents: 5 },
+  ]
+  let sub = Subscription {
+    sub_id: "SUB-ACME",
+    customer_id: "ACME",
+    model: PricingModel::GraduatedTiered,
+    tiers: tiers,
+    prepay_cents: 0,
+    prepay_remaining_cents: 0,
+    cycle_start_tick: 0,
+    cycle_end_tick: 30,
+    dunning_stage: DunningStage::Current,
+  }
+  let eng = billing_add_subscription(eng, sub)
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "EV-1", customer_id: "ACME", metric: "api_calls", units: 150, event_tick: 5, tx_tick: 5 })
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "EV-1", customer_id: "ACME", metric: "api_calls", units: 150, event_tick: 5, tx_tick: 6 })
+
+  let eng = billing_generate_invoice(eng, "SUB-ACME", "INV-001", 0, 30)
+  if eng.invoices.len() > 0 {
+    let _inv_rec = billing_recognize_revenue(eng.invoices[0], 15, 30)
+  }
+}

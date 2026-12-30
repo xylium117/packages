@@ -1,0 +1,51 @@
+/// End-to-end demonstration of `@veyll/sat-solver`.
+
+use src::lib
+
+fn run_sat_smt_demo() : Bool {
+  // 3-SAT satisfiable instance: (x1 v x2) & (~x1 v x3) & (~x2 v x3)
+  let sat_cnf = [
+  [1, 2],
+  [-1, 3],
+  [-2, 3],
+  ]
+  let sat_res = solve_cdcl_sat(3, sat_cnf, 100)
+  let sat_ok = match sat_res {
+    Option::Some(r) => match r.outcome {
+      SatOutcome::Sat => r.model.len() == 3,
+      _ => false,
+    },
+    Option::None => false,
+  }
+
+  // UNSAT pigeonhole-style 2-var contradiction: (x1) & (~x1 v x2) & (~x2)
+  let unsat_cnf = [
+  [1],
+  [-1, 2],
+  [-2],
+  ]
+  let unsat_res = solve_cdcl_sat(2, unsat_cnf, 100)
+  let unsat_ok = match unsat_res {
+    Option::Some(r) => match r.outcome {
+      SatOutcome::Unsat => r.drat_proof.len() >= 1,
+      _ => false,
+    },
+    Option::None => false,
+  }
+
+  // QF_IDL difference logic: x0 - x1 <= 2, x1 - x2 <= 3, x2 - x0 <= -4 (sum = +1 >= 0 -> feasible)
+  let idl_ok = match check_idl_theory(3, [
+  DiffConstraint { u: 0, v: 1, bound: 2 },
+  DiffConstraint { u: 1, v: 2, bound: 3 },
+  DiffConstraint { u: 2, v: 0, bound: -4 },
+  ]) {
+    Option::Some(r) => r.feasible,
+    Option::None => false,
+  }
+
+  return sat_ok && unsat_ok && idl_ok
+}
+
+test demo_cdcl_sat_and_idl_smt {
+  assert run_sat_smt_demo()
+}

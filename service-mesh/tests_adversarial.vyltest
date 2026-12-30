@@ -1,0 +1,38 @@
+/// Adversarial tests for `@veyll/service-mesh`.
+
+use src::lib
+
+test revoked_or_expired_mtls_cert_is_rejected {
+  let cp = new_control_plane("spiffe://mesh.local", 2, 5000)
+  let revoked_cert = MtlsCert {
+    spiffe_id: "spiffe://mesh.local/rogue",
+    issuer: "spiffe://mesh.local",
+    not_after_ms: 99999,
+    revoked: true,
+  }
+  let expired_cert = MtlsCert {
+    spiffe_id: "spiffe://mesh.local/old",
+    issuer: "spiffe://mesh.local",
+    not_after_ms: 500,
+    revoked: false,
+  }
+  let dec1 = simulate_request(cp, revoked_cert, "/any", "k", 1000)
+  let dec2 = simulate_request(cp, expired_cert, "/any", "k", 1000)
+  assert(!dec1.allowed)
+  assert dec1.reason == "mtls_rejected"
+  assert !dec2.allowed
+  assert dec2.reason == "mtls_rejected"
+}
+
+test untrusted_issuer_is_rejected {
+  let cp = new_control_plane("spiffe://prod", 2, 5000)
+  let foreign = MtlsCert {
+    spiffe_id: "spiffe://evil/a",
+    issuer: "spiffe://evil",
+    not_after_ms: 99999,
+    revoked: false,
+  }
+  let dec = simulate_request(cp, foreign, "/pay", "k", 100)
+  assert(!dec.allowed)
+  assert dec.reason == "mtls_rejected"
+}

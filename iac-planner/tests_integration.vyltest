@@ -1,0 +1,57 @@
+use src::lib
+
+test branch_lock_and_blast_radius {
+  lock_acquire_branch(0)
+  assert ActiveLockOwners(1) == 1
+  blast_check_branch(1, 3)
+  assert BlastRadiusCount(2) == 3
+}
+
+test integration_toposort_apply_drift_and_rollback {
+  let ws = new_workspace()
+  let lk = acquire_lock(ws, "alice", "t1", 100, 10000)
+  assert lk.ok
+  let ws = lk.workspace
+
+  let net = make_resource("net", "vpc", ["cidr"], map_set(map_new(), "cidr", "10.0.0.0/16"), [], true)
+  let app = make_resource("app", "vm", ["size"], map_set(map_new(), "size", "small"), ["net"], false)
+  let d1 = map_set(map_set(map_new(), "net", net), "app", app)
+  let ids1 = ["app", "net"]
+
+  let p1 = build_plan(ws, d1, ids1, map_new(), 5)
+  assert p1.ok
+  assert p1.ordered_ids[0] == "net"
+  assert p1.ordered_ids[1] == "app"
+  assert compute_blast_radius(d1, ids1, "net") == 1
+
+  let a1 = apply_plan(ws, p1, d1, ids1, "alice", "t1", 200)
+  assert a1.ok
+  assert a1.applied_actions == 2
+  let ws = a1.workspace
+
+  let drifted_app = make_resource("app", "vm", ["size"], map_set(map_new(), "size", "xlarge"), ["net"], false)
+  let live = map_set(map_set(map_new(), "net", net), "app", drifted_app)
+  let drifts = detect_drift(ws, live)
+  assert drifts.len() == 1
+  assert drifts[0] == "app:attr_drift"
+
+  let app_v2 = make_resource("app", "vm", ["size"], map_set(map_new(), "size", "medium"), ["net"], false)
+  let d2 = map_set(map_set(map_new(), "net", net), "app", app_v2)
+  let p2 = build_plan(ws, d2, ids1, live, 5)
+  assert p2.ok
+  let a2 = apply_plan(ws, p2, d2, ids1, "alice", "t1", 300)
+  assert a2.ok
+  let ws = a2.workspace
+
+  let rb = rollback_last(ws, "alice", "t1", 400)
+  assert rb.ok
+  let ws = rb.workspace
+  match map_get(ws.current_resources, "app") {
+    Option::Some(restored) => {
+      assert map_get(restored.attrs, "size") == Option::Some("small")
+    },
+    Option::None => {
+      assert false
+    },
+  }
+}

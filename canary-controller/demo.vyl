@@ -1,0 +1,41 @@
+/// End-to-end demonstration of `@veyll/canary-controller`.
+
+use src::lib
+
+fn run_canary_demo() : Bool {
+  let gate = SloGate {
+    max_error_rate: 0.02,
+    max_p99_latency_ms: 150.0,
+    min_sample_size: 100,
+    z_threshold: 2.5,
+    consecutive_breaches_limit: 2,
+  }
+  let ctrl = controller_new(
+  "checkout-api",
+  "v1.4.0",
+  "v1.5.0",
+  DeliveryStrategy::Canary,
+  [10, 50],
+  gate
+  )
+
+  let base = CohortMetrics { requests: 1000, errors: 5, p99_latency_ms: 80.0, }
+  let cand_ok = CohortMetrics { requests: 200, errors: 1, p99_latency_ms: 82.0, }
+  let st1 = step_rollout(ctrl, base, cand_ok)
+  let ctrl = st1[0]
+  if ctrl.traffic_pct != 50 { return false }
+
+  let st2 = step_rollout(ctrl, base, cand_ok)
+  let ctrl = st2[0]
+  if ctrl.traffic_pct != 100 { return false }
+
+  let is_promoted = match ctrl.status {
+    RolloutStatus::Promoted => true,
+    _ => false,
+  }
+  return is_promoted && controller_invariants_hold(ctrl)
+}
+
+test demo_canary_controller {
+  assert run_canary_demo()
+}

@@ -1,0 +1,84 @@
+use src::lib
+
+test branch_tx_commit_and_revert {
+  tx_commit_branch(0, 128)
+  assert NextAppendOffset(1) == 1
+  assert HighWatermark(1) == 1
+  assert BrokerTotalBytes(1) == 128
+  consumer_ack_branch(1, 1)
+  assert CommittedConsumerOffset(2) == 1
+  assert CommittedConsumerOffset(2) <= HighWatermark(1)
+}
+
+test integration_exactly_once_transaction_commit_and_consume {
+  let b = new_broker()
+  let b = create_topic(b, "payments", 2, 60000, 8192)
+  let b = register_producer(b, "pay-prod")
+
+  let open_res = begin_tx(b, "pay-prod", 1, "tx-1")
+  assert open_res.ok
+  let b = open_res.broker
+
+  let p1 = produce_tx(b, "tx-1", 1, 0, "payments", 0, "k1", "v1", 100)
+  assert p1.ok
+  let b = p1.broker
+
+  let before_commit = consume_partition(b, "cg-1", "payments", 0, 10)
+  assert before_commit.records.len() == 0
+  assert before_commit.high_watermark == 0
+
+  let c_res = commit_tx(b, "tx-1")
+  assert c_res.ok
+  let b = c_res.broker
+
+  let after_commit = consume_partition(b, "cg-1", "payments", 0, 10)
+  assert after_commit.records.len() == 1
+  assert after_commit.high_watermark == 1
+  assert after_commit.records[0].payload == "v1"
+}
+
+test integration_consumer_group_rebalance_and_offset_commit {
+  let b = new_broker()
+  let b = create_topic(b, "events", 4, 60000, 16384)
+  let r0 = produce_record(b, "events", 0, "u1", "login", 100, false)
+  let b = r0.broker
+  let r1 = produce_record(b, "events", 2, "u2", "click", 200, false)
+  let b = r1.broker
+
+  let b = join_and_rebalance(b, "analytics", "c1", ["events"])
+  let b = join_and_rebalance(b, "analytics", "c2", ["events"])
+
+  assert count_partition_owners(b, "analytics", "events:0") == 1
+  assert count_partition_owners(b, "analytics", "events:1") == 1
+  assert count_partition_owners(b, "analytics", "events:2") == 1
+  assert count_partition_owners(b, "analytics", "events:3") == 1
+
+  let ack = commit_consumer_offset(b, "analytics", "c1", 2, "events", 0, 1)
+  assert ack.ok
+  let b = ack.broker
+
+  let res = consume_partition(b, "analytics", "events", 0, 10)
+  assert res.lag == 0
+  assert res.records.len() == 0
+}
+
+test integration_retention_and_compaction {
+  let b = new_broker()
+  let b = create_topic(b, "users", 1, 5000, 4096)
+  let r1 = produce_record(b, "users", 0, "alice", "v1", 1000, false)
+  let b = r1.broker
+  let r2 = produce_record(b, "users", 0, "alice", "v2", 2000, false)
+  let b = r2.broker
+  let r3 = produce_record(b, "users", 0, "bob", "", 2500, true)
+  let b = r3.broker
+
+  let b = compact_partition(b, "users", 0, 10000, 1000)
+  let c = consume_partition(b, "g", "users", 0, 10)
+  assert c.records.len() == 1
+  assert c.records[0].key == "alice"
+  assert c.records[0].payload == "v2"
+
+  let b = enforce_retention(b, "users", 0, 20000)
+  let c2 = consume_partition(b, "g", "users", 0, 10)
+  assert c2.records.len() == 0
+}

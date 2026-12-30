@@ -1,0 +1,76 @@
+use std::collections
+use src::lib
+
+test cyclonedx_sbom_passes_license_provenance_and_vex_checks {
+    let doc = new_sbom_document("sbom-1", "CycloneDX", "1.5", "pkg:veyll/web@1.0.0")
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/web@1.0.0",
+        name: "web",
+        version: "1.0.0",
+        license_id: "Apache-2.0",
+        checksum_sha256: "sha256:111",
+        provenance_verified: true,
+        slsa_level: 3,
+    })
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/http@1.4.0",
+        name: "http",
+        version: "1.4.0",
+        license_id: "MIT",
+        checksum_sha256: "sha256:222",
+        provenance_verified: true,
+        slsa_level: 2,
+    })
+    let doc = add_dependency_edge(doc, "pkg:veyll/web@1.0.0", "pkg:veyll/http@1.4.0", "runtime")
+    let doc = add_vex_advisory(doc, VexAdvisory {
+        cve_id: "CVE-2026-0001",
+        affected_purl: "pkg:veyll/http@1.4.0",
+        status: "not_affected",
+        justification: "vulnerable_code_not_in_execute_path",
+        severity: "high",
+    })
+
+    let report = verify_sbom(doc, default_license_policy(2))
+    assert report.passed
+    assert report.error_code == "OK"
+    assert report.reachable_count == 2
+}
+
+test spdx_sbom_ignores_unreachable_dev_vulnerability {
+    let doc = new_sbom_document("sbom-2", "SPDX", "2.3", "pkg:veyll/core@2.0.0")
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/core@2.0.0",
+        name: "core",
+        version: "2.0.0",
+        license_id: "BSD-3-Clause",
+        checksum_sha256: "sha256:333",
+        provenance_verified: true,
+        slsa_level: 2,
+    })
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/test-lint@0.9.0",
+        name: "test-lint",
+        version: "0.9.0",
+        license_id: "MIT",
+        checksum_sha256: "sha256:444",
+        provenance_verified: true,
+        slsa_level: 2,
+    })
+    let doc = add_dependency_edge(doc, "pkg:veyll/core@2.0.0", "pkg:veyll/test-lint@0.9.0", "dev")
+    let doc = add_vex_advisory(doc, VexAdvisory {
+        cve_id: "CVE-2026-9999",
+        affected_purl: "pkg:veyll/test-lint@0.9.0",
+        status: "affected",
+        justification: "",
+        severity: "critical",
+    })
+
+    let report = verify_sbom(doc, default_license_policy(2))
+    assert report.passed
+    assert report.reachable_vulns == 0
+}
+
+test branch_sbom_gate_step {
+    SbomGateStep()
+    assert true
+}

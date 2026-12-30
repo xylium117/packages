@@ -1,0 +1,41 @@
+/// Demonstration of `@veyll/api-gateway` auth, quotas, schema validation, coalescing & logs.
+
+use std::collections
+use src::lib
+
+test demo_api_gateway {
+  let gw = new_gateway()
+  let gw = register_token(gw, AuthToken {
+    token_id: "tok-admin",
+    tenant_id: "acme",
+    role: "admin",
+    expires_ms: 100000,
+  })
+  let gw = register_quota(gw, QuotaBucket {
+    tenant_id: "acme",
+    tokens_remaining: 2,
+    max_tokens: 2,
+    window_reset_ms: 60000,
+    window_duration_ms: 60000,
+  })
+  let gw = register_schema(gw, SchemaRule {
+    route: "/v1/items",
+    required_role: "admin",
+    required_fields: ["item_id"],
+    max_body_bytes: 1024,
+    coalesceable: true,
+  })
+  let fields = map_set(map_new(), "item_id", "sku-99")
+  let r1 = GatewayRequest {
+    request_id: "req-1",
+    token_id: "tok-admin",
+    route: "/v1/items",
+    coalesce_key: "get:sku-99",
+    fields: fields,
+    body_bytes: 64,
+    timestamp_ms: 1000,
+  }
+  let dec1 = handle_gateway_request(gw, r1)
+  assert dec1.status_code == 200
+  assert dec1.reason == "ok"
+}

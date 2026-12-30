@@ -1,0 +1,64 @@
+/// Integration & Control-Law Verification Suite (● VERIFIED) for `@veyll/pid-controller`.
+
+use src::lib
+
+fn check_bumpless_transfer_and_antiwindup() : Bool {
+  let cfg = PidConfig {
+    kp: 2.0,
+    ki: 0.8,
+    kd: 0.1,
+    dt: 0.05,
+    deriv_alpha: 0.8,
+    out_min: -10.0,
+    out_max: 10.0,
+    aw_kb: 0.5,
+  }
+  let st_manual = initial_pid_state(4.0)
+  let st_auto = bumpless_transfer_to_auto(cfg, st_manual, 5.0, 4.0, 3.5)
+  let step_opt = step_pid_controller(cfg, st_auto, 5.0, 4.0)
+  let bumpless_ok = match step_opt {
+    Option::Some(r) => r.output > 3.4 && r.output < 3.7 && !r.saturated,
+    Option::None => false,
+  }
+  // Large setpoint step triggers saturation and anti-windup clamping
+  let sat_opt = step_pid_controller(cfg, st_auto, 100.0, 0.0)
+  let sat_ok = match sat_opt {
+    Option::Some(r) => r.saturated && r.output == 10.0,
+    Option::None => false,
+  }
+  return bumpless_ok && sat_ok
+}
+
+fn check_lqr_and_mpc() : Bool {
+  let k_opt = solve_riccati_1d(1.0, 0.1, 2.0, 0.5, 50)
+  let k_ok = match k_opt {
+    Option::Some(k) => k > 0.0 && k < 10.0,
+    Option::None => false,
+  }
+  let mpc_cfg = MpcConfig {
+    a_gain: 0.95,
+    b_gain: 0.1,
+    q_weight: 2.0,
+    r_weight: 0.2,
+    horizon: 6,
+    u_min: -5.0,
+    u_max: 5.0,
+  }
+  let u_opt = step_mpc_horizon(mpc_cfg, 0.0, 5.0)
+  let mpc_ok = match u_opt {
+    Option::Some(u) => u > 0.5 && u <= 5.0,
+    Option::None => false,
+  }
+  return k_ok && mpc_ok
+}
+
+test verified_bumpless_and_antiwindup {
+  assert check_bumpless_transfer_and_antiwindup()
+  record_control_tick(10, 0, 1, 1)
+  assert ControlSteps(1) == 10
+  assert ActuatorSaturationViolations(1) == 0
+}
+
+test verified_lqr_riccati_and_mpc {
+  assert check_lqr_and_mpc()
+}

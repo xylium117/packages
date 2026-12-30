@@ -1,0 +1,119 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/replay-cursor`.
+
+use src::lib
+
+fn build_sample_log() : ReplayLog {
+  let l0 = log_new()
+  let l1 = match log_append(l0, 10, "alpha", "", "v1", "SET") { Option::Some(x) => x, Option::None => l0 }
+  let l2 = match log_append(l1, 20, "beta", "", "b1", "SET") { Option::Some(x) => x, Option::None => l1 }
+  let l3 = match log_append(l2, 35, "alpha", "v1", "v2", "SET") { Option::Some(x) => x, Option::None => l2 }
+  let l4 = match log_append(l3, 50, "beta", "b1", "", "DEL") { Option::Some(x) => x, Option::None => l3 }
+  return l4
+}
+
+fn step_fwd_n(c: ReplayCursor, n: Int) : ReplayCursor {
+  let cur = c
+  for i in 0..n {
+    let cur = match step_fwd(cur) {
+      Option::Some(out) => out.cursor,
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+fn step_rev_n(c: ReplayCursor, n: Int) : ReplayCursor {
+  let cur = c
+  for i in 0..n {
+    let cur = match step_rev(cur) {
+      Option::Some(out) => out.cursor,
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_bidirectional_step_reversibility {
+  let log = build_sample_log()
+  assert log_verify_chain(log)
+
+  let c0 = cursor_new(log)
+  let s1 = match step_fwd(c0) { Option::Some(x) => x, Option::None => StepOutcome { cursor: c0, delta: DiffDelta { tick: 0, direction: "", key: "", from_val: "", to_val: "", entry_hash: "" } } }
+  assert s1.cursor.pos == 1
+  assert s1.delta.direction == "FWD"
+  assert s1.delta.key == "alpha"
+  assert s1.delta.to_val == "v1"
+
+  let s2 = match step_fwd(s1.cursor) { Option::Some(x) => x, Option::None => s1 }
+  let s3 = match step_fwd(s2.cursor) { Option::Some(x) => x, Option::None => s2 }
+  assert s3.cursor.pos == 3
+  assert cursor_tick(s3.cursor) == 35
+
+  // Reverse step undoes alpha: v2 -> v1
+  let r1 = match step_rev(s3.cursor) { Option::Some(x) => x, Option::None => s3 }
+  assert r1.cursor.pos == 2
+  assert r1.delta.direction == "REV"
+  assert r1.delta.from_val == "v2"
+  assert r1.delta.to_val == "v1"
+
+  // Full forward then full reverse returns to pos 0
+  let c_end = step_fwd_n(c0, 4)
+  assert c_end.pos == 4
+  let c_back = step_rev_n(c_end, 4)
+  assert c_back.pos == 0
+}
+
+test property_seek_tick_hash_and_diff_stream_roundtrip {
+  let log = build_sample_log()
+  let c0 = cursor_new(log)
+
+  // Seek forward to tick 50
+  let seek_end = match seek_tick(c0, 50) {
+    Option::Some(s) => s,
+    Option::None => SeekOutcome { cursor: c0, stream: DiffStream { from_pos: 0, to_pos: 0, deltas: [], stream_hash: "" } },
+  }
+  assert seek_end.cursor.pos == 4
+  assert seek_end.stream.deltas.len() == 4
+
+  let snap0 = KvSnapshot { keys: [], vals: [] }
+  let snap_end = apply_diff_stream(snap0, seek_end.stream)
+  assert kv_get(snap_end, "alpha") == "v2"
+  assert kv_get(snap_end, "beta") == ""
+
+  // Seek by hash back to entry 1 (tick 20)
+  let target_hash = log.entries[1].entry_hash
+  let seek_mid = match seek_hash(seek_end.cursor, target_hash) {
+    Option::Some(s) => s,
+    Option::None => seek_end,
+  }
+  assert seek_mid.cursor.pos == 2
+  assert cursor_tick(seek_mid.cursor) == 20
+  let snap_mid = apply_diff_stream(snap_end, seek_mid.stream)
+  assert kv_get(snap_mid, "alpha") == "v1"
+  assert kv_get(snap_mid, "beta") == "b1"
+}
+
+test property_bookmark_pool_and_branch_commit {
+  let log = build_sample_log()
+  let c0 = cursor_new(log)
+  let c2 = step_fwd_n(c0, 2)
+
+  let c_bm = match bookmark_set(c2, "checkpoint-a") { Option::Some(c) => c, Option::None => c2 }
+  let c4 = step_fwd_n(c_bm, 2)
+  assert c4.pos == 4
+
+  let jumped = match bookmark_jump(c4, "checkpoint-a") {
+    Option::Some(s) => s,
+    Option::None => SeekOutcome { cursor: c4, stream: DiffStream { from_pos: 0, to_pos: 0, deltas: [], stream_hash: "" } },
+  }
+  assert jumped.cursor.pos == 2
+  assert jumped.stream.deltas.len() == 2
+
+  let c_removed = match bookmark_remove(jumped.cursor, "checkpoint-a") { Option::Some(c) => c, Option::None => jumped.cursor }
+  assert bookmark_get(c_removed, "checkpoint-a").is_none()
+
+  advance_cursor(2, 4)
+  add_bookmark(1)
+  assert CursorPos(1) == 2
+  assert BookmarkCount(2) == 1
+}

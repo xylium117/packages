@@ -1,0 +1,536 @@
+/// `@veyll/config-registry` — Versioned Configuration Registry (Weave).
+///
+/// Provides schema-validated, immutable configuration revisions, hierarchical
+/// environment inheritance, deterministic canary rollouts, structural diffing,
+/// and atomic rollbacks.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state ActiveConfigVersion(t) : Int = 1
+state CanaryRolloutPct(t) : Int = 0
+state SchemaViolations(t) : Int = 0
+state PendingRollback(t) : Int = 0
+
+constraint PositiveVersion {
+  forall t: ActiveConfigVersion(t) >= 1
+}
+
+constraint ValidCanaryPct {
+  forall t: CanaryRolloutPct(t) >= 0 && CanaryRolloutPct(t) <= 100
+}
+
+constraint ZeroSchemaViolations {
+  forall t: SchemaViolations(t) == 0
+}
+
+constraint NonNegativeRollback {
+  forall t: PendingRollback(t) >= 0
+}
+
+branch publish_config_version(next_ver: Int, violations: Int) {
+  commit ~> ActiveConfigVersion(t + 1) = next_ver
+  commit ~> SchemaViolations(t + 1) = violations
+  revert ~> ActiveConfigVersion(t + 1) = ActiveConfigVersion(t)
+  revert ~> SchemaViolations(t + 1) = SchemaViolations(t)
+}
+
+branch set_canary_rollout(next_pct: Int) {
+  commit ~> CanaryRolloutPct(t + 1) = next_pct
+  revert ~> CanaryRolloutPct(t + 1) = CanaryRolloutPct(t)
+}
+
+branch rollback_config_version(target_ver: Int) {
+  commit ~> ActiveConfigVersion(t + 1) = target_ver
+  commit ~> CanaryRolloutPct(t + 1) = 0
+  commit ~> PendingRollback(t + 1) = PendingRollback(t) + 1
+  revert ~> ActiveConfigVersion(t + 1) = ActiveConfigVersion(t)
+  revert ~> CanaryRolloutPct(t + 1) = CanaryRolloutPct(t)
+  revert ~> PendingRollback(t + 1) = PendingRollback(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum ValueKind {
+  StringVal,
+  IntVal,
+  BoolVal,
+  SecretVal,
+}
+
+pub struct SchemaRule {
+  key: String,
+  kind: ValueKind,
+  required: Bool,
+  min_int: Int,
+  max_int: Int,
+}
+
+pub struct ConfigEntry {
+  key: String,
+  kind: ValueKind,
+  str_val: String,
+  int_val: Int,
+  bool_val: Bool,
+}
+
+pub struct ConfigRevision {
+  version: Int,
+  env: String,
+  parent_env: String,
+  entries: List<ConfigEntry>,
+  author: String,
+  timestamp_tick: Int,
+  checksum: String,
+}
+
+pub struct ConfigDiffItem {
+  key: String,
+  change_kind: String,
+  old_repr: String,
+  new_repr: String,
+}
+
+pub struct CanaryPolicy {
+  target_version: Int,
+  rollout_pct: Int,
+  active: Bool,
+}
+
+pub struct ConfigRegistry {
+  revisions: List<ConfigRevision>,
+  schemas: Map<String, List<SchemaRule>>,
+  active_versions: Map<String, Int>,
+  canary_policies: Map<String, CanaryPolicy>,
+  next_version: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 { return "0" }
+  let neg = n < 0
+  let v = abs(n)
+  let digits = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+      5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9",
+    }
+    let digits = ch + digits
+    let v = v / 10
+  }
+  if neg { return "-" + digits }
+  return digits
+}
+
+fn kind_eq(a: ValueKind, b: ValueKind) : Bool {
+  return match a {
+    ValueKind::StringVal => match b { ValueKind::StringVal => true, _ => false },
+    ValueKind::IntVal => match b { ValueKind::IntVal => true, _ => false },
+    ValueKind::BoolVal => match b { ValueKind::BoolVal => true, _ => false },
+    ValueKind::SecretVal => match b { ValueKind::SecretVal => true, _ => false },
+  }
+}
+
+fn entry_repr(e: ConfigEntry) : String {
+  return match e.kind {
+    ValueKind::StringVal => e.str_val,
+    ValueKind::IntVal => fmt_int(e.int_val),
+    ValueKind::BoolVal => if e.bool_val { "true" } else { "false" },
+    ValueKind::SecretVal => "[REDACTED:" + blake3_str(e.str_val) + "]",
+  }
+}
+
+fn compute_revision_checksum(env: String, version: Int, entries: List<ConfigEntry>) : String {
+  let acc = env + ":" + fmt_int(version)
+  let n = entries.len()
+  for i in 0..n {
+    let e = entries[i]
+    let acc = acc + "|" + e.key + "=" + entry_repr(e)
+  }
+  return blake3_str(acc)
+}
+
+fn find_entry(entries: List<ConfigEntry>, key: String) : Option<ConfigEntry> {
+  let n = entries.len()
+  for i in 0..n {
+    if entries[i].key == key {
+      return Option::Some(entries[i])
+    }
+  }
+  return Option::None
+}
+
+fn find_revision(revisions: List<ConfigRevision>, version: Int) : Option<ConfigRevision> {
+  let n = revisions.len()
+  for i in 0..n {
+    if revisions[i].version == version {
+      return Option::Some(revisions[i])
+    }
+  }
+  return Option::None
+}
+
+// ── Core Registry Operations ───────────────────────────────────────────────
+
+pub fn registry_new() : ConfigRegistry {
+  return ConfigRegistry {
+    revisions: [],
+    schemas: map_new(),
+    active_versions: map_new(),
+    canary_policies: map_new(),
+    next_version: 1,
+  }
+}
+
+pub fn register_schema(
+reg: ConfigRegistry,
+env: String,
+rules: List<SchemaRule>
+) : ConfigRegistry {
+  let next_schemas = map_set(reg.schemas, env, rules)
+  return ConfigRegistry {
+    revisions: reg.revisions,
+    schemas: next_schemas,
+    active_versions: reg.active_versions,
+    canary_policies: reg.canary_policies,
+    next_version: reg.next_version,
+  }
+}
+
+/// Validate config entries against an environment's schema rules.
+/// Returns `true` when all required keys exist and types/bounds match.
+pub fn validate_entries_against_schema(
+rules: List<SchemaRule>,
+entries: List<ConfigEntry>
+) : Bool {
+  let r_len = rules.len()
+  for i in 0..r_len {
+    let rule = rules[i]
+    let found = find_entry(entries, rule.key)
+    if found.is_none() {
+      if rule.required {
+        return false
+      }
+    } else {
+      let entry = match found {
+        Option::Some(e) => e,
+        Option::None => ConfigEntry { key: "", kind: ValueKind::StringVal, str_val: "", int_val: 0, bool_val: false, },
+      }
+      if !kind_eq(entry.kind, rule.kind) {
+        return false
+      }
+      let is_int = match rule.kind {
+        ValueKind::IntVal => true,
+        _ => false,
+      }
+      if is_int {
+        if entry.int_val < rule.min_int || entry.int_val > rule.max_int {
+          return false
+        }
+      }
+      let is_secret = match rule.kind {
+        ValueKind::SecretVal => true,
+        _ => false,
+      }
+      if is_secret && entry.str_val == "" {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Publish a new validated revision for `env`. Returns `(next_registry, Option::Some(version))`
+/// or `(reg, Option::None)` if schema validation fails.
+pub fn publish_revision(
+reg: ConfigRegistry,
+env: String,
+parent_env: String,
+entries: List<ConfigEntry>,
+author: String,
+tick: Int
+) : (ConfigRegistry, Option<Int>) {
+  let schema_ok = match map_get(reg.schemas, env) {
+    Option::Some(rules) => validate_entries_against_schema(rules, entries),
+    Option::None => true,
+  }
+  if !schema_ok {
+    return (reg, Option::None)
+  }
+
+  let ver = reg.next_version
+  let rev = ConfigRevision {
+    version: ver,
+    env: env,
+    parent_env: parent_env,
+    entries: entries,
+    author: author,
+    timestamp_tick: max(0, tick),
+    checksum: compute_revision_checksum(env, ver, entries),
+  }
+  let next_revs = push(reg.revisions, rev)
+  let next_active = map_set(reg.active_versions, env, ver)
+  let next_reg = ConfigRegistry {
+    revisions: next_revs,
+    schemas: reg.schemas,
+    active_versions: next_active,
+    canary_policies: reg.canary_policies,
+    next_version: ver + 1,
+  }
+  return (next_reg, Option::Some(ver))
+}
+
+fn merge_entries(base: List<ConfigEntry>, overlay: List<ConfigEntry>) : List<ConfigEntry> {
+  let merged : List<ConfigEntry> = []
+  let b_len = base.len()
+  for i in 0..b_len {
+    let b = base[i]
+    let ov_opt = find_entry(overlay, b.key)
+    let chosen = match ov_opt {
+      Option::Some(ov) => ov,
+      Option::None => b,
+    }
+    let merged = push(merged, chosen)
+  }
+  let o_len = overlay.len()
+  for j in 0..o_len {
+    let ov = overlay[j]
+    let merged = if find_entry(base, ov.key).is_none() {
+      push(merged, ov)
+    } else {
+      merged
+    }
+  }
+  return merged
+}
+
+/// Resolve effective configuration for `env`, walking up `parent_env` inheritance chains
+/// (bounded by max depth 8 to prevent cycles).
+pub fn resolve_effective_config(reg: ConfigRegistry, env: String) : List<ConfigEntry> {
+  let chain : List<ConfigRevision> = []
+  let cur_env = env
+  let depth = 0
+  while cur_env != "" && depth < 8 {
+    let ver_opt = map_get(reg.active_versions, cur_env)
+    let rev_opt = match ver_opt {
+      Option::Some(ver) => find_revision(reg.revisions, ver),
+      Option::None => Option::None,
+    }
+    let chain = match rev_opt {
+      Option::Some(rev) => push(chain, rev),
+      Option::None => chain,
+    }
+    let cur_env = match rev_opt {
+      Option::Some(rev) => rev.parent_env,
+      Option::None => "",
+    }
+    let depth = depth + 1
+  }
+
+  let effective : List<ConfigEntry> = []
+  let c_len = chain.len()
+  let idx = c_len - 1
+  while idx >= 0 {
+    let effective = merge_entries(effective, chain[idx].entries)
+    let idx = idx - 1
+  }
+  return effective
+}
+
+/// Compute structural diff between two config revisions.
+pub fn diff_revisions(reg: ConfigRegistry, from_ver: Int, to_ver: Int) : List<ConfigDiffItem> {
+  let from_opt = find_revision(reg.revisions, from_ver)
+  let to_opt = find_revision(reg.revisions, to_ver)
+  let diffs : List<ConfigDiffItem> = []
+  let from_entries = match from_opt { Option::Some(r) => r.entries, Option::None => [] }
+  let to_entries = match to_opt { Option::Some(r) => r.entries, Option::None => [] }
+
+  let f_len = from_entries.len()
+  for i in 0..f_len {
+    let fe = from_entries[i]
+    let te_opt = find_entry(to_entries, fe.key)
+    let diffs = match te_opt {
+      Option::None => push(diffs, ConfigDiffItem {
+        key: fe.key,
+        change_kind: "removed",
+        old_repr: entry_repr(fe),
+        new_repr: "",
+      }),
+      Option::Some(te) => {
+        let r_old = entry_repr(fe)
+        let r_new = entry_repr(te)
+        if r_old != r_new {
+          push(diffs, ConfigDiffItem {
+            key: fe.key,
+            change_kind: "modified",
+            old_repr: r_old,
+            new_repr: r_new,
+          })
+        } else {
+          diffs
+        }
+      },
+    }
+  }
+
+  let t_len = to_entries.len()
+  for j in 0..t_len {
+    let te = to_entries[j]
+    let diffs = if find_entry(from_entries, te.key).is_none() {
+      push(diffs, ConfigDiffItem {
+        key: te.key,
+        change_kind: "added",
+        old_repr: "",
+        new_repr: entry_repr(te),
+      })
+    } else {
+      diffs
+    }
+  }
+  return diffs
+}
+
+/// Start a canary push of `target_version` for `env` at `rollout_pct` (0..100).
+pub fn start_canary_push(
+reg: ConfigRegistry,
+env: String,
+target_version: Int,
+rollout_pct: Int
+) : Option<ConfigRegistry> {
+  if rollout_pct < 0 || rollout_pct > 100 {
+    return Option::None
+  }
+  let found_rev = find_revision(reg.revisions, target_version)
+  if found_rev.is_none() {
+    return Option::None
+  }
+  let rev_env = match found_rev {
+    Option::Some(rev) => rev.env,
+    Option::None => "",
+  }
+  if rev_env != env {
+    return Option::None
+  }
+  let policy = CanaryPolicy {
+    target_version: target_version,
+    rollout_pct: rollout_pct,
+    active: rollout_pct > 0,
+  }
+  let next_canaries = map_set(reg.canary_policies, env, policy)
+  return Option::Some(ConfigRegistry {
+    revisions: reg.revisions,
+    schemas: reg.schemas,
+    active_versions: reg.active_versions,
+    canary_policies: next_canaries,
+    next_version: reg.next_version,
+  })
+}
+
+/// Atomically promote an active canary policy to become the active version for `env`.
+pub fn promote_canary(reg: ConfigRegistry, env: String) : Option<ConfigRegistry> {
+  let policy_opt = map_get(reg.canary_policies, env)
+  if policy_opt.is_none() {
+    return Option::None
+  }
+  let policy = match policy_opt {
+    Option::Some(p) => p,
+    Option::None => CanaryPolicy { target_version: 0, rollout_pct: 0, active: false, },
+  }
+  if !policy.active {
+    return Option::None
+  }
+  let next_active = map_set(reg.active_versions, env, policy.target_version)
+  let cleared = CanaryPolicy {
+    target_version: policy.target_version,
+    rollout_pct: 100,
+    active: false,
+  }
+  let next_canaries = map_set(reg.canary_policies, env, cleared)
+  return Option::Some(ConfigRegistry {
+    revisions: reg.revisions,
+    schemas: reg.schemas,
+    active_versions: next_active,
+    canary_policies: next_canaries,
+    next_version: reg.next_version,
+  })
+}
+
+/// Atomically roll back `env` to `target_version` and disable any active canary.
+pub fn atomic_rollback(
+reg: ConfigRegistry,
+env: String,
+target_version: Int
+) : Option<ConfigRegistry> {
+  let found_rb = find_revision(reg.revisions, target_version)
+  if found_rb.is_none() {
+    return Option::None
+  }
+  let rb_env = match found_rb {
+    Option::Some(rev) => rev.env,
+    Option::None => "",
+  }
+  if rb_env != env {
+    return Option::None
+  }
+  let next_active = map_set(reg.active_versions, env, target_version)
+  let cleared = CanaryPolicy {
+    target_version: target_version,
+    rollout_pct: 0,
+    active: false,
+  }
+  let next_canaries = map_set(reg.canary_policies, env, cleared)
+  return Option::Some(ConfigRegistry {
+    revisions: reg.revisions,
+    schemas: reg.schemas,
+    active_versions: next_active,
+    canary_policies: next_canaries,
+    next_version: reg.next_version,
+  })
+}
+
+/// Deterministic tenant routing between active and canary config versions.
+pub fn select_config_for_tenant(reg: ConfigRegistry, env: String, tenant_id: String) : Int {
+  let base_ver = match map_get(reg.active_versions, env) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  let policy_opt = map_get(reg.canary_policies, env)
+  if policy_opt.is_none() {
+    return base_ver
+  }
+  let policy = match policy_opt {
+    Option::Some(p) => p,
+    Option::None => CanaryPolicy { target_version: base_ver, rollout_pct: 0, active: false, },
+  }
+  if !policy.active || policy.rollout_pct <= 0 {
+    return base_ver
+  }
+  if policy.rollout_pct >= 100 {
+    return policy.target_version
+  }
+  let h = blake3_str(env + ":" + tenant_id)
+  let bucket = abs(h.len() * 31 + tenant_id.len() * 17) % 100
+  if bucket < policy.rollout_pct {
+    return policy.target_version
+  }
+  return base_ver
+}
+
+pub fn registry_invariants_hold(reg: ConfigRegistry) : Bool {
+  if reg.next_version < 1 {
+    return false
+  }
+  let n = reg.revisions.len()
+  for i in 0..n {
+    if reg.revisions[i].version < 1 || reg.revisions[i].version >= reg.next_version {
+      return false
+    }
+  }
+  return true
+}

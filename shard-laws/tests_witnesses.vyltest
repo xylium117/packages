@@ -1,0 +1,43 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/shard-laws`.
+
+use std::collections
+use std::graph
+use src::lib
+
+branch valid_live_split() {
+  commit ~> CoverageGaps(t + 1) = 0
+  commit ~> RangeOverlaps(t + 1) = 0
+  commit ~> DualOwnershipCount(t + 1) = 0
+  commit ~> PrevRoutingEpoch(t + 1) = RoutingEpoch(t)
+  commit ~> RoutingEpoch(t + 1) = RoutingEpoch(t) + 1
+  commit ~> AffinityViolations(t + 1) = 0
+  revert ~> CoverageGaps(t + 1) = CoverageGaps(t)
+  revert ~> RangeOverlaps(t + 1) = RangeOverlaps(t)
+  revert ~> DualOwnershipCount(t + 1) = DualOwnershipCount(t)
+  revert ~> PrevRoutingEpoch(t + 1) = PrevRoutingEpoch(t)
+  revert ~> RoutingEpoch(t + 1) = RoutingEpoch(t)
+  revert ~> AffinityViolations(t + 1) = AffinityViolations(t)
+}
+
+test witness_temporal_live_split {
+  valid_live_split()
+  assert RoutingEpoch(1) == 2
+  assert DualOwnershipCount(1) == 0
+  assert CoverageGaps(1) == 0
+}
+
+test witness_ranges_split_merge_and_affinity {
+  let parent = KeyRange { start_key: 0, end_key: 1000, owner_shard: 1, epoch: 1 }
+  let left = KeyRange { start_key: 0, end_key: 500, owner_shard: 2, epoch: 2 }
+  let right = KeyRange { start_key: 500, end_key: 1000, owner_shard: 3, epoch: 2 }
+
+  assert ranges_disjoint_and_complete([left, right], 0, 1000)
+  assert split_preserves_zero_dual_ownership(parent, left, right, 500)
+
+  let merged = KeyRange { start_key: 0, end_key: 1000, owner_shard: 4, epoch: 3 }
+  assert merge_preserves_zero_dual_ownership(left, right, merged)
+  assert routing_table_monotonic([1, 2, 2, 3, 5])
+
+  let placement = ShardPlacement { shard_id: 2, replica_racks: [10, 20, 30] }
+  assert anti_affinity_valid(placement)
+}

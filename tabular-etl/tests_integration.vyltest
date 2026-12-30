@@ -1,0 +1,84 @@
+/// Integration & Lineage Verification Suite (● VERIFIED) for `@veyll/tabular-etl`.
+
+use src::lib
+
+fn verify_schema_inference_and_widening() : Bool {
+  let lines = [
+    "id,score,active",
+    "1,95,true",
+    "2,88.5,false",
+    "3,100,true",
+  ]
+  let ds_opt = parse_csv_lines(lines, ",", "scores", "id")
+  return match ds_opt {
+    Option::Some(ds) => {
+      let id_ok = match ds.schema.columns[0].col_type {
+        ColumnType::IntType => true,
+        _ => false,
+      }
+      let score_ok = match ds.schema.columns[1].col_type {
+        ColumnType::FloatType => true,
+        _ => false,
+      }
+      let active_ok = match ds.schema.columns[2].col_type {
+        ColumnType::BoolType => true,
+        _ => false,
+      }
+      id_ok && score_ok && active_ok && ds.rows.len() == 3
+    },
+    Option::None => false,
+  }
+}
+
+fn verify_join_and_projection() : Bool {
+  let left_lines = [
+    "user_id,dept_id,salary",
+    "u1,d1,100",
+    "u2,d2,150",
+    "u3,d9,90",
+  ]
+  let right_lines = [
+    "dept_id,dept_name",
+    "d1,Engineering",
+    "d2,Research",
+  ]
+  let l_opt = parse_csv_lines(left_lines, ",", "users", "user_id")
+  let r_opt = parse_csv_lines(right_lines, ",", "depts", "dept_id")
+  if l_opt.is_none() || r_opt.is_none() {
+    return false
+  }
+  let empty_sch = TableSchema { name: "", columns: [], primary_key: "" }
+  let empty_ds = TabularDataset { headers: [], rows: [], schema: empty_sch, lineage: [] }
+  let left = match l_opt {
+    Option::Some(v) => v,
+    Option::None => empty_ds,
+  }
+  let right = match r_opt {
+    Option::Some(v) => v,
+    Option::None => empty_ds,
+  }
+  let join_opt = inner_join(left, right, "dept_id", "dept_id")
+  let join_ok = match join_opt {
+    Option::Some(j) => j.matched_count == 2 && j.unmatched_left == 1 && j.headers.len() == 4,
+    Option::None => false,
+  }
+  let proj_opt = project_columns(left, ["user_id", "salary"])
+  let proj_ok = match proj_opt {
+    Option::Some(p) => p.headers.len() == 2 && p.rows.len() == 3 && p.lineage.len() == 2,
+    Option::None => false,
+  }
+  return join_ok && proj_ok
+}
+
+test verified_schema_inference_widening {
+  assert verify_schema_inference_and_widening()
+  record_etl_batch(3, 0, 0, 1)
+  assert RowsIngested(1) == 3
+  assert SchemaViolations(1) == 0
+}
+
+test verified_join_and_projection_pipeline {
+  assert verify_join_and_projection()
+  record_etl_batch(3, 1, 0, 2)
+  assert LineageEvents(1) == 2
+}

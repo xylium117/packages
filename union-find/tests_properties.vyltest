@@ -1,0 +1,59 @@
+use src::lib
+
+test property_rollback_restores_connectivity_and_sizes {
+  let dsu = dsu_new(6)
+  assert dsu.components == 6
+  let dsu = dsu_union(dsu, 0, 1)[1]
+  let dsu = dsu_union(dsu, 1, 2)[1]
+  let snap = dsu_snapshot(dsu)
+  assert dsu.components == 4
+  assert dsu_component_size(dsu, 0) == 3
+
+  let dsu = dsu_union(dsu, 2, 3)[1]
+  let dsu = dsu_union(dsu, 4, 5)[1]
+  let dsu = dsu_union(dsu, 0, 4)[1]
+  assert dsu.components == 1
+  assert dsu_connected(dsu, 0, 5)
+
+  let dsu = dsu_rollback_to(dsu, snap)
+  assert dsu.components == 4
+  assert dsu_connected(dsu, 0, 2)
+  assert !dsu_connected(dsu, 0, 3)
+  assert !dsu_connected(dsu, 4, 5)
+  assert dsu_component_size(dsu, 0) == 3
+}
+
+test property_weighted_dsu_potential_consistency {
+  let w = wdsu_new(4)
+  let r1 = wdsu_union_diff(w, 0, 1, 5)
+  assert r1[0] == 1
+  let r2 = wdsu_union_diff(r1[1], 1, 2, 3)
+  assert r2[0] == 1
+  let q = wdsu_diff(r2[1], 0, 2)
+  assert q[0].root != -1
+  assert q[0].offset == 8
+  let r3 = wdsu_union_diff(q[1], 0, 2, 8)
+  assert r3[0] == 0
+}
+
+test property_dynamic_connectivity_offline_segment_tree {
+  let events : List<DynConnEvent> = [
+    DynConnEvent { u: 0, v: 1, start_time: 0, end_time: 4 },
+    DynConnEvent { u: 1, v: 2, start_time: 1, end_time: 3 },
+    DynConnEvent { u: 2, v: 3, start_time: 2, end_time: 5 },
+  ]
+  let queries : List<DynConnQuery> = [
+    DynConnQuery { time_idx: 0, u: 0, v: 2 },
+    DynConnQuery { time_idx: 1, u: 0, v: 2 },
+    DynConnQuery { time_idx: 2, u: 0, v: 3 },
+    DynConnQuery { time_idx: 3, u: 0, v: 3 },
+    DynConnQuery { time_idx: 4, u: 2, v: 3 },
+  ]
+  let ans = dynamic_connectivity_solve(4, 5, events, queries)
+  assert ans.len() == 5
+  assert !ans[0]
+  assert ans[1]
+  assert ans[2]
+  assert !ans[3]
+  assert ans[4]
+}

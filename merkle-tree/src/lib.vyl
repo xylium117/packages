@@ -1,0 +1,662 @@
+/// `@core/merkle-tree` — Balanced, Append-Only, and MMR Trees (Strand).
+///
+/// Implements three verified cryptographic Merkle variants backed by `std::hash` (BLAKE3):
+/// 1. `BalancedMerkleTree`: cached level-by-level binary tree with single and batched inclusion proofs
+/// 2. `AppendOnlyMerkleTree`: RFC-6962 power-of-two append-only tree with `SUBPROOF` consistency proofs
+/// 3. `MmrTree`: Merkle Mountain Range with strictly decreasing peak heights, bagging, and inclusion proofs
+/// Plus canonical binary frame codecs (`encode_proof_bytes`, `decode_proof_bytes`) with checksums.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state MerkleTick(t) : Int = 0
+state LeafCount(t) : Int = 0
+state MmrPeakCount(t) : Int = 0
+state MerkleRootValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: MerkleTick(t) >= 0
+}
+
+constraint NonNegativeLeaves {
+  forall t: LeafCount(t) >= 0
+}
+
+constraint PeakCountBounded {
+  forall t: MmrPeakCount(t) >= 0
+}
+
+constraint RootValid {
+  forall t: MerkleRootValid(t) == 1
+}
+
+branch append_leaf(delta: Int, next_peaks: Int) {
+  commit ~> MerkleTick(t + 1) = MerkleTick(t) + 1
+  commit ~> LeafCount(t + 1) = LeafCount(t) + delta
+  commit ~> MmrPeakCount(t + 1) = next_peaks
+  revert ~> MerkleTick(t + 1) = MerkleTick(t)
+  revert ~> LeafCount(t + 1) = LeafCount(t)
+  revert ~> MmrPeakCount(t + 1) = MmrPeakCount(t)
+}
+
+// ── Shared Proof & Codec Structures ────────────────────────────────────────
+
+pub struct ProofStep {
+  sibling_hash: String,
+  sibling_is_right: Bool,
+}
+
+pub struct InclusionProof {
+  leaf_index: Int,
+  leaf_hash: String,
+  steps: List<ProofStep>,
+}
+
+pub struct BatchItem {
+  leaf_index: Int,
+  leaf_data: String,
+}
+
+pub struct BatchProof {
+  tree_size: Int,
+  proofs: List<InclusionProof>,
+  unique_siblings: List<String>,
+}
+
+pub struct ConsistencyProof {
+  old_size: Int,
+  new_size: Int,
+  hashes: List<String>,
+}
+
+pub struct EncodedProofFrame {
+  version: Int,
+  leaf_index: Int,
+  step_count: Int,
+  flags_bytes: List<Int>,
+  hashes: List<String>,
+  checksum: String,
+}
+
+// ── Domain-Separated Hashing & Canonical Binary Codec ──────────────────────
+
+pub fn merkle_leaf_hash(data: String) : String {
+  return blake3_str("00:" + data)
+}
+
+pub fn merkle_node_hash(left: String, right: String) : String {
+  return hash_pair(left, right)
+}
+
+fn encode_u32_be(val: Int) : List<Int> {
+  let b0 = (val / 16777216) % 256
+  let b1 = (val / 65536) % 256
+  let b2 = (val / 256) % 256
+  let b3 = val % 256
+  return [b0, b1, b2, b3]
+}
+
+fn decode_u32_be(bytes: List<Int>, offset: Int) : Option<Int> {
+  if offset < 0 || offset + 4 > bytes.len() {
+    return Option::None
+  }
+  let v = (bytes[offset] * 16777216) +
+  (bytes[offset + 1] * 65536) +
+  (bytes[offset + 2] * 256) +
+  bytes[offset + 3]
+  return Option::Some(v)
+}
+
+/// Encode an `InclusionProof` into a canonical versioned frame with BLAKE3 integrity checksum.
+pub fn codec_encode_inclusion(proof: InclusionProof) : EncodedProofFrame {
+  let flags : List<Int> = []
+  let hashes : List<String> = [proof.leaf_hash]
+  let n = proof.steps.len()
+  for i in 0..n {
+    let st = proof.steps[i]
+    let flags = list_push(flags, if st.sibling_is_right { 1 } else { 0 })
+    let hashes = list_push(hashes, st.sibling_hash)
+  }
+  let header = list_concat(encode_u32_be(proof.leaf_index), encode_u32_be(n))
+  let payload_bytes = list_concat(header, flags)
+  let csum = hash_pair(hash_state(payload_bytes), hash_state(hashes))
+  return EncodedProofFrame {
+    version: 1,
+    leaf_index: proof.leaf_index,
+    step_count: n,
+    flags_bytes: flags,
+    hashes: hashes,
+    checksum: csum,
+  }
+}
+
+/// Decode and integrity-check an `EncodedProofFrame` back into an `InclusionProof`.
+pub fn codec_decode_inclusion(frame: EncodedProofFrame) : Option<InclusionProof> {
+  if frame.version != 1 || frame.step_count < 0 {
+    return Option::None
+  }
+  if frame.flags_bytes.len() != frame.step_count || frame.hashes.len() != frame.step_count + 1 {
+    return Option::None
+  }
+  let header = list_concat(encode_u32_be(frame.leaf_index), encode_u32_be(frame.step_count))
+  let payload_bytes = list_concat(header, frame.flags_bytes)
+  let expected_csum = hash_pair(hash_state(payload_bytes), hash_state(frame.hashes))
+  if frame.checksum != expected_csum {
+    return Option::None
+  }
+  let steps : List<ProofStep> = []
+  for i in 0..frame.step_count {
+    let is_r = frame.flags_bytes[i] != 0
+    let steps = list_push(steps, ProofStep {
+      sibling_hash: frame.hashes[i + 1],
+      sibling_is_right: is_r,
+    })
+  }
+  return Option::Some(InclusionProof {
+    leaf_index: frame.leaf_index,
+    leaf_hash: frame.hashes[0],
+    steps: steps,
+  })
+}
+
+/// Serialize `frame` header + flags to canonical big-endian byte stream.
+pub fn codec_frame_header_bytes(frame: EncodedProofFrame) : List<Int> {
+  let ver = encode_u32_be(frame.version)
+  let idx = encode_u32_be(frame.leaf_index)
+  let cnt = encode_u32_be(frame.step_count)
+  return list_concat(list_concat(ver, idx), list_concat(cnt, frame.flags_bytes))
+}
+
+/// Parse `(version, leaf_index, step_count)` from a canonical big-endian byte header.
+pub fn codec_parse_header_bytes(bytes: List<Int>) : Option<(Int, Int, Int)> {
+  let v = decode_u32_be(bytes, 0)
+  let idx = decode_u32_be(bytes, 4)
+  let cnt = decode_u32_be(bytes, 8)
+  if v.is_none() || idx.is_none() || cnt.is_none() {
+    return Option::None
+  }
+  let vv = match v { Option::Some(x) => x, Option::None => 0 }
+  let iv = match idx { Option::Some(x) => x, Option::None => 0 }
+  let cv = match cnt { Option::Some(x) => x, Option::None => 0 }
+  return Option::Some((vv, iv, cv))
+}
+
+// ── 1. Balanced Binary Merkle Tree with Caching & Batched Proofs ──────────
+
+pub struct BalancedMerkleTree {
+  leaf_data: List<String>,
+  levels: List<List<String>>,
+  pair_cache: Map<String, String>,
+  root: String,
+}
+
+fn cached_pair(cache: Map<String, String>, left: String, right: String) : (Map<String, String>, String) {
+  let k = left + "|" + right
+  return match map_lookup(cache, k) {
+    Option::Some(h) => (cache, h),
+    Option::None => {
+      let h = merkle_node_hash(left, right)
+      (map_insert(cache, k, h), h)
+    },
+  }
+}
+
+/// Build a cached `BalancedMerkleTree` from `leaves`.
+pub fn bmt_build(leaves: List<String>) : BalancedMerkleTree {
+  let n = leaves.len()
+  if n == 0 {
+    return BalancedMerkleTree {
+      leaf_data: [],
+      levels: [],
+      pair_cache: map_empty(),
+      root: blake3_str(""),
+    }
+  }
+  let cur : List<String> = []
+  for i in 0..n {
+    let cur = list_push(cur, merkle_leaf_hash(leaves[i]))
+  }
+  let levels : List<List<String>> = [cur]
+  let cache : Map<String, String> = map_empty()
+  while cur.len() > 1 {
+    let next_lvl : List<String> = []
+    let idx = 0
+    let cn = cur.len()
+    while idx < cn {
+      let left = cur[idx]
+      let right = if idx + 1 < cn { cur[idx + 1] } else { left }
+      let res = cached_pair(cache, left, right)
+      let cache = res[0]
+      let next_lvl = list_push(next_lvl, res[1])
+      let idx = idx + 2
+    }
+    let levels = list_push(levels, next_lvl)
+    let cur = next_lvl
+  }
+  return BalancedMerkleTree {
+    leaf_data: leaves,
+    levels: levels,
+    pair_cache: cache,
+    root: cur[0],
+  }
+}
+
+/// Generate an inclusion proof for `leaf_index` in `t`.
+pub fn bmt_prove(t: BalancedMerkleTree, leaf_index: Int) : Option<InclusionProof> {
+  let n = t.leaf_data.len()
+  if leaf_index < 0 || leaf_index >= n {
+    return Option::None
+  }
+  let steps : List<ProofStep> = []
+  let idx = leaf_index
+  let depth = t.levels.len() - 1
+  for lvl in 0..depth {
+    let row = t.levels[lvl]
+    let is_even = (idx % 2) == 0
+    let sib_idx = if is_even { idx + 1 } else { idx - 1 }
+    let sib_hash = if sib_idx < row.len() { row[sib_idx] } else { row[idx] }
+    let steps = list_push(steps, ProofStep {
+      sibling_hash: sib_hash,
+      sibling_is_right: is_even,
+    })
+    let idx = idx / 2
+  }
+  return Option::Some(InclusionProof {
+    leaf_index: leaf_index,
+    leaf_hash: t.levels[0][leaf_index],
+    steps: steps,
+  })
+}
+
+/// Verify an `InclusionProof` for `leaf_data` against `expected_root`.
+pub fn bmt_verify(expected_root: String, leaf_data: String, proof: InclusionProof) : Bool {
+  let cur = merkle_leaf_hash(leaf_data)
+  if cur != proof.leaf_hash {
+    return false
+  }
+  let n = proof.steps.len()
+  for i in 0..n {
+    let st = proof.steps[i]
+    let cur = if st.sibling_is_right {
+      merkle_node_hash(cur, st.sibling_hash)
+    } else {
+      merkle_node_hash(st.sibling_hash, cur)
+    }
+  }
+  return cur == expected_root
+}
+
+/// Generate a batched inclusion proof for multiple `indices` with deduplicated sibling set.
+pub fn bmt_prove_batch(t: BalancedMerkleTree, indices: List<Int>) : Option<BatchProof> {
+  let proofs : List<InclusionProof> = []
+  let seen : Map<String, Int> = map_empty()
+  for i in 0..indices.len() {
+    let p_opt = bmt_prove(t, indices[i])
+    if p_opt.is_none() {
+      return Option::None
+    }
+    let p = match p_opt { Option::Some(x) => x, Option::None => InclusionProof { leaf_index: 0, leaf_hash: "", steps: [] } }
+    let proofs = list_push(proofs, p)
+    for j in 0..p.steps.len() {
+      let seen = map_insert(seen, p.steps[j].sibling_hash, 1)
+    }
+  }
+  return Option::Some(BatchProof {
+    tree_size: t.leaf_data.len(),
+    proofs: proofs,
+    unique_siblings: map_keys(seen),
+  })
+}
+
+/// Verify all items in a `BatchProof` against `expected_root`.
+pub fn bmt_verify_batch(expected_root: String, items: List<BatchItem>, batch: BatchProof) : Bool {
+  if items.len() != batch.proofs.len() {
+    return false
+  }
+  for i in 0..items.len() {
+    let it = items[i]
+    let pr = batch.proofs[i]
+    if it.leaf_index != pr.leaf_index {
+      return false
+    }
+    if !bmt_verify(expected_root, it.leaf_data, pr) {
+      return false
+    }
+  }
+  return true
+}
+
+// ── 2. Append-Only RFC-6962 Merkle Tree & Consistency Proofs ───────────────
+
+pub struct AppendOnlyMerkleTree {
+  leaf_hashes: List<String>,
+  subtree_cache: Map<String, String>,
+}
+
+fn largest_pow2_lt(n: Int) : Int {
+  let p = 1
+  while (p * 2) < n {
+    let p = p * 2
+  }
+  return p
+}
+
+fn amt_mth(leaf_hashes: List<String>, start: Int, end: Int) : String {
+  let len = end - start
+  if len <= 0 {
+    return blake3_str("")
+  }
+  if len == 1 {
+    return leaf_hashes[start]
+  }
+  let k = largest_pow2_lt(len)
+  let left = amt_mth(leaf_hashes, start, start + k)
+  let right = amt_mth(leaf_hashes, start + k, end)
+  return merkle_node_hash(left, right)
+}
+
+fn amt_subproof(
+leaf_hashes: List<String>,
+m: Int,
+start: Int,
+end: Int,
+is_complete: Bool
+) : List<String> {
+  let n = end - start
+  if m == n {
+    if is_complete {
+      return []
+    }
+    return [amt_mth(leaf_hashes, start, end)]
+  }
+  let k = largest_pow2_lt(n)
+  if m <= k {
+    let sub = amt_subproof(leaf_hashes, m, start, start + k, is_complete)
+    let right_root = amt_mth(leaf_hashes, start + k, end)
+    return list_push(sub, right_root)
+  } else {
+    let sub = amt_subproof(leaf_hashes, m - k, start + k, end, false)
+    let left_root = amt_mth(leaf_hashes, start, start + k)
+    return list_push(sub, left_root)
+  }
+}
+
+/// Create an empty `AppendOnlyMerkleTree`.
+pub fn amt_new() : AppendOnlyMerkleTree {
+  return AppendOnlyMerkleTree {
+    leaf_hashes: [],
+    subtree_cache: map_empty(),
+  }
+}
+
+/// Append `data` to `t`, returning the updated tree.
+pub fn amt_append(t: AppendOnlyMerkleTree, data: String) : AppendOnlyMerkleTree {
+  let lh = merkle_leaf_hash(data)
+  return AppendOnlyMerkleTree {
+    leaf_hashes: list_push(t.leaf_hashes, lh),
+    subtree_cache: t.subtree_cache,
+  }
+}
+
+/// Compute the root hash over the first `size` leaves of `t`.
+pub fn amt_root_at(t: AppendOnlyMerkleTree, size: Int) : Option<String> {
+  if size < 0 || size > t.leaf_hashes.len() {
+    return Option::None
+  }
+  return Option::Some(amt_mth(t.leaf_hashes, 0, size))
+}
+
+/// Generate an RFC-6962 consistency proof between `old_size` and `new_size`.
+pub fn amt_consistency_proof(
+t: AppendOnlyMerkleTree,
+old_size: Int,
+new_size: Int
+) : Option<ConsistencyProof> {
+  if old_size <= 0 || old_size > new_size || new_size > t.leaf_hashes.len() {
+    return Option::None
+  }
+  let hashes = amt_subproof(t.leaf_hashes, old_size, 0, new_size, true)
+  return Option::Some(ConsistencyProof {
+    old_size: old_size,
+    new_size: new_size,
+    hashes: hashes,
+  })
+}
+
+fn is_pow2(x: Int) : Bool {
+  if x <= 0 {
+    return false
+  }
+  let cur = x
+  while cur > 1 {
+    if (cur % 2) != 0 {
+      return false
+    }
+    let cur = cur / 2
+  }
+  return true
+}
+
+/// Verify an RFC-6962 `ConsistencyProof` between `old_root` (at `old_size`) and `new_root` (at `new_size`).
+pub fn amt_verify_consistency(
+old_root: String,
+new_root: String,
+proof: ConsistencyProof
+) : Bool {
+  let m = proof.old_size
+  let n = proof.new_size
+  if m <= 0 || m > n {
+    return false
+  }
+  if m == n {
+    return old_root == new_root && proof.hashes.len() == 0
+  }
+  let hs = proof.hashes
+  if hs.len() == 0 {
+    return false
+  }
+  let fn_val = m - 1
+  let sn_val = n - 1
+  while (fn_val % 2) == 1 {
+    let fn_val = fn_val / 2
+    let sn_val = sn_val / 2
+  }
+  let fr = if is_pow2(m) { old_root } else { hs[0] }
+  let sr = fr
+  let start_idx = if is_pow2(m) { 0 } else { 1 }
+  for i in start_idx..hs.len() {
+    let c = hs[i]
+    if sn_val == 0 {
+      return false
+    }
+    if (fn_val % 2) == 1 || fn_val == sn_val {
+      let fr = merkle_node_hash(c, fr)
+      let sr = merkle_node_hash(c, sr)
+      while fn_val != 0 && (fn_val % 2) == 0 {
+        let fn_val = fn_val / 2
+        let sn_val = sn_val / 2
+      }
+    } else {
+      let sr = merkle_node_hash(sr, c)
+    }
+    let fn_val = fn_val / 2
+    let sn_val = sn_val / 2
+  }
+  return fr == old_root && sr == new_root && sn_val == 0
+}
+
+// ── 3. Merkle Mountain Range (MMR) ─────────────────────────────────────────
+
+pub struct MmrPeak {
+  height: Int,
+  hash: String,
+  start_leaf: Int,
+  leaf_span: Int,
+}
+
+pub struct MmrTree {
+  leaf_hashes: List<String>,
+  peaks: List<MmrPeak>,
+}
+
+pub struct MmrProof {
+  leaf_index: Int,
+  leaf_hash: String,
+  mountain_steps: List<ProofStep>,
+  left_peak_hashes: List<String>,
+  right_peak_hashes: List<String>,
+}
+
+/// Construct an empty `MmrTree`.
+pub fn mmr_new() : MmrTree {
+  return MmrTree { leaf_hashes: [], peaks: [] }
+}
+
+/// Append `data` to the MMR, merging equal-height adjacent peaks.
+pub fn mmr_append(mmr: MmrTree, data: String) : MmrTree {
+  let idx = mmr.leaf_hashes.len()
+  let lh = merkle_leaf_hash(data)
+  let next_leaves = list_push(mmr.leaf_hashes, lh)
+  let next_peaks = list_push(mmr.peaks, MmrPeak {
+    height: 0,
+    hash: lh,
+    start_leaf: idx,
+    leaf_span: 1,
+  })
+  let merging = true
+  while merging {
+    let pn = next_peaks.len()
+    if pn < 2 {
+      let merging = false
+    } else {
+      let right = next_peaks[pn - 1]
+      let left = next_peaks[pn - 2]
+      if left.height == right.height {
+        let merged = MmrPeak {
+          height: left.height + 1,
+          hash: merkle_node_hash(left.hash, right.hash),
+          start_leaf: left.start_leaf,
+          leaf_span: left.leaf_span + right.leaf_span,
+        }
+        let next_peaks = list_push(list_slice(next_peaks, 0, pn - 2), merged)
+      } else {
+        let merging = false
+      }
+    }
+  }
+  return MmrTree { leaf_hashes: next_leaves, peaks: next_peaks }
+}
+
+/// Bag all MMR peaks left-to-right into a single canonical root digest.
+pub fn mmr_bag_peaks(mmr: MmrTree) : String {
+  let pn = mmr.peaks.len()
+  if pn == 0 {
+    return blake3_str("")
+  }
+  let acc = mmr.peaks[0].hash
+  for i in 1..pn {
+    let acc = merkle_node_hash(acc, mmr.peaks[i].hash)
+  }
+  return acc
+}
+
+/// Generate an MMR inclusion proof for `leaf_index`.
+pub fn mmr_prove_inclusion(mmr: MmrTree, leaf_index: Int) : Option<MmrProof> {
+  if leaf_index < 0 || leaf_index >= mmr.leaf_hashes.len() {
+    return Option::None
+  }
+  let pn = mmr.peaks.len()
+  let peak_idx = -1
+  for i in 0..pn {
+    let pk = mmr.peaks[i]
+    if leaf_index >= pk.start_leaf && leaf_index < pk.start_leaf + pk.leaf_span {
+      let peak_idx = i
+    }
+  }
+  if peak_idx < 0 {
+    return Option::None
+  }
+  let pk = mmr.peaks[peak_idx]
+  let sub_leaves = list_slice(mmr.leaf_hashes, pk.start_leaf, pk.start_leaf + pk.leaf_span)
+  let steps : List<ProofStep> = []
+  let cur = sub_leaves
+  let local_idx = leaf_index - pk.start_leaf
+  while cur.len() > 1 {
+    let is_even = (local_idx % 2) == 0
+    let sib_idx = if is_even { local_idx + 1 } else { local_idx - 1 }
+    let steps = list_push(steps, ProofStep {
+      sibling_hash: cur[sib_idx],
+      sibling_is_right: is_even,
+    })
+    let next_lvl : List<String> = []
+    let j = 0
+    while j < cur.len() {
+      let next_lvl = list_push(next_lvl, merkle_node_hash(cur[j], cur[j + 1]))
+      let j = j + 2
+    }
+    let cur = next_lvl
+    let local_idx = local_idx / 2
+  }
+  let left_peaks : List<String> = []
+  for i in 0..peak_idx {
+    let left_peaks = list_push(left_peaks, mmr.peaks[i].hash)
+  }
+  let right_peaks : List<String> = []
+  for i in (peak_idx + 1)..pn {
+    let right_peaks = list_push(right_peaks, mmr.peaks[i].hash)
+  }
+  return Option::Some(MmrProof {
+    leaf_index: leaf_index,
+    leaf_hash: mmr.leaf_hashes[leaf_index],
+    mountain_steps: steps,
+    left_peak_hashes: left_peaks,
+    right_peak_hashes: right_peaks,
+  })
+}
+
+/// Verify an `MmrProof` for `leaf_data` against the bagged MMR `expected_root`.
+pub fn mmr_verify_inclusion(expected_root: String, leaf_data: String, proof: MmrProof) : Bool {
+  let cur = merkle_leaf_hash(leaf_data)
+  if cur != proof.leaf_hash {
+    return false
+  }
+  for i in 0..proof.mountain_steps.len() {
+    let st = proof.mountain_steps[i]
+    let cur = if st.sibling_is_right {
+      merkle_node_hash(cur, st.sibling_hash)
+    } else {
+      merkle_node_hash(st.sibling_hash, cur)
+    }
+  }
+  let all_peaks = list_concat(list_push(proof.left_peak_hashes, cur), proof.right_peak_hashes)
+  if all_peaks.len() == 0 {
+    return false
+  }
+  let bagged = all_peaks[0]
+  for i in 1..all_peaks.len() {
+    let bagged = merkle_node_hash(bagged, all_peaks[i])
+  }
+  return bagged == expected_root
+}
+
+/// Verify MMR invariants: peak heights are strictly decreasing and spans sum to `leaf_hashes.len()`.
+pub fn mmr_invariants_hold(mmr: MmrTree) : Bool {
+  let total_span = 0
+  let pn = mmr.peaks.len()
+  for i in 0..pn {
+    let pk = mmr.peaks[i]
+    if pk.height < 0 || pk.leaf_span != pow_int(2, pk.height) {
+      return false
+    }
+    if i > 0 {
+      if pk.height >= mmr.peaks[i - 1].height {
+        return false
+      }
+    }
+    let total_span = total_span + pk.leaf_span
+  }
+  return total_span == mmr.leaf_hashes.len()
+}

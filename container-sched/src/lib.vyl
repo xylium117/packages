@@ -1,0 +1,439 @@
+/// `@veyll/container-sched` — Bin-Packing Cluster Scheduler (Weave).
+///
+/// Implements best-fit bin-packing placement with node taints/tolerations,
+/// pod affinity & anti-affinity, priority preemption, all-or-nothing gang
+/// scheduling, and namespace resource quotas.
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state ScheduledPods(t) : Int = 0
+state PreemptedPods(t) : Int = 0
+state AllocatedCpuMillicores(t) : Int = 0
+state QuotaViolations(t) : Int = 0
+
+constraint NonNegativeScheduled {
+  forall t: ScheduledPods(t) >= 0
+}
+
+constraint NonNegativePreemptions {
+  forall t: PreemptedPods(t) >= 0
+}
+
+constraint NonNegativeAllocatedCpu {
+  forall t: AllocatedCpuMillicores(t) >= 0
+}
+
+constraint ZeroQuotaViolations {
+  forall t: QuotaViolations(t) == 0
+}
+
+branch place_pod_batch(count: Int, cpu_mc: Int) {
+  commit ~> ScheduledPods(t + 1) = ScheduledPods(t) + count
+  commit ~> AllocatedCpuMillicores(t + 1) = AllocatedCpuMillicores(t) + cpu_mc
+  revert ~> ScheduledPods(t + 1) = ScheduledPods(t)
+  revert ~> AllocatedCpuMillicores(t + 1) = AllocatedCpuMillicores(t)
+}
+
+branch preempt_and_place(evicted: Int, placed: Int, net_cpu: Int) {
+  commit ~> ScheduledPods(t + 1) = ScheduledPods(t) - evicted + placed
+  commit ~> PreemptedPods(t + 1) = PreemptedPods(t) + evicted
+  commit ~> AllocatedCpuMillicores(t + 1) = AllocatedCpuMillicores(t) + net_cpu
+  revert ~> ScheduledPods(t + 1) = ScheduledPods(t)
+  revert ~> PreemptedPods(t + 1) = PreemptedPods(t)
+  revert ~> AllocatedCpuMillicores(t + 1) = AllocatedCpuMillicores(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub struct ClusterNode {
+  node_id: String,
+  zone: String,
+  cpu_cap_mc: Int,
+  mem_cap_mb: Int,
+  cpu_used_mc: Int,
+  mem_used_mb: Int,
+  taints: List<String>,
+  labels: List<String>,
+}
+
+pub struct PodSpec {
+  pod_id: String,
+  namespace: String,
+  app_label: String,
+  cpu_req_mc: Int,
+  mem_req_mb: Int,
+  priority: Int,
+  tolerations: List<String>,
+  required_node_label: String,
+  anti_affinity_app: String,
+  affinity_zone: String,
+}
+
+pub struct NamespaceQuota {
+  namespace: String,
+  max_cpu_mc: Int,
+  max_mem_mb: Int,
+  max_pods: Int,
+  used_cpu_mc: Int,
+  used_mem_mb: Int,
+  used_pods: Int,
+}
+
+pub struct PodPlacement {
+  pod_id: String,
+  node_id: String,
+  namespace: String,
+  app_label: String,
+  cpu_mc: Int,
+  mem_mb: Int,
+  priority: Int,
+}
+
+pub struct ScheduleOutcome {
+  scheduled: Bool,
+  assigned_node_id: String,
+  evicted_pod_ids: List<String>,
+  reason: String,
+}
+
+pub struct ClusterScheduler {
+  nodes: List<ClusterNode>,
+  quotas: Map<String, NamespaceQuota>,
+  placements: List<PodPlacement>,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn sched_list_contains(xs: List<String>, target: String) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+fn tolerates_all(node: ClusterNode, tolerations: List<String>) : Bool {
+  let t_len = node.taints.len()
+  for i in 0..t_len {
+    if !sched_list_contains(tolerations, node.taints[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+fn node_has_app(placements: List<PodPlacement>, node_id: String, app_label: String) : Bool {
+  if app_label == "" {
+    return false
+  }
+  let n = placements.len()
+  for i in 0..n {
+    if placements[i].node_id == node_id && placements[i].app_label == app_label {
+      return true
+    }
+  }
+  return false
+}
+
+fn node_fits_constraints(
+node: ClusterNode,
+pod: PodSpec,
+placements: List<PodPlacement>
+) : Bool {
+  if !tolerates_all(node, pod.tolerations) {
+    return false
+  }
+  if pod.required_node_label != "" {
+    if !sched_list_contains(node.labels, pod.required_node_label) {
+      return false
+    }
+  }
+  if pod.affinity_zone != "" && node.zone != pod.affinity_zone {
+    return false
+  }
+  if node_has_app(placements, node.node_id, pod.anti_affinity_app) {
+    return false
+  }
+  return true
+}
+
+fn quota_allows(quotas: Map<String, NamespaceQuota>, pod: PodSpec) : Bool {
+  return match map_get(quotas, pod.namespace) {
+    Option::None => true,
+    Option::Some(q) => {
+      let ok_cpu = q.used_cpu_mc + pod.cpu_req_mc <= q.max_cpu_mc
+      let ok_mem = q.used_mem_mb + pod.mem_req_mb <= q.max_mem_mb
+      let ok_pods = q.used_pods + 1 <= q.max_pods
+      ok_cpu && ok_mem && ok_pods
+    },
+  }
+}
+
+fn add_quota_usage(
+quotas: Map<String, NamespaceQuota>,
+ns: String,
+cpu_delta: Int,
+mem_delta: Int,
+pod_delta: Int
+) : Map<String, NamespaceQuota> {
+  return match map_get(quotas, ns) {
+    Option::None => quotas,
+    Option::Some(q) => {
+      let next_q = NamespaceQuota {
+        namespace: q.namespace,
+        max_cpu_mc: q.max_cpu_mc,
+        max_mem_mb: q.max_mem_mb,
+        max_pods: q.max_pods,
+        used_cpu_mc: max(0, q.used_cpu_mc + cpu_delta),
+        used_mem_mb: max(0, q.used_mem_mb + mem_delta),
+        used_pods: max(0, q.used_pods + pod_delta),
+      }
+      map_set(quotas, ns, next_q)
+    },
+  }
+}
+
+// ── Core Scheduler Operations ──────────────────────────────────────────────
+
+pub fn scheduler_new(nodes: List<ClusterNode>) : ClusterScheduler {
+  return ClusterScheduler {
+    nodes: nodes,
+    quotas: map_new(),
+    placements: [],
+  }
+}
+
+pub fn set_namespace_quota(
+sched: ClusterScheduler,
+quota: NamespaceQuota
+) : ClusterScheduler {
+  return ClusterScheduler {
+    nodes: sched.nodes,
+    quotas: map_set(sched.quotas, quota.namespace, quota),
+    placements: sched.placements,
+  }
+}
+
+fn find_best_fit_node_idx(
+sched: ClusterScheduler,
+pod: PodSpec
+) : Option<Int> {
+  let best_idx = -1
+  let best_slack = 1000000000
+  let n = sched.nodes.len()
+  for i in 0..n {
+    let node = sched.nodes[i]
+    let rem_cpu = node.cpu_cap_mc - node.cpu_used_mc
+    let rem_mem = node.mem_cap_mb - node.mem_used_mb
+    let fits = rem_cpu >= pod.cpu_req_mc && rem_mem >= pod.mem_req_mb && node_fits_constraints(node, pod, sched.placements)
+    let slack = (rem_cpu - pod.cpu_req_mc) + (rem_mem - pod.mem_req_mb)
+    let take = fits && slack < best_slack
+    let best_slack = if take { slack } else { best_slack }
+    let best_idx = if take { i } else { best_idx }
+  }
+  if best_idx < 0 {
+    return Option::None
+  }
+  return Option::Some(best_idx)
+}
+
+fn place_on_node(
+sched: ClusterScheduler,
+node_idx: Int,
+pod: PodSpec
+) : ClusterScheduler {
+  let node = sched.nodes[node_idx]
+  let upd_node = ClusterNode {
+    node_id: node.node_id,
+    zone: node.zone,
+    cpu_cap_mc: node.cpu_cap_mc,
+    mem_cap_mb: node.mem_cap_mb,
+    cpu_used_mc: node.cpu_used_mc + pod.cpu_req_mc,
+    mem_used_mb: node.mem_used_mb + pod.mem_req_mb,
+    taints: node.taints,
+    labels: node.labels,
+  }
+  let next_nodes = list_set(sched.nodes, node_idx, upd_node)
+  let pl = PodPlacement {
+    pod_id: pod.pod_id,
+    node_id: node.node_id,
+    namespace: pod.namespace,
+    app_label: pod.app_label,
+    cpu_mc: pod.cpu_req_mc,
+    mem_mb: pod.mem_req_mb,
+    priority: pod.priority,
+  }
+  let next_placements = push(sched.placements, pl)
+  let next_quotas = add_quota_usage(sched.quotas, pod.namespace, pod.cpu_req_mc, pod.mem_req_mb, 1)
+  return ClusterScheduler {
+    nodes: next_nodes,
+    quotas: next_quotas,
+    placements: next_placements,
+  }
+}
+
+fn release_node_resources(
+nodes: List<ClusterNode>,
+node_id: String,
+cpu_mc: Int,
+mem_mb: Int
+) : List<ClusterNode> {
+  let out = nodes
+  let n_len = out.len()
+  for j in 0..n_len {
+    let nd = out[j]
+    let out = if nd.node_id == node_id {
+      list_set(out, j, ClusterNode {
+        node_id: nd.node_id,
+        zone: nd.zone,
+        cpu_cap_mc: nd.cpu_cap_mc,
+        mem_cap_mb: nd.mem_cap_mb,
+        cpu_used_mc: max(0, nd.cpu_used_mc - cpu_mc),
+        mem_used_mb: max(0, nd.mem_used_mb - mem_mb),
+        taints: nd.taints,
+        labels: nd.labels,
+      })
+    } else {
+      out
+    }
+  }
+  return out
+}
+
+fn evict_pod_by_id(sched: ClusterScheduler, pod_id: String) : ClusterScheduler {
+  let next_placements : List<PodPlacement> = []
+  let next_nodes = sched.nodes
+  let next_quotas = sched.quotas
+  let p_len = sched.placements.len()
+  for i in 0..p_len {
+    let pl = sched.placements[i]
+    let matched = pl.pod_id == pod_id
+    let next_nodes = if matched { release_node_resources(next_nodes, pl.node_id, pl.cpu_mc, pl.mem_mb) } else { next_nodes }
+    let next_quotas = if matched { add_quota_usage(next_quotas, pl.namespace, 0 - pl.cpu_mc, 0 - pl.mem_mb, -1) } else { next_quotas }
+    let next_placements = if matched { next_placements } else { push(next_placements, pl) }
+  }
+  return ClusterScheduler {
+    nodes: next_nodes,
+    quotas: next_quotas,
+    placements: next_placements,
+  }
+}
+
+/// Schedule a single pod using best-fit bin-packing, falling back to priority
+/// preemption if no node has immediate headroom.
+pub fn schedule_pod(
+sched: ClusterScheduler,
+pod: PodSpec
+) : (ClusterScheduler, ScheduleOutcome) {
+  if pod.cpu_req_mc <= 0 || pod.mem_req_mb <= 0 {
+    return (sched, ScheduleOutcome {
+      scheduled: false,
+      assigned_node_id: "",
+      evicted_pod_ids: [],
+      reason: "invalid_resource_request",
+    })
+  }
+  if !quota_allows(sched.quotas, pod) {
+    return (sched, ScheduleOutcome {
+      scheduled: false,
+      assigned_node_id: "",
+      evicted_pod_ids: [],
+      reason: "namespace_quota_exceeded",
+    })
+  }
+
+  let fit_opt = find_best_fit_node_idx(sched, pod)
+  if fit_opt.is_some() {
+    let idx = match fit_opt {
+      Option::Some(x) => x,
+      Option::None => 0,
+    }
+    let next_sched = place_on_node(sched, idx, pod)
+    let nid = sched.nodes[idx].node_id
+    return (next_sched, ScheduleOutcome {
+      scheduled: true,
+      assigned_node_id: nid,
+      evicted_pod_ids: [],
+      reason: "scheduled_best_fit",
+    })
+  }
+
+  let n_len = sched.nodes.len()
+  for i in 0..n_len {
+    let node = sched.nodes[i]
+    if node.cpu_cap_mc >= pod.cpu_req_mc && node.mem_cap_mb >= pod.mem_req_mb {
+      if tolerates_all(node, pod.tolerations) && (pod.affinity_zone == "" || node.zone == pod.affinity_zone) {
+        let victims : List<String> = []
+        let cand_sched = sched
+        let p_len = sched.placements.len()
+        for p_idx in 0..p_len {
+          let pl = sched.placements[p_idx]
+          let can_evict = pl.node_id == node.node_id && pl.priority < pod.priority
+          let victims = if can_evict { push(victims, pl.pod_id) } else { victims }
+          let cand_sched = if can_evict { evict_pod_by_id(cand_sched, pl.pod_id) } else { cand_sched }
+        }
+        if victims.len() > 0 {
+          let nd_after = cand_sched.nodes[i]
+          let rem_cpu = nd_after.cpu_cap_mc - nd_after.cpu_used_mc
+          let rem_mem = nd_after.mem_cap_mb - nd_after.mem_used_mb
+          if rem_cpu >= pod.cpu_req_mc && rem_mem >= pod.mem_req_mb {
+            if node_fits_constraints(nd_after, pod, cand_sched.placements) {
+              let placed_sched = place_on_node(cand_sched, i, pod)
+              return (placed_sched, ScheduleOutcome {
+                scheduled: true,
+                assigned_node_id: node.node_id,
+                evicted_pod_ids: victims,
+                reason: "scheduled_with_preemption",
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return (sched, ScheduleOutcome {
+    scheduled: false,
+    assigned_node_id: "",
+    evicted_pod_ids: [],
+    reason: "insufficient_cluster_capacity",
+  })
+}
+
+/// All-or-nothing gang scheduling for a group of pods.
+pub fn schedule_gang(
+sched: ClusterScheduler,
+pods: List<PodSpec>
+) : (ClusterScheduler, Bool) {
+  let working = sched
+  let n = pods.len()
+  for i in 0..n {
+    let step_res = schedule_pod(working, pods[i])
+    let next_s = step_res[0]
+    let out = step_res[1]
+    if !out.scheduled {
+      return (sched, false)
+    }
+    let working = next_s
+  }
+  return (working, true)
+}
+
+pub fn scheduler_invariants_hold(sched: ClusterScheduler) : Bool {
+  let n = sched.nodes.len()
+  for i in 0..n {
+    let nd = sched.nodes[i]
+    if nd.cpu_used_mc < 0 || nd.cpu_used_mc > nd.cpu_cap_mc {
+      return false
+    }
+    if nd.mem_used_mb < 0 || nd.mem_used_mb > nd.mem_cap_mb {
+      return false
+    }
+  }
+  return true
+}

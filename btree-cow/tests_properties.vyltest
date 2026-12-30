@@ -1,0 +1,100 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/btree-cow`.
+
+use std::hash
+use src::lib
+
+test property_cow_mvcc_snapshots_and_splits {
+  let s0 = btree_new(3)
+  let s1 = btree_put(s0, "k3", 30)
+  let s2 = btree_put(s1, "k1", 10)
+  let s3 = btree_put(s2, "k2", 20)
+  let s4 = btree_put(s3, "k4", 40)
+  let s5 = btree_put(s4, "k5", 50)
+  let s6 = btree_put(s5, "k2", 25)
+
+  assert btree_invariants_hold(s6, 0)
+  assert btree_invariants_hold(s6, 3)
+  assert btree_invariants_hold(s6, 6)
+
+  // Snapshot 3 still sees k2 == 20 and does NOT see k4/k5
+  assert match btree_get_at(s6, 3, "k2") { Option::Some(v) => v == 20, Option::None => false }
+  assert btree_get_at(s6, 3, "k4").is_none()
+
+  // Snapshot 6 sees updated k2 == 25 and all 5 keys
+  assert match btree_get_at(s6, 6, "k2") { Option::Some(v) => v == 25, Option::None => false }
+  let rng_items = btree_range_at(s6, 6, "k2", "k4")
+  assert rng_items.len() == 3
+  assert rng_items[0].key == "k2" && rng_items[0].val == 25
+  assert rng_items[2].key == "k4" && rng_items[2].val == 40
+
+  // Delete k2 in tx 7, snapshot 6 unaffected
+  let s7 = btree_delete(s6, "k2")
+  assert btree_invariants_hold(s7, 7)
+  assert btree_get_at(s7, 7, "k2").is_none()
+  assert match btree_get_at(s7, 6, "k2") { Option::Some(v) => v == 25, Option::None => false }
+}
+
+test property_prefix_compression_and_bulk_load {
+  let raw : List<List<Int>> = [
+    [10, 20, 30, 1],
+    [10, 20, 30, 2],
+    [10, 20, 40, 5],
+    [10, 99, 1, 2],
+  ]
+  let enc = prefix_compress_keys(raw)
+  assert enc[1].shared_len == 3
+  assert enc[2].shared_len == 2
+  let dec = prefix_decompress_keys(enc)
+  assert dec.len() == 4
+  assert dec[0] == raw[0]
+  assert dec[1] == raw[1]
+  assert dec[2] == raw[2]
+  assert dec[3] == raw[3]
+
+  let items = [
+    KvItem { key: "m", val: 5 },
+    KvItem { key: "a", val: 1 },
+    KvItem { key: "z", val: 9 },
+    KvItem { key: "c", val: 3 },
+    KvItem { key: "b", val: 2 },
+    KvItem { key: "d", val: 4 },
+    KvItem { key: "f", val: 6 },
+    KvItem { key: "h", val: 7 },
+  ]
+  let bulk = btree_bulk_load(items, 3)
+  assert btree_invariants_hold(bulk, 0)
+  let all = btree_range_at(bulk, 0, "a", "z")
+  assert all.len() == 8
+  assert all[0].key == "a" && all[7].key == "z"
+}
+
+fn build_seeded_btree(seed: Int, ops: Int) : MvccStore {
+  let rng = rng_from_seed(seed)
+  let s = btree_new(3)
+  for i in 0..ops {
+    let ks = rng_next_range(rng, 0, 7)
+    let rng = ks[0]
+    let k = if ks[1] == 0 { "a" } else { if ks[1] == 1 { "b" } else { if ks[1] == 2 { "c" } else { if ks[1] == 3 { "d" } else { if ks[1] == 4 { "e" } else { if ks[1] == 5 { "f" } else { "g" } } } } } }
+    let vs = rng_next_range(rng, 1, 100)
+    let rng = vs[0]
+    let s = btree_put(s, k, vs[1])
+  }
+  return s
+}
+
+test property_seeded_cow_invariants {
+  let s = build_seeded_btree(2026, 18)
+  let tx = btree_latest_tx(s)
+  assert btree_invariants_hold(s, tx)
+  assert btree_invariants_hold(s, 1)
+}
+
+test witness_reversible_btree_branches {
+  cow_write(3, 2, 1)
+  take_snapshot()
+  assert TreeTx(2) == 1
+  assert NodeCount(2) == 4
+  assert ActiveKeyCount(2) == 2
+  assert TreeHeight(2) == 2
+  assert SnapshotCount(2) == 2
+}

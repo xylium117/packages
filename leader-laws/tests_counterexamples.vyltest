@@ -1,0 +1,79 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/leader-laws`.
+
+use std::sync
+use std::time
+use src::lib
+
+branch adversarial_two_leaders_in_term() {
+  commit ~> LeadersInTerm(t + 1) = 2
+  revert ~> LeadersInTerm(t + 1) = 1
+}
+
+branch adversarial_stale_fencing_token() {
+  commit ~> PrevFenceToken(t + 1) = 10
+  commit ~> CurrentFenceToken(t + 1) = 8
+  revert ~> PrevFenceToken(t + 1) = PrevFenceToken(t)
+  revert ~> CurrentFenceToken(t + 1) = CurrentFenceToken(t)
+}
+
+branch adversarial_active_leader_expired_lease() {
+  commit ~> LeaderActive(t + 1) = 1
+  commit ~> LeaseRemaining(t + 1) = 1
+  commit ~> ClockDriftBound(t + 1) = 2
+  revert ~> LeaderActive(t + 1) = LeaderActive(t)
+  revert ~> LeaseRemaining(t + 1) = LeaseRemaining(t)
+  revert ~> ClockDriftBound(t + 1) = ClockDriftBound(t)
+}
+
+test pruned_adversarial_leader_branches {
+  adversarial_two_leaders_in_term()
+  assert LeadersInTerm(1) == 1
+  adversarial_stale_fencing_token()
+  assert CurrentFenceToken(2) == 1
+  adversarial_active_leader_expired_lease()
+  assert LeaseRemaining(3) == 10
+}
+
+test counterexamples_lease_drift_fencing_and_step_down {
+  let l1 = LeaderLease {
+    node_id: "node-1",
+    term: 1,
+    fence_token: 10,
+    lease: lease_new("node-1", 0, 20),
+    clock_drift_bound: 3,
+  }
+  // At tick 18 with drift 3, 18 + 3 = 21 >= 20 -> unsafe!
+  assert !lease_exclusive_at(l1, 18)
+
+  // Overlapping leases under drift: l1 ends at 20 (+3 = 23), l2 starts at 21
+  let l2 = LeaderLease {
+    node_id: "node-2",
+    term: 2,
+    fence_token: 11,
+    lease: lease_new("node-2", 21, 20),
+    clock_drift_bound: 3,
+  }
+  assert !leases_disjoint_under_drift(l1, l2)
+
+  // Non-increasing fencing token in transition
+  let b = ballot_vote_yes(ballot_vote_yes(ballot_new(2, "node-2", 2)))
+  assert !leader_transition_valid(LeaderTransition {
+    prev_term: 1,
+    new_term: 2,
+    prev_fence: 10,
+    new_fence: 10,
+    election_ballot: b,
+  })
+
+  // Leader did not step down upon seeing higher term 5
+  assert !step_down_safety_valid(StepDownCheck {
+    role: LeaderRole::Leader,
+    local_term: 2,
+    highest_seen_term: 5,
+    now_tick: 10,
+    lease: l1.lease,
+    clock_drift_bound: 3,
+  })
+
+  assert !fencing_tokens_strictly_increasing([1, 4, 4, 5])
+}

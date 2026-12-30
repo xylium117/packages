@@ -1,0 +1,237 @@
+/// `@veyll/payroll-laws` — Formal Payroll Reconciliation & Statutory Compliance Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::collections`.
+
+use std::decimal
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum PayFrequency {
+  Weekly,
+  BiWeekly,
+  SemiMonthly,
+  Monthly,
+}
+
+pub enum GarnishmentType {
+  ChildSupport,
+  TaxLevy,
+  StudentLoan,
+  CreditorGarnishment,
+}
+
+pub struct PayStub {
+  employee_id: Int,
+  period_key: String,
+  frequency: PayFrequency,
+  gross_pay: Decimal,
+  taxes_withheld: Decimal,
+  pre_tax_deductions: Decimal,
+  post_tax_deductions: Decimal,
+  garnishments: Decimal,
+  net_pay: Decimal,
+}
+
+pub struct OvertimeEntry {
+  regular_hourly_rate: Decimal,
+  ot_hours: Decimal,
+  multiplier_bps: Int,
+  paid_overtime: Decimal,
+}
+
+pub struct GarnishmentOrder {
+  order_id: Int,
+  kind: GarnishmentType,
+  withheld_amount: Decimal,
+}
+
+pub struct RetroPayAdjustment {
+  employee_id: Int,
+  period_key: String,
+  old_gross: Decimal,
+  new_gross: Decimal,
+  retro_diff_paid: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state GrossPay(t) : Int = 10000
+state TaxesWithheld(t) : Int = 2000
+state Deductions(t) : Int = 500
+state Garnishments(t) : Int = 0
+state NetPay(t) : Int = 7500
+state EffectiveHourlyCents(t) : Int = 2500
+state StatutoryMinWageCents(t) : Int = 1500
+state CappedTaxableWages(t) : Int = 10000
+state StatutoryWageCap(t) : Int = 168600
+state OvertimeRateBps(t) : Int = 15000
+state MaxGarnishable(t) : Int = 1875
+state DuplicatePeriodCount(t) : Int = 0
+state RetroPayPaid(t) : Int = 0
+state NewGross(t) : Int = 10000
+state OldGross(t) : Int = 10000
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Net pay must exactly equal gross pay minus taxes, deductions, and garnishments.
+constraint GrossToNetReconciled {
+  forall t: GrossPay(t) - TaxesWithheld(t) - Deductions(t) - Garnishments(t) == NetPay(t)
+}
+
+/// Net pay must never be negative.
+constraint NonNegativeNetPay {
+  forall t: NetPay(t) >= 0
+}
+
+/// Effective hourly rate must meet or exceed the statutory minimum wage.
+constraint MinimumWageFloor {
+  forall t: EffectiveHourlyCents(t) >= StatutoryMinWageCents(t)
+}
+
+/// Taxable wages subject to capped contributions must not exceed the statutory wage ceiling.
+constraint TaxableWageCeiling {
+  forall t: CappedTaxableWages(t) <= StatutoryWageCap(t)
+}
+
+/// Overtime multiplier must be at least 1.5x (15000 bps).
+constraint OvertimeMultiplierFloor {
+  forall t: OvertimeRateBps(t) >= 15000
+}
+
+/// Total garnishments must not exceed the statutory disposable-income cap.
+constraint GarnishmentDisposableCap {
+  forall t: Garnishments(t) <= MaxGarnishable(t)
+}
+
+/// Each employee may have at most one finalized pay run per pay-period key.
+constraint PayPeriodUnique {
+  forall t: DuplicatePeriodCount(t) == 0
+}
+
+/// Retroactive pay adjustment must equal new gross minus old gross.
+constraint RetroPayDiffConserved {
+  forall t: RetroPayPaid(t) == NewGross(t) - OldGross(t)
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify gross-to-net reconciliation and non-negativity of all pay stub components.
+pub fn gross_to_net_reconciled(stub: PayStub) : Bool {
+  if dec_is_negative(stub.gross_pay) || dec_is_negative(stub.taxes_withheld) {
+    return false
+  }
+  if dec_is_negative(stub.pre_tax_deductions) || dec_is_negative(stub.post_tax_deductions) {
+    return false
+  }
+  if dec_is_negative(stub.garnishments) || dec_is_negative(stub.net_pay) {
+    return false
+  }
+  let total_withheld = dec_add(
+  dec_add(stub.taxes_withheld, stub.pre_tax_deductions),
+  dec_add(stub.post_tax_deductions, stub.garnishments),
+  )
+  let expected_net = dec_sub(stub.gross_pay, total_withheld)
+  return dec_eq(stub.net_pay, expected_net)
+}
+
+/// Verify statutory minimum wage floor and annual taxable wage ceiling cap.
+pub fn statutory_floor_and_cap_valid(
+hourly_rate: Decimal,
+min_wage: Decimal,
+prior_ytd_wages: Decimal,
+wage_cap: Decimal,
+taxable_this_period: Decimal
+) : Bool {
+  if dec_lt(hourly_rate, min_wage) {
+    return false
+  }
+  if dec_is_negative(prior_ytd_wages) || dec_is_negative(wage_cap) || dec_is_negative(taxable_this_period) {
+    return false
+  }
+  let remaining_cap = dec_max(decimal_zero(), dec_sub(wage_cap, prior_ytd_wages))
+  return dec_le(taxable_this_period, remaining_cap)
+}
+
+/// Verify overtime multiplier (>= 15000 bps = 1.5x) and exact overtime pay calculation.
+pub fn overtime_pay_valid(ot: OvertimeEntry) : Bool {
+  if dec_is_negative(ot.regular_hourly_rate) || dec_is_negative(ot.ot_hours) || dec_is_negative(ot.paid_overtime) {
+    return false
+  }
+  if ot.multiplier_bps < 15000 {
+    return false
+  }
+  let base_ot = dec_mul(ot.regular_hourly_rate, ot.ot_hours)
+  return match dec_percent_bps(base_ot, ot.multiplier_bps, RoundingMode::HalfEven) {
+    Option::Some(expected) => match dec_rescale(expected, ot.paid_overtime.scale, RoundingMode::HalfEven) {
+      Option::Some(rescaled) => dec_eq(ot.paid_overtime, rescaled),
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}
+
+/// Return statutory priority rank for a garnishment order (lower rank = higher priority).
+pub fn garnishment_priority_rank(kind: GarnishmentType) : Int {
+  return match kind {
+    GarnishmentType::ChildSupport => 1,
+    GarnishmentType::TaxLevy => 2,
+    GarnishmentType::StudentLoan => 3,
+    GarnishmentType::CreditorGarnishment => 4,
+  }
+}
+
+/// Verify garnishment orders are sorted by statutory priority and total withheld respects disposable cap.
+pub fn garnishments_ordered_and_capped(
+orders: List<GarnishmentOrder>,
+disposable_earnings: Decimal,
+max_pct_bps: Int
+) : Bool {
+  if dec_is_negative(disposable_earnings) || max_pct_bps < 0 || max_pct_bps > 10000 {
+    return false
+  }
+  let cap_opt = dec_percent_bps(disposable_earnings, max_pct_bps, RoundingMode::Floor)
+  return match cap_opt {
+    Option::Some(cap) => {
+      let total = decimal_zero()
+      let prev_rank = 0
+      let n = orders.len()
+      for i in 0..n {
+        let o = orders[i]
+        if dec_is_negative(o.withheld_amount) {
+          return false
+        }
+        let rank = garnishment_priority_rank(o.kind)
+        if rank < prev_rank {
+          return false
+        }
+        let prev_rank = rank
+        let total = dec_add(total, o.withheld_amount)
+      }
+      dec_le(total, cap)
+    },
+    Option::None => false,
+  }
+}
+
+/// Verify retroactive pay adjustment equals `new_gross - old_gross`.
+pub fn retro_pay_diff_valid(adj: RetroPayAdjustment) : Bool {
+  if dec_is_negative(adj.old_gross) || dec_is_negative(adj.new_gross) {
+    return false
+  }
+  return dec_eq(adj.retro_diff_paid, dec_sub(adj.new_gross, adj.old_gross))
+}
+
+/// Verify all `(employee_id, period_key)` strings in a pay run are unique.
+pub fn pay_periods_unique(period_keys: List<String>) : Bool {
+  let seen = strset_new()
+  let n = period_keys.len()
+  for i in 0..n {
+    let k = period_keys[i]
+    if strset_contains(seen, k) {
+      return false
+    }
+    let seen = strset_insert(seen, k)
+  }
+  return true
+}

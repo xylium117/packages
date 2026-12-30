@@ -1,0 +1,36 @@
+use src::lib
+
+test pruned_negative_window_branches {
+  open_window_state(-1)
+  assert ActiveWindows(1) == 0
+  emit_retraction_state(-3)
+  assert RetractionCount(2) == 0
+}
+
+test adversarial_late_event_past_allowed_lateness {
+  let op = new_tumbling_operator(100, 0, 50)
+  let op = ingest(op, 1, 20, 10, 0)
+  let op = advance_watermark(op, 150)
+  assert op.windows.len() == 0
+
+  let op = ingest(op, 1, 25, 99, 150)
+  assert op.dropped_late == 1
+  assert op.windows.len() == 0
+}
+
+test adversarial_negative_timestamp_floor_div {
+  let op = new_tumbling_operator(100, 0, 0)
+  let op = ingest(op, 1, -1, 42, -100)
+  assert op.windows.len() == 1
+  assert op.windows[0].window_start == -100
+  assert op.windows[0].window_end == 0
+}
+
+test adversarial_speculative_fire_clean_windows_noop {
+  let op = new_tumbling_operator(100, 0, 0)
+  let op = ingest(op, 1, 10, 5, 0)
+  let op = fire_speculative(op)
+  let op = fire_speculative(op)
+  assert op.emissions.len() == 1
+  assert op.retractions.len() == 0
+}

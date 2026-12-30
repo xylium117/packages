@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/signal-dsp"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Real-time deterministic DSP suite: FIR/IIR filter design, windowed FFT, resampling, phase unwrapping, and spectral metrics."
+license = "MIT OR Apache-2.0"
+keywords = ["dsp", "fir", "iir", "biquad", "fft", "resampling", "phase-unwrap", "spectral"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/fft-radix2" = { version = "1.0.0", path = "../fft-radix2" }
+"@veyll/complex-num" = { version = "1.0.0", path = "../complex-num" }
+"@core/reversible-ring" = { version = "1.0.0", path = "../reversible-ring" }
+
+[constraints]
+FrameCountNonNeg = "forall t: DspFrameCount(t) >= 0"
+RingBounded = "forall t: RingBuffered(t) >= 0 && RingBuffered(t) <= RingCapacity(t)"
+ParsevalBounded = "forall t: ParsevalErrMicro(t) >= 0 && ParsevalErrMicro(t) <= ParsevalTolMicro(t)"

@@ -1,0 +1,412 @@
+/// `@veyll/treasury-ops` — Corporate Treasury Operations Weave.
+///
+/// Implements cash-pooling, automated sweep trees, FX hedging schedules,
+/// multi-period liquidity forecasting, and payment-rail split routing.
+
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum AccountRole {
+  Operating,
+  Concentration,
+  Reserve,
+  SweepSource,
+}
+
+pub enum PaymentRail {
+  Fedwire,
+  ACH,
+  SEPA,
+  SWIFT,
+  Instant,
+}
+
+pub enum HedgeInstrument {
+  FxForward,
+  FxSwap,
+  NdForward,
+  OptionCollar,
+}
+
+pub struct TreasuryAccount {
+  account_id: String,
+  currency: String,
+  role: AccountRole,
+  balance_cents: Int,
+  min_buffer_cents: Int,
+}
+
+pub struct SweepRule {
+  source_idx: Int,
+  target_idx: Int,
+  target_min_cents: Int,
+  max_sweep_cents: Int,
+  priority: Int,
+}
+
+pub struct HedgeSchedule {
+  bucket_idx: Int,
+  instrument: HedgeInstrument,
+  gross_exposure_cents: Int,
+  hedged_notional_cents: Int,
+  tenor_days: Int,
+  coverage_bps: Int,
+}
+
+pub struct LiquidityBucket {
+  day_idx: Int,
+  opening_cents: Int,
+  inflow_cents: Int,
+  outflow_cents: Int,
+  closing_cents: Int,
+  buffer_breached: Bool,
+}
+
+pub struct PaymentRailSpec {
+  rail: PaymentRail,
+  daily_cap_cents: Int,
+  used_cents: Int,
+  fee_bps: Int,
+  fixed_fee_cents: Int,
+  supports_urgent: Bool,
+}
+
+pub struct RailAllocation {
+  rail: PaymentRail,
+  routed_cents: Int,
+  estimated_fee_cents: Int,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state PoolStartBalance(t) : Int = 1000000
+state NetInflows(t) : Int = 250000
+state NetOutflows(t) : Int = 150000
+state PoolEndBalance(t) : Int = 1100000
+state TargetAccountBalance(t) : Int = 500000
+state MinOperatingBuffer(t) : Int = 100000
+state HedgedExposure(t) : Int = 800000
+state GrossFxExposure(t) : Int = 1000000
+state RailRoutedAmount(t) : Int = 400000
+state RailDailyCap(t) : Int = 1000000
+state ForecastClosingCash(t) : Int = 1100000
+
+constraint PoolConservation {
+  forall t: PoolEndBalance(t) == PoolStartBalance(t) + NetInflows(t) - NetOutflows(t)
+}
+
+constraint SweepTargetMaintained {
+  forall t: TargetAccountBalance(t) >= MinOperatingBuffer(t)
+}
+
+constraint HedgeCoverageBounded {
+  forall t: HedgedExposure(t) <= GrossFxExposure(t)
+}
+
+constraint RailCapacityRespected {
+  forall t: RailRoutedAmount(t) <= RailDailyCap(t)
+}
+
+constraint ForecastLiquidityPositive {
+  forall t: ForecastClosingCash(t) >= 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+/// Evaluate a single cash sweep transfer if source keeps its minimum operating buffer.
+pub fn eval_sweep_step(
+source_balance: Int,
+source_min_buffer: Int,
+amount_cents: Int
+) : Int {
+  if amount_cents <= 0 {
+    return source_balance
+  }
+  if source_balance - amount_cents < source_min_buffer {
+    return source_balance
+  }
+  return source_balance - amount_cents
+}
+
+/// Evaluate a payment slice on a rail if capacity is sufficient.
+pub fn eval_route_payment_step(
+rail_remaining_cap: Int,
+slice_cents: Int
+) : Int {
+  if slice_cents <= 0 {
+    return rail_remaining_cap
+  }
+  if slice_cents > rail_remaining_cap {
+    return rail_remaining_cap
+  }
+  return rail_remaining_cap - slice_cents
+}
+
+/// Commit a cash sweep transfer step.
+pub branch execute_sweep_step(
+source_balance: Int,
+source_min_buffer: Int,
+amount_cents: Int
+) {
+  commit ~> TargetAccountBalance(t + 1) = TargetAccountBalance(t) + amount_cents
+  revert ~> TargetAccountBalance(t + 1) = TargetAccountBalance(t)
+}
+
+/// Revert a cash sweep transfer step.
+pub branch revert_sweep_step(source_balance: Int) {
+  commit ~> TargetAccountBalance(t + 1) = source_balance
+  revert ~> TargetAccountBalance(t + 1) = TargetAccountBalance(t)
+}
+
+/// Commit a payment rail routing step.
+pub branch route_payment_step(
+rail_remaining_cap: Int,
+slice_cents: Int
+) {
+  commit ~> RailRoutedAmount(t + 1) = RailRoutedAmount(t) + slice_cents
+  revert ~> RailRoutedAmount(t + 1) = RailRoutedAmount(t)
+}
+
+// ── Algorithmic Functions ──────────────────────────────────────────────────
+
+/// Compute sweep transfer amounts (in cents) for each rule in priority order.
+pub fn compute_sweep_transfers(
+accounts: List<TreasuryAccount>,
+rules: List<SweepRule>
+) : List<Int> {
+  let n_rules = rules.len()
+  let n_accts = accounts.len()
+  let transfers: List<Int> = []
+  let avail: List<Int> = []
+  for i in 0..n_accts {
+    let surplus = accounts[i].balance_cents - accounts[i].min_buffer_cents
+    if surplus > 0 {
+      let avail = push(avail, surplus)
+    } else {
+      let avail = push(avail, 0)
+    }
+  }
+  for r in 0..n_rules {
+    let rule = rules[r]
+    let amt = 0
+    if rule.source_idx >= 0 && rule.source_idx < n_accts && rule.target_idx >= 0 && rule.target_idx < n_accts {
+      if rule.source_idx != rule.target_idx {
+        let src_surplus = avail[rule.source_idx]
+        let capped = src_surplus
+        if rule.max_sweep_cents > 0 && capped > rule.max_sweep_cents {
+          let capped = rule.max_sweep_cents
+        }
+        if capped > 0 {
+          let amt = capped
+          let avail = list_set(avail, rule.source_idx, src_surplus - amt)
+        }
+      }
+    }
+    let transfers = push(transfers, amt)
+  }
+  return transfers
+}
+
+/// Apply computed sweep transfers to accounts, conserving total pool cash.
+pub fn apply_pool_concentration(
+accounts: List<TreasuryAccount>,
+rules: List<SweepRule>,
+transfers: List<Int>
+) : List<TreasuryAccount> {
+  let n_accts = accounts.len()
+  let n_rules = rules.len()
+  let balances: List<Int> = []
+  for i in 0..n_accts {
+    let balances = push(balances, accounts[i].balance_cents)
+  }
+  for r in 0..n_rules {
+    if r < transfers.len() {
+      let amt = transfers[r]
+      let rule = rules[r]
+      if amt > 0 && rule.source_idx >= 0 && rule.source_idx < n_accts && rule.target_idx >= 0 && rule.target_idx < n_accts {
+        let balances = list_set(balances, rule.source_idx, balances[rule.source_idx] - amt)
+        let balances = list_set(balances, rule.target_idx, balances[rule.target_idx] + amt)
+      }
+    }
+  }
+  let out: List<TreasuryAccount> = []
+  for i in 0..n_accts {
+    let acct = accounts[i]
+    let updated = TreasuryAccount {
+      account_id: acct.account_id,
+      currency: acct.currency,
+      role: acct.role,
+      balance_cents: balances[i],
+      min_buffer_cents: acct.min_buffer_cents,
+    }
+    let out = push(out, updated)
+  }
+  return out
+}
+
+/// Verify total cash across all accounts is strictly conserved after pooling.
+pub fn verify_pool_conservation(
+before: List<TreasuryAccount>,
+after: List<TreasuryAccount>
+) : Bool {
+  if before.len() != after.len() {
+    return false
+  }
+  let sum_before = 0
+  let sum_after = 0
+  for i in 0..before.len() {
+    let sum_before = sum_before + before[i].balance_cents
+    let sum_after = sum_after + after[i].balance_cents
+    if after[i].balance_cents < after[i].min_buffer_cents {
+      return false
+    }
+  }
+  return sum_before == sum_after
+}
+
+/// Build an FX hedging schedule across exposure buckets with ratio and tenor limits.
+pub fn schedule_fx_hedges(
+exposures_cents: List<Int>,
+tenors_days: List<Int>,
+hedge_ratio_bps: Int,
+max_tenor_days: Int
+) : List<HedgeSchedule> {
+  let n = exposures_cents.len()
+  let ratio = hedge_ratio_bps
+  if ratio < 0 {
+    let ratio = 0
+  }
+  if ratio > 10000 {
+    let ratio = 10000
+  }
+  let out: List<HedgeSchedule> = []
+  for i in 0..n {
+    let exp = exposures_cents[i]
+    let tenor = 30
+    if i < tenors_days.len() {
+      let tenor = tenors_days[i]
+    }
+    let eff_tenor = tenor
+    if eff_tenor > max_tenor_days {
+      let eff_tenor = max_tenor_days
+    }
+    let hedged = 0
+    if exp > 0 {
+      let hedged = (exp * ratio) / 10000
+    }
+    let inst = HedgeInstrument::FxForward
+    if eff_tenor <= 7 {
+      let inst = HedgeInstrument::FxSwap
+    } else {
+      if eff_tenor > 90 {
+        let inst = HedgeInstrument::OptionCollar
+      }
+    }
+    let item = HedgeSchedule {
+      bucket_idx: i,
+      instrument: inst,
+      gross_exposure_cents: exp,
+      hedged_notional_cents: hedged,
+      tenor_days: eff_tenor,
+      coverage_bps: ratio,
+    }
+    let out = push(out, item)
+  }
+  return out
+}
+
+/// Forecast daily liquidity across a horizon, flagging any buffer breaches.
+pub fn forecast_liquidity_horizon(
+opening_cents: Int,
+inflows: List<Int>,
+outflows: List<Int>,
+min_buffer_cents: Int
+) : List<LiquidityBucket> {
+  let n = inflows.len()
+  let running = opening_cents
+  let out: List<LiquidityBucket> = []
+  for d in 0..n {
+    let inf = inflows[d]
+    let outf = 0
+    if d < outflows.len() {
+      let outf = outflows[d]
+    }
+    let closing = running + inf - outf
+    let breached = closing < min_buffer_cents
+    let bucket = LiquidityBucket {
+      day_idx: d,
+      opening_cents: running,
+      inflow_cents: inf,
+      outflow_cents: outf,
+      closing_cents: closing,
+      buffer_breached: breached,
+    }
+    let out = push(out, bucket)
+    let running = closing
+  }
+  return out
+}
+
+/// Route a payment across eligible rails sorted greedily by marginal fee and capacity.
+pub fn route_payment_across_rails(
+amount_cents: Int,
+urgent: Bool,
+rails: List<PaymentRailSpec>
+) : List<RailAllocation> {
+  let n = rails.len()
+  let remaining = amount_cents
+  let used_flags: List<Bool> = []
+  for i in 0..n {
+    let used_flags = push(used_flags, false)
+  }
+  let allocs: List<RailAllocation> = []
+  let done = false
+  for step in 0..n {
+    if !done && remaining > 0 {
+      let best_idx = -1
+      let best_fee = 1000000000
+      for i in 0..n {
+        if !used_flags[i] {
+          let spec = rails[i]
+          let cap_left = spec.daily_cap_cents - spec.used_cents
+          let eligible = cap_left > 0
+          if urgent && !spec.supports_urgent {
+            let eligible = false
+          }
+          if eligible {
+            let est_slice = remaining
+            if est_slice > cap_left {
+              let est_slice = cap_left
+            }
+            let fee = spec.fixed_fee_cents + (est_slice * spec.fee_bps) / 10000
+            if fee < best_fee {
+              let best_fee = fee
+              let best_idx = i
+            }
+          }
+        }
+      }
+      if best_idx < 0 {
+        let done = true
+      } else {
+        let used_flags = list_set(used_flags, best_idx, true)
+        let chosen = rails[best_idx]
+        let cap_left = chosen.daily_cap_cents - chosen.used_cents
+        let send_amt = remaining
+        if send_amt > cap_left {
+          let send_amt = cap_left
+        }
+        let fee_amt = chosen.fixed_fee_cents + (send_amt * chosen.fee_bps) / 10000
+        let alloc = RailAllocation {
+          rail: chosen.rail,
+          routed_cents: send_amt,
+          estimated_fee_cents: fee_amt,
+        }
+        let allocs = push(allocs, alloc)
+        let remaining = remaining - send_amt
+      }
+    }
+  }
+  return allocs
+}

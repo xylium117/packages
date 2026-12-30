@@ -1,0 +1,79 @@
+/// Integration & Replay Verification Suite for `@veyll/webhook-dispatcher`.
+
+use src::lib
+
+fn verify_ordered_delivery_and_signing() : Bool {
+  let disp = dispatcher_new()
+  let cfg = EndpointConfig {
+    endpoint_id: "ep-1",
+    url: "https://api.example.com/hook",
+    secret: "topsecret",
+    failure_threshold: 3,
+    cooldown_ticks: 10,
+    max_attempts: 4,
+    base_backoff_ticks: 2,
+    max_payload_bytes: 1024,
+  }
+  let disp = register_endpoint(disp, cfg)
+
+  let eq1 = enqueue_event(disp, "ep-1", "order.created", "{\"order\":1}", 10)
+  let disp = eq1[0]
+  let s1_opt = eq1[1]
+  let eq2 = enqueue_event(disp, "ep-1", "order.shipped", "{\"order\":1}", 10)
+  let disp = eq2[0]
+  let s2_opt = eq2[1]
+  let s1 = match s1_opt { Option::Some(v) => v, Option::None => 0 }
+  let s2 = match s2_opt { Option::Some(v) => v, Option::None => 0 }
+  if s1 != 1 || s2 != 2 { return false }
+
+  let batch1 = poll_ready_deliveries(disp, 10, 10)
+  if batch1.len() != 1 || batch1[0].seq != 1 { return false }
+
+  let disp = record_delivery_attempt(disp, 1, 200, 11)
+  let batch2 = poll_ready_deliveries(disp, 11, 10)
+  return batch2.len() == 1 && batch2[0].seq == 2
+}
+
+fn verify_circuit_breaker_and_dlq() : Bool {
+  let disp = dispatcher_new()
+  let cfg = EndpointConfig {
+    endpoint_id: "ep-2",
+    url: "https://slow.example.com/hook",
+    secret: "sec2",
+    failure_threshold: 2,
+    cooldown_ticks: 20,
+    max_attempts: 2,
+    base_backoff_ticks: 2,
+    max_payload_bytes: 1024,
+  }
+  let disp = register_endpoint(disp, cfg)
+  let eq_p = enqueue_event(disp, "ep-2", "ping", "{}", 1)
+  let disp = eq_p[0]
+
+  let disp = record_delivery_attempt(disp, 1, 503, 2)
+  let disp = record_delivery_attempt(disp, 1, 503, 5)
+
+  let feed = build_replay_feed(disp, "ep-2", 0)
+  if feed.len() != 1 { return false }
+  let is_dlq = feed[0].status_label == "dead_letter"
+  let blocked = poll_ready_deliveries(disp, 10, 10)
+  return is_dlq && blocked.len() == 0
+}
+
+test verified_ordered_delivery {
+  assert verify_ordered_delivery_and_signing()
+  enqueue_webhook(2)
+  assert PendingDeliveries(1) == 2
+  complete_webhook_delivery(2)
+  assert PendingDeliveries(2) == 0
+  assert DeliveredCount(2) == 2
+}
+
+test verified_breaker_and_dlq {
+  assert verify_circuit_breaker_and_dlq()
+  enqueue_webhook(1)
+  trip_endpoint_breaker()
+  dead_letter_webhook(1)
+  assert OpenBreakers(2) == 1
+  assert DeadLetterWebhooks(3) == 1
+}

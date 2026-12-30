@@ -1,0 +1,395 @@
+/// `@veyll/dns-resolver` — Deterministic Authoritative/Recursive DNS (Weave).
+///
+/// Models authoritative zone records, DNSSEC trust-anchor chain verification,
+/// bounded TTL caching, and region-aware geo-routing policies.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state CachedRecords(t) : Int = 0
+state CacheHits(t) : Int = 0
+state CacheMisses(t) : Int = 0
+state DnssecFailures(t) : Int = 0
+
+constraint NonNegativeCached {
+  forall t: CachedRecords(t) >= 0
+}
+
+constraint NonNegativeHits {
+  forall t: CacheHits(t) >= 0
+}
+
+constraint NonNegativeMisses {
+  forall t: CacheMisses(t) >= 0
+}
+
+constraint NonNegativeDnssecFailures {
+  forall t: DnssecFailures(t) >= 0
+}
+
+branch record_cache_hit() {
+  commit ~> CacheHits(t + 1) = CacheHits(t) + 1
+  revert ~> CacheHits(t + 1) = CacheHits(t)
+}
+
+branch record_cache_miss_fill(delta_cached: Int) {
+  commit ~> CacheMisses(t + 1) = CacheMisses(t) + 1
+  commit ~> CachedRecords(t + 1) = CachedRecords(t) + delta_cached
+  revert ~> CacheMisses(t + 1) = CacheMisses(t)
+  revert ~> CachedRecords(t + 1) = CachedRecords(t)
+}
+
+branch record_dnssec_failure() {
+  commit ~> DnssecFailures(t + 1) = DnssecFailures(t) + 1
+  revert ~> DnssecFailures(t + 1) = DnssecFailures(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum RecordType {
+  A,
+  AAAA,
+  CNAME,
+  TXT,
+}
+
+pub enum DnssecStatus {
+  Secure,
+  Insecure,
+  Bogus,
+}
+
+pub struct DnsRecord {
+  fqdn: String,
+  rtype: RecordType,
+  value: String,
+  ttl_secs: Int,
+  region: String,
+  zone: String,
+  rrsig: String,
+}
+
+pub struct ZoneTrust {
+  zone: String,
+  parent_zone: String,
+  dnskey_pub: String,
+  ds_digest: String,
+  signed: Bool,
+}
+
+pub struct CacheEntry {
+  cache_key: String,
+  value: String,
+  expires_at_tick: Int,
+  last_used_tick: Int,
+  dnssec: DnssecStatus,
+}
+
+pub struct ResolveResult {
+  found: Bool,
+  value: String,
+  from_cache: Bool,
+  dnssec: DnssecStatus,
+  remaining_ttl: Int,
+}
+
+pub struct DnsResolver {
+  zones: Map<String, ZoneTrust>,
+  records: List<DnsRecord>,
+  cache: List<CacheEntry>,
+  max_cache_entries: Int,
+  trust_anchor_zone: String,
+  trust_anchor_ds: String,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 { return "0" }
+  let neg = n < 0
+  let v = abs(n)
+  let digits = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+      5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9",
+    }
+    let digits = ch + digits
+    let v = v / 10
+  }
+  if neg { return "-" + digits }
+  return digits
+}
+
+fn rtype_label(t: RecordType) : String {
+  return match t {
+    RecordType::A => "A",
+    RecordType::AAAA => "AAAA",
+    RecordType::CNAME => "CNAME",
+    RecordType::TXT => "TXT",
+  }
+}
+
+fn rtype_eq(a: RecordType, b: RecordType) : Bool {
+  return rtype_label(a) == rtype_label(b)
+}
+
+pub fn sign_rrset(dnskey_pub: String, fqdn: String, rtype: RecordType, value: String) : String {
+  return "sig:" + blake3_str(dnskey_pub + "|" + fqdn + "|" + rtype_label(rtype) + "|" + value)
+}
+
+pub fn compute_ds_digest(zone: String, dnskey_pub: String) : String {
+  return "ds:" + blake3_str(zone + ":" + dnskey_pub)
+}
+
+// ── Core DNS & DNSSEC Operations ───────────────────────────────────────────
+
+pub fn resolver_new(
+max_cache_entries: Int,
+trust_anchor_zone: String,
+trust_anchor_ds: String
+) : DnsResolver {
+  return DnsResolver {
+    zones: map_new(),
+    records: [],
+    cache: [],
+    max_cache_entries: max(1, max_cache_entries),
+    trust_anchor_zone: trust_anchor_zone,
+    trust_anchor_ds: trust_anchor_ds,
+  }
+}
+
+pub fn register_zone(res: DnsResolver, zt: ZoneTrust) : DnsResolver {
+  return DnsResolver {
+    zones: map_set(res.zones, zt.zone, zt),
+    records: res.records,
+    cache: res.cache,
+    max_cache_entries: res.max_cache_entries,
+    trust_anchor_zone: res.trust_anchor_zone,
+    trust_anchor_ds: res.trust_anchor_ds,
+  }
+}
+
+pub fn publish_record(res: DnsResolver, rec: DnsRecord) : DnsResolver {
+  return DnsResolver {
+    zones: res.zones,
+    records: push(res.records, rec),
+    cache: res.cache,
+    max_cache_entries: res.max_cache_entries,
+    trust_anchor_zone: res.trust_anchor_zone,
+    trust_anchor_ds: res.trust_anchor_ds,
+  }
+}
+
+/// Validate the DNSSEC chain from `rec.zone` up to `trust_anchor_zone`.
+pub fn validate_dnssec_chain(res: DnsResolver, rec: DnsRecord) : DnssecStatus {
+  let z_opt = map_get(res.zones, rec.zone)
+  if z_opt.is_none() {
+    return DnssecStatus::Insecure
+  }
+  let cur_zone = match z_opt {
+    Option::Some(z) => z,
+    Option::None => ZoneTrust { zone: "", parent_zone: "", dnskey_pub: "", ds_digest: "", signed: false, },
+  }
+  if !cur_zone.signed {
+    return DnssecStatus::Insecure
+  }
+
+  let expected_sig = sign_rrset(cur_zone.dnskey_pub, rec.fqdn, rec.rtype, rec.value)
+  if rec.rrsig != expected_sig {
+    return DnssecStatus::Bogus
+  }
+
+  let z_name = cur_zone.zone
+  let depth = 0
+  while depth < 8 {
+    let zt_opt = map_get(res.zones, z_name)
+    if zt_opt.is_none() {
+      return DnssecStatus::Bogus
+    }
+    let zt = match zt_opt {
+      Option::Some(z) => z,
+      Option::None => ZoneTrust { zone: "", parent_zone: "", dnskey_pub: "", ds_digest: "", signed: false, },
+    }
+    if !zt.signed {
+      return DnssecStatus::Bogus
+    }
+    let expected_ds = compute_ds_digest(zt.zone, zt.dnskey_pub)
+    if zt.ds_digest != expected_ds {
+      return DnssecStatus::Bogus
+    }
+    if zt.zone == res.trust_anchor_zone {
+      if zt.ds_digest == res.trust_anchor_ds {
+        return DnssecStatus::Secure
+      }
+      return DnssecStatus::Bogus
+    }
+    if zt.parent_zone == "" {
+      return DnssecStatus::Bogus
+    }
+    let z_name = zt.parent_zone
+    let depth = depth + 1
+  }
+  return DnssecStatus::Bogus
+}
+
+fn select_geo_record(
+records: List<DnsRecord>,
+fqdn: String,
+rtype: RecordType,
+client_region: String
+) : Option<DnsRecord> {
+  let n = records.len()
+  let fallback : Option<DnsRecord> = Option::None
+  for i in 0..n {
+    let r = records[i]
+    if r.fqdn == fqdn && rtype_eq(r.rtype, rtype) {
+      if r.region == client_region {
+        return Option::Some(r)
+      }
+      if r.region == "global" || fallback.is_none() {
+        let fallback = Option::Some(r)
+      }
+    }
+  }
+  return fallback
+}
+
+fn evict_expired_and_lru(cache: List<CacheEntry>, now_tick: Int, max_entries: Int) : List<CacheEntry> {
+  let live : List<CacheEntry> = []
+  let n = cache.len()
+  for i in 0..n {
+    if cache[i].expires_at_tick > now_tick {
+      let live = push(live, cache[i])
+    }
+  }
+  while live.len() >= max_entries {
+    let lru_idx = 0
+    let m = live.len()
+    for j in 1..m {
+      if live[j].last_used_tick < live[lru_idx].last_used_tick {
+        let lru_idx = j
+      }
+    }
+    let trimmed : List<CacheEntry> = []
+    for k in 0..m {
+      if k != lru_idx {
+        let trimmed = push(trimmed, live[k])
+      }
+    }
+    let live = trimmed
+  }
+  return live
+}
+
+/// Resolve `(fqdn, rtype)` for `client_region` at `now_tick` using TTL cache,
+/// geo-routing, and DNSSEC validation.
+pub fn resolve_query(
+res: DnsResolver,
+fqdn: String,
+rtype: RecordType,
+client_region: String,
+now_tick: Int
+) : (DnsResolver, ResolveResult) {
+  let tick = max(0, now_tick)
+  let ckey = fqdn + "|" + rtype_label(rtype) + "|" + client_region
+
+  let c_len = res.cache.len()
+  for i in 0..c_len {
+    let ce = res.cache[i]
+    if ce.cache_key == ckey && ce.expires_at_tick > tick {
+      let upd_ce = CacheEntry {
+        cache_key: ce.cache_key,
+        value: ce.value,
+        expires_at_tick: ce.expires_at_tick,
+        last_used_tick: tick,
+        dnssec: ce.dnssec,
+      }
+      let next_cache = list_set(res.cache, i, upd_ce)
+      let next_res = DnsResolver {
+        zones: res.zones,
+        records: res.records,
+        cache: next_cache,
+        max_cache_entries: res.max_cache_entries,
+        trust_anchor_zone: res.trust_anchor_zone,
+        trust_anchor_ds: res.trust_anchor_ds,
+      }
+      return (next_res, ResolveResult {
+        found: true,
+        value: ce.value,
+        from_cache: true,
+        dnssec: ce.dnssec,
+        remaining_ttl: ce.expires_at_tick - tick,
+      })
+    }
+  }
+
+  let rec_opt = select_geo_record(res.records, fqdn, rtype, client_region)
+  if rec_opt.is_none() {
+    return (res, ResolveResult {
+      found: false,
+      value: "",
+      from_cache: false,
+      dnssec: DnssecStatus::Insecure,
+      remaining_ttl: 0,
+    })
+  }
+  let rec = match rec_opt {
+    Option::Some(r) => r,
+    Option::None => DnsRecord {
+      fqdn: "", rtype: RecordType::A, value: "", ttl_secs: 0, region: "", zone: "", rrsig: "",
+    },
+  }
+
+  let sec_status = validate_dnssec_chain(res, rec)
+  let is_bogus = match sec_status {
+    DnssecStatus::Bogus => true,
+    _ => false,
+  }
+  if is_bogus {
+    return (res, ResolveResult {
+      found: false,
+      value: "",
+      from_cache: false,
+      dnssec: DnssecStatus::Bogus,
+      remaining_ttl: 0,
+    })
+  }
+
+  let ttl = max(1, rec.ttl_secs)
+  let cleaned = evict_expired_and_lru(res.cache, tick, res.max_cache_entries)
+  let new_entry = CacheEntry {
+    cache_key: ckey,
+    value: rec.value,
+    expires_at_tick: tick + ttl,
+    last_used_tick: tick,
+    dnssec: sec_status,
+  }
+  let next_cache = push(cleaned, new_entry)
+  let next_res = DnsResolver {
+    zones: res.zones,
+    records: res.records,
+    cache: next_cache,
+    max_cache_entries: res.max_cache_entries,
+    trust_anchor_zone: res.trust_anchor_zone,
+    trust_anchor_ds: res.trust_anchor_ds,
+  }
+  return (next_res, ResolveResult {
+    found: true,
+    value: rec.value,
+    from_cache: false,
+    dnssec: sec_status,
+    remaining_ttl: ttl,
+  })
+}
+
+pub fn resolver_invariants_hold(res: DnsResolver) : Bool {
+  if res.max_cache_entries < 1 || res.cache.len() > res.max_cache_entries {
+    return false
+  }
+  return true
+}

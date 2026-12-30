@@ -1,0 +1,95 @@
+use src::lib
+
+fn same_partition(a: SccResult, b: SccResult, n: Int) : Bool {
+  if a.count != b.count {
+    return false
+  }
+  for i in 0..n {
+    for j in 0..n {
+      let eq_a = a.comp_id[i] == a.comp_id[j]
+      let eq_b = b.comp_id[i] == b.comp_id[j]
+      if eq_a != eq_b {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+fn count_true(flags: List<Bool>) : Int {
+  let c = 0
+  for i in 0..flags.len() {
+    if flags[i] {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+test property_tarjan_and_kosaraju_agree_condensation_dag {
+  let g = digraph_new(6)
+  let g = digraph_add_edge(g, 0, 1)
+  let g = digraph_add_edge(g, 1, 2)
+  let g = digraph_add_edge(g, 2, 0)
+  let g = digraph_add_edge(g, 2, 3)
+  let g = digraph_add_edge(g, 3, 4)
+  let g = digraph_add_edge(g, 4, 3)
+  let g = digraph_add_edge(g, 4, 5)
+
+  let t = tarjan_scc(g)
+  let k = kosaraju_scc(g)
+  assert t.count == 3
+  assert same_partition(t, k, 6)
+
+  let dag = build_condensation_dag(g, t)
+  let dag_scc = tarjan_scc(dag)
+  assert dag_scc.count == 3
+}
+
+test property_articulation_points_and_bridges_barbell {
+  let g = ugraph_new(6)
+  let g = ugraph_add_edge(g, 0, 1)
+  let g = ugraph_add_edge(g, 1, 2)
+  let g = ugraph_add_edge(g, 2, 0)
+  let g = ugraph_add_edge(g, 2, 3)
+  let g = ugraph_add_edge(g, 3, 4)
+  let g = ugraph_add_edge(g, 4, 5)
+  let g = ugraph_add_edge(g, 5, 3)
+
+  let res = find_cut_vertices_and_bridges(g)
+  assert res.bridges.len() == 1
+  assert count_true(res.is_articulation) == 2
+  assert res.is_articulation[2]
+  assert res.is_articulation[3]
+}
+
+test property_two_sat_satisfiable_assignment {
+  let sat = two_sat_new(3)
+  let sat = two_sat_add_clause(sat, 0, true, 1, true)
+  let sat = two_sat_add_clause(sat, 0, false, 2, true)
+  let sat = two_sat_add_clause(sat, 1, false, 2, false)
+  let sat = two_sat_add_clause(sat, 0, true, 0, true)
+
+  let res = two_sat_solve(sat)
+  assert res.satisfiable
+  assert res.assignment[0]
+  assert res.assignment[2]
+  assert !res.assignment[1]
+}
+
+test property_lengauer_tarjan_dominators_cfg {
+  let g = digraph_new(5)
+  let g = digraph_add_edge(g, 0, 1)
+  let g = digraph_add_edge(g, 0, 2)
+  let g = digraph_add_edge(g, 1, 3)
+  let g = digraph_add_edge(g, 2, 3)
+  let g = digraph_add_edge(g, 3, 4)
+  let g = digraph_add_edge(g, 4, 1)
+
+  let dom = lengauer_tarjan_dominators(g, 0)
+  assert dom.idom[0] == 0
+  assert dom.idom[1] == 0
+  assert dom.idom[2] == 0
+  assert dom.idom[3] == 0
+  assert dom.idom[4] == 3
+}

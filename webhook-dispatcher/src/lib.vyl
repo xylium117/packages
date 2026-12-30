@@ -1,0 +1,480 @@
+/// `@veyll/webhook-dispatcher` — Signed, Retried, Ordered Webhook Delivery (Weave).
+///
+/// Implements HMAC-style payload signing, per-endpoint strict sequence ordering,
+/// exponential backoff retries, endpoint circuit breakers, payload inspection,
+/// and replay UI feeds.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state PendingDeliveries(t) : Int = 0
+state DeliveredCount(t) : Int = 0
+state DeadLetterWebhooks(t) : Int = 0
+state OpenBreakers(t) : Int = 0
+
+constraint NonNegativePendingDeliveries {
+  forall t: PendingDeliveries(t) >= 0
+}
+
+constraint NonNegativeDelivered {
+  forall t: DeliveredCount(t) >= 0
+}
+
+constraint NonNegativeDeadLetterWebhooks {
+  forall t: DeadLetterWebhooks(t) >= 0
+}
+
+constraint NonNegativeOpenBreakers {
+  forall t: OpenBreakers(t) >= 0
+}
+
+branch enqueue_webhook(count: Int) {
+  commit ~> PendingDeliveries(t + 1) = PendingDeliveries(t) + count
+  revert ~> PendingDeliveries(t + 1) = PendingDeliveries(t)
+}
+
+branch complete_webhook_delivery(count: Int) {
+  commit ~> PendingDeliveries(t + 1) = PendingDeliveries(t) - count
+  commit ~> DeliveredCount(t + 1) = DeliveredCount(t) + count
+  revert ~> PendingDeliveries(t + 1) = PendingDeliveries(t)
+  revert ~> DeliveredCount(t + 1) = DeliveredCount(t)
+}
+
+branch dead_letter_webhook(count: Int) {
+  commit ~> PendingDeliveries(t + 1) = PendingDeliveries(t) - count
+  commit ~> DeadLetterWebhooks(t + 1) = DeadLetterWebhooks(t) + count
+  revert ~> PendingDeliveries(t + 1) = PendingDeliveries(t)
+  revert ~> DeadLetterWebhooks(t + 1) = DeadLetterWebhooks(t)
+}
+
+branch trip_endpoint_breaker() {
+  commit ~> OpenBreakers(t + 1) = OpenBreakers(t) + 1
+  revert ~> OpenBreakers(t + 1) = OpenBreakers(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum BreakerState {
+  Closed,
+  Open,
+  HalfOpen,
+}
+
+pub enum DeliveryStatus {
+  Queued,
+  Delivered,
+  Retrying,
+  DeadLetter,
+}
+
+pub struct EndpointConfig {
+  endpoint_id: String,
+  url: String,
+  secret: String,
+  failure_threshold: Int,
+  cooldown_ticks: Int,
+  max_attempts: Int,
+  base_backoff_ticks: Int,
+  max_payload_bytes: Int,
+}
+
+pub struct EndpointHealth {
+  endpoint_id: String,
+  breaker: BreakerState,
+  consecutive_failures: Int,
+  opened_at_tick: Int,
+  last_delivered_seq: Int,
+}
+
+pub struct WebhookEvent {
+  seq: Int,
+  endpoint_id: String,
+  event_type: String,
+  payload: String,
+  signature: String,
+  status: DeliveryStatus,
+  attempts: Int,
+  next_attempt_tick: Int,
+  last_http_status: Int,
+  created_tick: Int,
+}
+
+pub struct PayloadInspection {
+  payload_bytes: Int,
+  payload_hash: String,
+  within_size_limit: Bool,
+  has_event_type: Bool,
+  signature_valid: Bool,
+}
+
+pub struct ReplayFeedItem {
+  seq: Int,
+  endpoint_id: String,
+  event_type: String,
+  status_label: String,
+  attempts: Int,
+  last_http_status: Int,
+  signature_prefix: String,
+}
+
+pub struct WebhookDispatcher {
+  endpoints: Map<String, EndpointConfig>,
+  health: Map<String, EndpointHealth>,
+  events: List<WebhookEvent>,
+  next_seq: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 { return "0" }
+  let neg = n < 0
+  let v = abs(n)
+  let digits = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+      5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9",
+    }
+    let digits = ch + digits
+    let v = v / 10
+  }
+  if neg { return "-" + digits }
+  return digits
+}
+
+pub fn sign_webhook_payload(secret: String, timestamp_tick: Int, payload: String) : String {
+  return "v1=" + blake3_str(secret + ":" + fmt_int(timestamp_tick) + ":" + payload)
+}
+
+pub fn verify_webhook_signature(
+secret: String,
+timestamp_tick: Int,
+payload: String,
+sig: String
+) : Bool {
+  if secret == "" {
+    return false
+  }
+  let expected = sign_webhook_payload(secret, timestamp_tick, payload)
+  return expected == sig
+}
+
+fn status_to_label(s: DeliveryStatus) : String {
+  return match s {
+    DeliveryStatus::Queued => "queued",
+    DeliveryStatus::Delivered => "delivered",
+    DeliveryStatus::Retrying => "retrying",
+    DeliveryStatus::DeadLetter => "dead_letter",
+  }
+}
+
+fn is_deliverable_status(s: DeliveryStatus) : Bool {
+  return match s {
+    DeliveryStatus::Queued => true,
+    DeliveryStatus::Retrying => true,
+    _ => false,
+  }
+}
+
+fn has_earlier_undelivered(events: List<WebhookEvent>, endpoint_id: String, seq: Int) : Bool {
+  let n = events.len()
+  for i in 0..n {
+    let ev = events[i]
+    if ev.endpoint_id == endpoint_id && ev.seq < seq {
+      if is_deliverable_status(ev.status) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+// ── Core Dispatcher Operations ─────────────────────────────────────────────
+
+pub fn dispatcher_new() : WebhookDispatcher {
+  return WebhookDispatcher {
+    endpoints: map_new(),
+    health: map_new(),
+    events: [],
+    next_seq: 1,
+  }
+}
+
+pub fn register_endpoint(
+disp: WebhookDispatcher,
+cfg: EndpointConfig
+) : WebhookDispatcher {
+  let next_eps = map_set(disp.endpoints, cfg.endpoint_id, cfg)
+  let h = EndpointHealth {
+    endpoint_id: cfg.endpoint_id,
+    breaker: BreakerState::Closed,
+    consecutive_failures: 0,
+    opened_at_tick: 0,
+    last_delivered_seq: 0,
+  }
+  let next_health = map_set(disp.health, cfg.endpoint_id, h)
+  return WebhookDispatcher {
+    endpoints: next_eps,
+    health: next_health,
+    events: disp.events,
+    next_seq: disp.next_seq,
+  }
+}
+
+/// Inspect a webhook payload and signature before or after dispatch.
+pub fn inspect_payload(
+cfg: EndpointConfig,
+event_type: String,
+payload: String,
+timestamp_tick: Int,
+sig: String
+) : PayloadInspection {
+  let sz = payload.len()
+  return PayloadInspection {
+    payload_bytes: sz,
+    payload_hash: blake3_str(payload),
+    within_size_limit: sz > 0 && sz <= cfg.max_payload_bytes,
+    has_event_type: event_type != "",
+    signature_valid: verify_webhook_signature(cfg.secret, timestamp_tick, payload, sig),
+  }
+}
+
+/// Enqueue a signed webhook event for ordered delivery.
+pub fn enqueue_event(
+disp: WebhookDispatcher,
+endpoint_id: String,
+event_type: String,
+payload: String,
+now_tick: Int
+) : (WebhookDispatcher, Option<Int>) {
+  let cfg_opt = map_get(disp.endpoints, endpoint_id)
+  if cfg_opt.is_none() {
+    return (disp, Option::None)
+  }
+  let cfg = match cfg_opt {
+    Option::Some(c) => c,
+    Option::None => EndpointConfig {
+      endpoint_id: "", url: "", secret: "", failure_threshold: 1,
+      cooldown_ticks: 1, max_attempts: 1, base_backoff_ticks: 1, max_payload_bytes: 0,
+    },
+  }
+  let tick = max(0, now_tick)
+  let sig = sign_webhook_payload(cfg.secret, tick, payload)
+  let insp = inspect_payload(cfg, event_type, payload, tick, sig)
+  if !insp.within_size_limit || !insp.has_event_type || !insp.signature_valid {
+    return (disp, Option::None)
+  }
+
+  let seq = disp.next_seq
+  let ev = WebhookEvent {
+    seq: seq,
+    endpoint_id: endpoint_id,
+    event_type: event_type,
+    payload: payload,
+    signature: sig,
+    status: DeliveryStatus::Queued,
+    attempts: 0,
+    next_attempt_tick: tick,
+    last_http_status: 0,
+    created_tick: tick,
+  }
+  let next_events = push(disp.events, ev)
+  let next_disp = WebhookDispatcher {
+    endpoints: disp.endpoints,
+    health: disp.health,
+    events: next_events,
+    next_seq: seq + 1,
+  }
+  return (next_disp, Option::Some(seq))
+}
+
+/// Select the next deliverable events at `now_tick`, respecting per-endpoint
+/// strict sequence ordering and circuit breaker state.
+pub fn poll_ready_deliveries(
+disp: WebhookDispatcher,
+now_tick: Int,
+limit: Int
+) : List<WebhookEvent> {
+  let ready : List<WebhookEvent> = []
+  let tick = max(0, now_tick)
+  let cap = max(0, limit)
+  let n = disp.events.len()
+  for i in 0..n {
+    if ready.len() < cap {
+      let ev = disp.events[i]
+      if is_deliverable_status(ev.status) && ev.next_attempt_tick <= tick {
+        if !has_earlier_undelivered(disp.events, ev.endpoint_id, ev.seq) {
+          let h_opt = map_get(disp.health, ev.endpoint_id)
+          let cfg_opt = map_get(disp.endpoints, ev.endpoint_id)
+          let can_send = match h_opt {
+            Option::None => false,
+            Option::Some(h) => match h.breaker {
+              BreakerState::Closed => true,
+              BreakerState::HalfOpen => true,
+              BreakerState::Open => match cfg_opt {
+                Option::Some(cfg) => tick >= h.opened_at_tick + cfg.cooldown_ticks,
+                Option::None => false,
+              },
+            },
+          }
+          if can_send {
+            let ready = push(ready, ev)
+          }
+        }
+      }
+    }
+  }
+  return ready
+}
+
+/// Record a delivery attempt outcome (`http_status` 200..299 = success).
+pub fn record_delivery_attempt(
+disp: WebhookDispatcher,
+seq: Int,
+http_status: Int,
+now_tick: Int
+) : WebhookDispatcher {
+  let tick = max(0, now_tick)
+  let succeeded = http_status >= 200 && http_status < 300
+  let next_events : List<WebhookEvent> = []
+  let next_health = disp.health
+  let n = disp.events.len()
+
+  for i in 0..n {
+    let ev = disp.events[i]
+    if ev.seq == seq {
+      let cfg_opt = map_get(disp.endpoints, ev.endpoint_id)
+      let h_opt = map_get(next_health, ev.endpoint_id)
+      if succeeded {
+        let updated_ev = WebhookEvent {
+          seq: ev.seq,
+          endpoint_id: ev.endpoint_id,
+          event_type: ev.event_type,
+          payload: ev.payload,
+          signature: ev.signature,
+          status: DeliveryStatus::Delivered,
+          attempts: ev.attempts + 1,
+          next_attempt_tick: ev.next_attempt_tick,
+          last_http_status: http_status,
+          created_tick: ev.created_tick,
+        }
+        let next_events = push(next_events, updated_ev)
+        match h_opt {
+          Option::Some(h) => {
+            let reset_h = EndpointHealth {
+              endpoint_id: h.endpoint_id,
+              breaker: BreakerState::Closed,
+              consecutive_failures: 0,
+              opened_at_tick: 0,
+              last_delivered_seq: max(h.last_delivered_seq, ev.seq),
+            }
+            let next_health = map_set(next_health, ev.endpoint_id, reset_h)
+          },
+          Option::None => {},
+        }
+      } else {
+        let next_attempts = ev.attempts + 1
+        let max_att = match cfg_opt { Option::Some(c) => c.max_attempts, Option::None => 3 }
+        let base_bo = match cfg_opt { Option::Some(c) => c.base_backoff_ticks, Option::None => 2 }
+        let fail_thresh = match cfg_opt { Option::Some(c) => c.failure_threshold, Option::None => 3 }
+
+        let next_status = if next_attempts >= max_att {
+          DeliveryStatus::DeadLetter
+        } else {
+          DeliveryStatus::Retrying
+        }
+        let shift = min(max(0, next_attempts - 1), 10)
+        let backoff = saturating_mul(max(1, base_bo), pow_int(2, shift))
+        let updated_ev = WebhookEvent {
+          seq: ev.seq,
+          endpoint_id: ev.endpoint_id,
+          event_type: ev.event_type,
+          payload: ev.payload,
+          signature: ev.signature,
+          status: next_status,
+          attempts: next_attempts,
+          next_attempt_tick: tick + backoff,
+          last_http_status: http_status,
+          created_tick: ev.created_tick,
+        }
+        let next_events = push(next_events, updated_ev)
+
+        match h_opt {
+          Option::Some(h) => {
+            let fails = h.consecutive_failures + 1
+            let should_open = fails >= max(1, fail_thresh)
+            let next_brk = if should_open { BreakerState::Open } else { h.breaker }
+            let open_tick = if should_open { tick } else { h.opened_at_tick }
+            let upd_h = EndpointHealth {
+              endpoint_id: h.endpoint_id,
+              breaker: next_brk,
+              consecutive_failures: fails,
+              opened_at_tick: open_tick,
+              last_delivered_seq: h.last_delivered_seq,
+            }
+            let next_health = map_set(next_health, ev.endpoint_id, upd_h)
+          },
+          Option::None => {},
+        }
+      }
+    } else {
+      let next_events = push(next_events, ev)
+    }
+  }
+
+  return WebhookDispatcher {
+    endpoints: disp.endpoints,
+    health: next_health,
+    events: next_events,
+    next_seq: disp.next_seq,
+  }
+}
+
+/// Build a replay UI feed for an endpoint starting after `from_seq`.
+pub fn build_replay_feed(
+disp: WebhookDispatcher,
+endpoint_id: String,
+from_seq: Int
+) : List<ReplayFeedItem> {
+  let feed : List<ReplayFeedItem> = []
+  let n = disp.events.len()
+  for i in 0..n {
+    let ev = disp.events[i]
+    if ev.endpoint_id == endpoint_id && ev.seq > from_seq {
+      let item = ReplayFeedItem {
+        seq: ev.seq,
+        endpoint_id: ev.endpoint_id,
+        event_type: ev.event_type,
+        status_label: status_to_label(ev.status),
+        attempts: ev.attempts,
+        last_http_status: ev.last_http_status,
+        signature_prefix: ev.signature,
+      }
+      let feed = push(feed, item)
+    }
+  }
+  return feed
+}
+
+pub fn dispatcher_invariants_hold(disp: WebhookDispatcher) : Bool {
+  if disp.next_seq < 1 {
+    return false
+  }
+  let n = disp.events.len()
+  for i in 0..n {
+    if disp.events[i].seq < 1 || disp.events[i].attempts < 0 {
+      return false
+    }
+    if i > 0 {
+      if disp.events[i].seq <= disp.events[i - 1].seq {
+        return false
+      }
+    }
+  }
+  return true
+}

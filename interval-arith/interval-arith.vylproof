@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x6a1a5784ec19e6dea610aa78c36b5ce567784056ec8fa3f5441ebe45e5db9fba",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "SubdivisionSteps",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0x43b67db6049dd6fc4a1349f17396c0b28c6321d750d2f927190407fbc81dd207",
+  "proof": {
+    "key": "SubdivisionSteps",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          171,
+          49,
+          221,
+          201,
+          63,
+          151,
+          72,
+          180,
+          53,
+          233,
+          130,
+          92,
+          88,
+          146,
+          181,
+          165,
+          187,
+          236,
+          26,
+          147,
+          135,
+          146,
+          75,
+          70,
+          177,
+          54,
+          181,
+          132,
+          26,
+          128,
+          223,
+          23
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x1808994af08a16d15dc836748244627ae1c77245d8ed37ff54e35a2d3700d036"
+}

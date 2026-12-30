@@ -1,0 +1,25 @@
+[package]
+name = "@veyll/payroll-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-jurisdiction pay-run engine with progressive tax brackets, benefits/deductions, retro-pay recalculation, and payslip audit."
+license = "MIT OR Apache-2.0"
+keywords = ["payroll", "tax-brackets", "deductions", "retro-pay", "payslip", "audit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/payroll-laws" = { version = "1.0.0", path = "../payroll-laws" }
+"@veyll/tax-bounds" = { version = "1.0.0", path = "../tax-bounds" }
+"@veyll/ledger" = { version = "1.0.0", path = "../ledger" }
+
+[constraints]
+MonotonicPayTick = "forall t: PayTick(t) >= 0"
+NonNegativeGross = "forall t: TotalGrossCents(t) >= 0"
+NonNegativeTaxWithheld = "forall t: TotalTaxWithheldCents(t) >= 0"
+NonNegativeDeductions = "forall t: TotalDeductionsCents(t) >= 0"
+NonNegativeNetPaid = "forall t: TotalNetPaidCents(t) >= 0"
+PayrollBalanced = "forall t: TotalGrossCents(t) == TotalTaxWithheldCents(t) + TotalDeductionsCents(t) + TotalNetPaidCents(t)"
+MinWageCompliant = "forall t: MinWageOk(t) == 1"

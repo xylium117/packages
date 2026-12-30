@@ -1,0 +1,39 @@
+use src::lib
+
+test demo_idm_platoon_and_intersection_wave {
+  let params = default_idm_params()
+  let fleet = [
+  VehicleState { id: 1, pos_m: 120.0, vel_mps: 15.0, length_m: 4.5 },
+  VehicleState { id: 2, pos_m: 90.0, vel_mps: 18.0, length_m: 4.5 },
+  VehicleState { id: 3, pos_m: 60.0, vel_mps: 19.0, length_m: 4.5 },
+  ]
+  let res = run_platoon_sim(fleet, params, 0.25, 20)
+  assert res.collision_count == 0
+  assert res.min_gap_m > 2.0
+  assert res.mean_speed_mps > 10.0
+
+  let ap_ns = ApproachQueue { name: "NS", queued: 18, capacity: 100, service_rate: 4, wait_ticks: 2 }
+  let ap_ew = ApproachQueue { name: "EW", queued: 6, capacity: 100, service_rate: 4, wait_ticks: 5 }
+  let inter = IntersectionState {
+    approaches: [ap_ns, ap_ew],
+    active_phase: 0,
+    phase_elapsed: 5,
+    min_green: 5,
+    served_total: 0,
+    dropped_total: 0,
+  }
+  let inter1 = step_intersection(inter, [2, 1], 1.5)
+  let inter2 = step_intersection(inter1, [1, 3], 1.5)
+  let max_q = max_queue_in_intersection(inter2)
+  assert max_q <= 100
+  assert inter2.served_total > 0
+
+  let offsets = compute_green_wave_offsets([300.0, 450.0], 15.0)
+  assert offsets.len() == 3
+  assert offsets[1] == 20.0
+  assert offsets[2] == 50.0
+
+  record_traffic_step(2, 3, max_q, 400, 5)
+  assert SimTick(1) == 2
+  assert MaxQueueLen(1) <= QueueCap(1)
+}

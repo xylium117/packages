@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/rbac-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "High-speed RBAC engine with DAG role hierarchies, static/dynamic Separation of Duties, temporal grants, explainable decisions, and policy diffs."
+license = "MIT OR Apache-2.0"
+keywords = ["rbac", "sod", "hierarchy", "temporal", "policy-diff", "authorization", "weave"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/access-policy" = { version = "1.0.0", path = "../access-policy" }
+"@core/temporal-map" = { version = "1.0.0", path = "../temporal-map" }
+
+[constraints]
+RoleGraphAcyclic = "forall t: RoleCycleCount(t) == 0"
+StaticSodDisjoint = "forall t: StaticSodConflict(t) == 0"
+DynamicSodDisjoint = "forall t: DynamicSodConflict(t) == 0"
+ExpiredGrantsDenied = "forall t: ExpiredGrantAllows(t) == 0"
+DenyOverridesAllow = "forall t: ExplicitDeny(t) * AllowDecision(t) == 0"

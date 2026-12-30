@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/change-approval"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Policy-gated release & deployment approval workflow with freeze windows, break-glass overrides, and rollback proofs."
+license = "MIT OR Apache-2.0"
+keywords = ["change-approval", "deployment", "freeze-window", "break-glass", "rollback", "multisig"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/access-policy" = { version = "1.0.0", path = "../access-policy" }
+"@veyll/multisig-policy" = { version = "1.0.0", path = "../multisig-policy" }
+"@veyll/audit-trail" = { version = "1.0.0", path = "../audit-trail" }
+
+[constraints]
+NonNegativePending = "forall t: PendingChanges(t) >= 0"
+NonNegativeApproved = "forall t: ApprovedDeploys(t) >= 0"
+FreezeBlocksNormalDeploy = "forall t: FreezeBlocked(t) == 0"
+AuditTrailComplete = "forall t: AuditRecords(t) >= ApprovedDeploys(t) + BreakGlassCount(t)"

@@ -1,0 +1,694 @@
+/// `@veyll/voting-tally` — Verifiable Ranked-Choice (IRV/STV), Condorcet,
+/// Approval, and Quadratic Voting Engine with Recount Audit Trails (Weave).
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state BallotsCast(t) : Int = 0
+state UniqueVoters(t) : Int = 0
+state AuditEvents(t) : Int = 0
+state DuplicateBallots(t) : Int = 0
+
+constraint NonNegativeBallots {
+  forall t: BallotsCast(t) >= 0
+}
+
+constraint UniqueVoterParity {
+  forall t: BallotsCast(t) == UniqueVoters(t)
+}
+
+constraint ZeroDuplicateBallots {
+  forall t: DuplicateBallots(t) == 0
+}
+
+constraint AuditTrailSynced {
+  forall t: AuditEvents(t) >= BallotsCast(t)
+}
+
+branch cast_ballot_branch(dup: Int) {
+  commit ~> BallotsCast(t + 1) = BallotsCast(t) + 1
+  commit ~> UniqueVoters(t + 1) = UniqueVoters(t) + 1
+  commit ~> AuditEvents(t + 1) = AuditEvents(t) + 1
+  commit ~> DuplicateBallots(t + 1) = DuplicateBallots(t) + dup
+  revert ~> BallotsCast(t + 1) = BallotsCast(t)
+  revert ~> UniqueVoters(t + 1) = UniqueVoters(t)
+  revert ~> AuditEvents(t + 1) = AuditEvents(t)
+  revert ~> DuplicateBallots(t + 1) = DuplicateBallots(t)
+}
+
+branch audit_recount_branch() {
+  commit ~> AuditEvents(t + 1) = AuditEvents(t) + 1
+  revert ~> AuditEvents(t + 1) = AuditEvents(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum VotingMethod {
+  RankedChoiceIRV,
+  RankedChoiceSTV,
+  CondorcetMinimax,
+  Approval,
+  Quadratic,
+}
+
+pub struct Ballot {
+  ballot_id: String,
+  voter_nullifier: String,
+  choices: List<String>,
+  weights: List<Int>,
+  ts_ms: Int,
+}
+
+pub struct RecountEntry {
+  seq: Int,
+  event_type: String,
+  ballot_id: String,
+  ballot_count: Int,
+  prev_digest: String,
+  digest: String,
+}
+
+pub struct ElectionLedger {
+  election_id: String,
+  candidates: List<String>,
+  quadratic_budget: Int,
+  ballots: List<Ballot>,
+  seen_nullifiers: Map<String, Bool>,
+  audit_log: List<RecountEntry>,
+  sealed: Bool,
+}
+
+pub struct RoundSummary {
+  round_num: Int,
+  counts: Map<String, Int>,
+  eliminated: String,
+  elected: String,
+}
+
+pub struct TallyResult {
+  method: VotingMethod,
+  winners: List<String>,
+  scores: Map<String, Int>,
+  rounds: List<RoundSummary>,
+  total_ballots: Int,
+  audit_verified: Bool,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn str_digest(prev: String, tag: String, seq: Int) : String {
+  return prev + "|" + tag + "#" + fmt_int(seq)
+}
+
+fn contains_str(xs: List<String>, target: String) : Bool {
+  let found = false
+  for i in 0..len(xs) {
+    if xs[i] == target {
+      let found = true
+    }
+  }
+  return found
+}
+
+fn has_duplicates(xs: List<String>) : Bool {
+  let dup = false
+  for i in 0..len(xs) {
+    for j in (i + 1)..len(xs) {
+      if xs[i] == xs[j] {
+        let dup = true
+      }
+    }
+  }
+  return dup
+}
+
+fn all_valid_candidates(candidates: List<String>, choices: List<String>) : Bool {
+  let ok = len(choices) > 0 && !has_duplicates(choices)
+  for i in 0..len(choices) {
+    if !contains_str(candidates, choices[i]) {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+fn quadratic_cost(weights: List<Int>) : Int {
+  let cost = 0
+  for i in 0..len(weights) {
+    let w = weights[i]
+    let cost = cost + (w * w)
+  }
+  return cost
+}
+
+fn zero_scores(candidates: List<String>) : Map<String, Int> {
+  let m = map_empty()
+  for i in 0..len(candidates) {
+    let m = map_insert(m, candidates[i], 0)
+  }
+  return m
+}
+
+fn score_of(scores: Map<String, Int>, cand: String) : Int {
+  return match map_get(scores, cand) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+}
+
+// ── Election Lifecycle & Ballot Casting ───────────────────────────────────
+
+pub fn election_new(
+election_id: String,
+candidates: List<String>,
+quadratic_budget: Int
+) : ElectionLedger {
+  let root = RecountEntry {
+    seq: 0,
+    event_type: "INIT",
+    ballot_id: "",
+    ballot_count: 0,
+    prev_digest: "GENESIS",
+    digest: str_digest("GENESIS", election_id, 0),
+  }
+  return ElectionLedger {
+    election_id: election_id,
+    candidates: candidates,
+    quadratic_budget: quadratic_budget,
+    ballots: [],
+    seen_nullifiers: map_empty(),
+    audit_log: [root],
+    sealed: false,
+  }
+}
+
+pub fn cast_ballot(
+ledger: ElectionLedger,
+ballot_id: String,
+voter_nullifier: String,
+choices: List<String>,
+weights: List<Int>,
+ts_ms: Int
+) : Option<ElectionLedger> {
+  if ledger.sealed {
+    return Option::None
+  }
+  if map_get(ledger.seen_nullifiers, voter_nullifier).is_some() {
+    return Option::None
+  }
+  if !all_valid_candidates(ledger.candidates, choices) {
+    return Option::None
+  }
+  if len(weights) > 0 {
+    if len(weights) != len(choices) {
+      return Option::None
+    }
+    if quadratic_cost(weights) > ledger.quadratic_budget {
+      return Option::None
+    }
+  }
+  let ballot = Ballot {
+    ballot_id: ballot_id,
+    voter_nullifier: voter_nullifier,
+    choices: choices,
+    weights: weights,
+    ts_ms: ts_ms,
+  }
+  let new_ballots = push(ledger.ballots, ballot)
+  let new_nullifiers = map_insert(ledger.seen_nullifiers, voter_nullifier, true)
+  let last = ledger.audit_log[len(ledger.audit_log) - 1]
+  let seq = last.seq + 1
+  let entry = RecountEntry {
+    seq: seq,
+    event_type: "CAST",
+    ballot_id: ballot_id,
+    ballot_count: len(new_ballots),
+    prev_digest: last.digest,
+    digest: str_digest(last.digest, ballot_id, seq),
+  }
+  return Option::Some(ElectionLedger {
+    election_id: ledger.election_id,
+    candidates: ledger.candidates,
+    quadratic_budget: ledger.quadratic_budget,
+    ballots: new_ballots,
+    seen_nullifiers: new_nullifiers,
+    audit_log: push(ledger.audit_log, entry),
+    sealed: ledger.sealed,
+  })
+}
+
+pub fn seal_election(ledger: ElectionLedger) : ElectionLedger {
+  if ledger.sealed {
+    return ledger
+  }
+  let last = ledger.audit_log[len(ledger.audit_log) - 1]
+  let seq = last.seq + 1
+  let entry = RecountEntry {
+    seq: seq,
+    event_type: "SEAL",
+    ballot_id: "",
+    ballot_count: len(ledger.ballots),
+    prev_digest: last.digest,
+    digest: str_digest(last.digest, "SEAL", seq),
+  }
+  return ElectionLedger {
+    election_id: ledger.election_id,
+    candidates: ledger.candidates,
+    quadratic_budget: ledger.quadratic_budget,
+    ballots: ledger.ballots,
+    seen_nullifiers: ledger.seen_nullifiers,
+    audit_log: push(ledger.audit_log, entry),
+    sealed: true,
+  }
+}
+
+pub fn verify_recount_audit(ledger: ElectionLedger) : Bool {
+  if len(ledger.audit_log) == 0 {
+    return false
+  }
+  let ok = ledger.audit_log[0].seq == 0 && ledger.audit_log[0].prev_digest == "GENESIS"
+  let cast_seen = 0
+  for i in 1..len(ledger.audit_log) {
+    let prev = ledger.audit_log[i - 1]
+    let curr = ledger.audit_log[i]
+    if curr.seq != prev.seq + 1 || curr.prev_digest != prev.digest {
+      let ok = false
+    }
+    if curr.event_type == "CAST" {
+      let cast_seen = cast_seen + 1
+    }
+    if curr.ballot_count != cast_seen {
+      let ok = false
+    }
+  }
+  return ok && cast_seen == len(ledger.ballots)
+}
+
+// ── IRV (Instant-Runoff Voting) ───────────────────────────────────────────
+
+fn first_active_choice(choices: List<String>, active: Map<String, Bool>) : Option<String> {
+  let found = Option::None
+  let done = false
+  for i in 0..len(choices) {
+    if !done {
+      let c = choices[i]
+      let is_act = match map_get(active, c) {
+        Option::Some(v) => v,
+        Option::None => false,
+      }
+      if is_act {
+        let found = Option::Some(c)
+        let done = true
+      }
+    }
+  }
+  return found
+}
+
+fn active_list(candidates: List<String>, active: Map<String, Bool>) : List<String> {
+  let out = []
+  for i in 0..len(candidates) {
+    let c = candidates[i]
+    let is_act = match map_get(active, c) {
+      Option::Some(v) => v,
+      Option::None => false,
+    }
+    if is_act {
+      let out = push(out, c)
+    }
+  }
+  return out
+}
+
+pub fn tally_irv(ledger: ElectionLedger) : TallyResult {
+  let active = map_empty()
+  for i in 0..len(ledger.candidates) {
+    let active = map_insert(active, ledger.candidates[i], true)
+  }
+  let rounds = []
+  let winner = ""
+  let final_scores = zero_scores(ledger.candidates)
+  let done = len(ledger.candidates) == 0 || len(ledger.ballots) == 0
+  let round_num = 0
+
+  while !done {
+    let round_num = round_num + 1
+    let rem = active_list(ledger.candidates, active)
+    if len(rem) == 1 {
+      let winner = rem[0]
+      let done = true
+    } else if len(rem) == 0 {
+      let done = true
+    } else {
+      let counts = zero_scores(rem)
+      let active_ballots = 0
+      for b_idx in 0..len(ledger.ballots) {
+        let ch = first_active_choice(ledger.ballots[b_idx].choices, active)
+        if ch.is_some() {
+          let c = match ch {
+            Option::Some(x) => x,
+            Option::None => "",
+          }
+          let counts = map_insert(counts, c, score_of(counts, c) + 1)
+          let active_ballots = active_ballots + 1
+        }
+      }
+      let final_scores = counts
+      let top_c = rem[0]
+      let top_v = score_of(counts, top_c)
+      let low_c = rem[0]
+      let low_v = score_of(counts, low_c)
+      for r_idx in 1..len(rem) {
+        let c = rem[r_idx]
+        let v = score_of(counts, c)
+        if v > top_v {
+          let top_v = v
+          let top_c = c
+        }
+        if v < low_v {
+          let low_v = v
+          let low_c = c
+        }
+      }
+      if active_ballots > 0 && (top_v * 2) > active_ballots {
+        let winner = top_c
+        let rounds = push(rounds, RoundSummary {
+          round_num: round_num,
+          counts: counts,
+          eliminated: "",
+          elected: top_c,
+        })
+        let done = true
+      } else {
+        let active = map_insert(active, low_c, false)
+        let rounds = push(rounds, RoundSummary {
+          round_num: round_num,
+          counts: counts,
+          eliminated: low_c,
+          elected: "",
+        })
+      }
+    }
+  }
+
+  let winners = if winner == "" { [] } else { [winner] }
+  return TallyResult {
+    method: VotingMethod::RankedChoiceIRV,
+    winners: winners,
+    scores: final_scores,
+    rounds: rounds,
+    total_ballots: len(ledger.ballots),
+    audit_verified: verify_recount_audit(ledger),
+  }
+}
+
+// ── STV (Single Transferable Vote, Droop Quota) ───────────────────────────
+
+pub fn tally_stv(ledger: ElectionLedger, seats: Int) : TallyResult {
+  let n_cand = len(ledger.candidates)
+  let n_bal = len(ledger.ballots)
+  if seats <= 0 || n_cand == 0 || n_bal == 0 {
+    return TallyResult {
+      method: VotingMethod::RankedChoiceSTV,
+      winners: [],
+      scores: zero_scores(ledger.candidates),
+      rounds: [],
+      total_ballots: n_bal,
+      audit_verified: verify_recount_audit(ledger),
+    }
+  }
+
+  let quota = (n_bal / (seats + 1)) + 1
+  let active = map_empty()
+  for i in 0..n_cand {
+    let active = map_insert(active, ledger.candidates[i], true)
+  }
+  let weights = []
+  for i in 0..n_bal {
+    let weights = push(weights, 1.0)
+  }
+
+  let winners = []
+  let rounds = []
+  let final_scores = zero_scores(ledger.candidates)
+  let round_num = 0
+  let done = false
+
+  while !done {
+    let round_num = round_num + 1
+    let rem = active_list(ledger.candidates, active)
+    if len(winners) >= seats || len(rem) == 0 {
+      let done = true
+    } else if len(winners) + len(rem) <= seats {
+      for i in 0..len(rem) {
+        let winners = push(winners, rem[i])
+      }
+      let done = true
+    } else {
+      let f_counts = map_empty()
+      for i in 0..len(rem) {
+        let f_counts = map_insert(f_counts, rem[i], 0.0)
+      }
+      for b_idx in 0..n_bal {
+        let ch = first_active_choice(ledger.ballots[b_idx].choices, active)
+        if ch.is_some() {
+          let c = match ch {
+            Option::Some(x) => x,
+            Option::None => "",
+          }
+          let cur = match map_get(f_counts, c) { Option::Some(v) => v, Option::None => 0.0 }
+          let f_counts = map_insert(f_counts, c, cur + weights[b_idx])
+        }
+      }
+
+      let int_counts = map_empty()
+      let top_c = rem[0]
+      let top_v = 0.0
+      let low_c = rem[0]
+      let low_v = 1000000000.0
+      for i in 0..len(rem) {
+        let c = rem[i]
+        let fv = match map_get(f_counts, c) { Option::Some(v) => v, Option::None => 0.0 }
+        let int_counts = map_insert(int_counts, c, float_to_int(fv))
+        if fv >= top_v {
+          let top_v = fv
+          let top_c = c
+        }
+        if fv < low_v {
+          let low_v = fv
+          let low_c = c
+        }
+      }
+      let final_scores = int_counts
+
+      let q_float = int_to_float(quota)
+      if top_v >= q_float {
+        let winners = push(winners, top_c)
+        let surplus_ratio = if top_v > 0.0 { (top_v - q_float) / top_v } else { 0.0 }
+        for b_idx in 0..n_bal {
+          let ch = first_active_choice(ledger.ballots[b_idx].choices, active)
+          if ch.is_some() {
+            let c = match ch {
+              Option::Some(x) => x,
+              Option::None => "",
+            }
+            if c == top_c {
+              let weights = list_set(weights, b_idx, weights[b_idx] * surplus_ratio)
+            }
+          }
+        }
+        let active = map_insert(active, top_c, false)
+        let rounds = push(rounds, RoundSummary {
+          round_num: round_num,
+          counts: int_counts,
+          eliminated: "",
+          elected: top_c,
+        })
+      } else {
+        let active = map_insert(active, low_c, false)
+        let rounds = push(rounds, RoundSummary {
+          round_num: round_num,
+          counts: int_counts,
+          eliminated: low_c,
+          elected: "",
+        })
+      }
+    }
+  }
+
+  return TallyResult {
+    method: VotingMethod::RankedChoiceSTV,
+    winners: winners,
+    scores: final_scores,
+    rounds: rounds,
+    total_ballots: n_bal,
+    audit_verified: verify_recount_audit(ledger),
+  }
+}
+
+// ── Condorcet Minimax ─────────────────────────────────────────────────────
+
+fn rank_in_ballot(choices: List<String>, cand: String) : Int {
+  let r = 999999
+  for i in 0..len(choices) {
+    if choices[i] == cand {
+      let r = i
+    }
+  }
+  return r
+}
+
+pub fn tally_condorcet(ledger: ElectionLedger) : TallyResult {
+  let cands = ledger.candidates
+  let n = len(cands)
+  let worst_defeat = zero_scores(cands)
+  if n == 0 {
+    return TallyResult {
+      method: VotingMethod::CondorcetMinimax,
+      winners: [],
+      scores: worst_defeat,
+      rounds: [],
+      total_ballots: len(ledger.ballots),
+      audit_verified: verify_recount_audit(ledger),
+    }
+  }
+
+  for i in 0..n {
+    let a = cands[i]
+    let max_margin_against = 0
+    for j in 0..n {
+      if i != j {
+        let b = cands[j]
+        let a_pref = 0
+        let b_pref = 0
+        for k in 0..len(ledger.ballots) {
+          let ch = ledger.ballots[k].choices
+          let ra = rank_in_ballot(ch, a)
+          let rb = rank_in_ballot(ch, b)
+          if ra < rb {
+            let a_pref = a_pref + 1
+          } else if rb < ra {
+            let b_pref = b_pref + 1
+          }
+        }
+        let margin = b_pref - a_pref
+        if margin > max_margin_against {
+          let max_margin_against = margin
+        }
+      }
+    }
+    let worst_defeat = map_insert(worst_defeat, a, max_margin_against)
+  }
+
+  let best_c = cands[0]
+  let best_loss = score_of(worst_defeat, best_c)
+  for i in 1..n {
+    let c = cands[i]
+    let loss = score_of(worst_defeat, c)
+    if loss < best_loss {
+      let best_loss = loss
+      let best_c = c
+    }
+  }
+
+  return TallyResult {
+    method: VotingMethod::CondorcetMinimax,
+    winners: [best_c],
+    scores: worst_defeat,
+    rounds: [],
+    total_ballots: len(ledger.ballots),
+    audit_verified: verify_recount_audit(ledger),
+  }
+}
+
+// ── Approval & Quadratic Voting ───────────────────────────────────────────
+
+pub fn tally_approval(ledger: ElectionLedger) : TallyResult {
+  let scores = zero_scores(ledger.candidates)
+  for i in 0..len(ledger.ballots) {
+    let ch = ledger.ballots[i].choices
+    for j in 0..len(ch) {
+      let c = ch[j]
+      let scores = map_insert(scores, c, score_of(scores, c) + 1)
+    }
+  }
+  let winners = []
+  if len(ledger.candidates) > 0 {
+    let best = ledger.candidates[0]
+    let best_v = score_of(scores, best)
+    for i in 1..len(ledger.candidates) {
+      let c = ledger.candidates[i]
+      let v = score_of(scores, c)
+      if v > best_v {
+        let best_v = v
+        let best = c
+      }
+    }
+    let winners = [best]
+  }
+  return TallyResult {
+    method: VotingMethod::Approval,
+    winners: winners,
+    scores: scores,
+    rounds: [],
+    total_ballots: len(ledger.ballots),
+    audit_verified: verify_recount_audit(ledger),
+  }
+}
+
+pub fn tally_quadratic(ledger: ElectionLedger) : TallyResult {
+  let scores = zero_scores(ledger.candidates)
+  for i in 0..len(ledger.ballots) {
+    let b = ledger.ballots[i]
+    for j in 0..len(b.choices) {
+      let c = b.choices[j]
+      let w = if len(b.weights) == len(b.choices) { b.weights[j] } else { 1 }
+      let scores = map_insert(scores, c, score_of(scores, c) + w)
+    }
+  }
+  let winners = []
+  if len(ledger.candidates) > 0 {
+    let best = ledger.candidates[0]
+    let best_v = score_of(scores, best)
+    for i in 1..len(ledger.candidates) {
+      let c = ledger.candidates[i]
+      let v = score_of(scores, c)
+      if v > best_v {
+        let best_v = v
+        let best = c
+      }
+    }
+    let winners = [best]
+  }
+  return TallyResult {
+    method: VotingMethod::Quadratic,
+    winners: winners,
+    scores: scores,
+    rounds: [],
+    total_ballots: len(ledger.ballots),
+    audit_verified: verify_recount_audit(ledger),
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/energy-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Conservation of energy, linear/angular momentum, charge, baryon/lepton number, entropy non-decrease, and Hamiltonian symplectic error bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["physics", "conservation", "energy", "momentum", "entropy", "symplectic", "hamiltonian"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+TotalEnergyConserved = "forall t: KineticEnergy(t) + PotentialEnergy(t) == TotalEnergyBaseline(t)"
+LinearMomentumConserved = "forall t: TotalMomentumX(t) == InitialMomentumX(t)"
+AngularMomentumConserved = "forall t: AngularMomentumZ(t) == InitialAngularMomentumZ(t)"
+ChargeConserved = "forall t: NetCharge(t) == InitialCharge(t)"
+BaryonNumberConserved = "forall t: BaryonNumber3(t) == InitialBaryonNumber3(t)"
+LeptonNumberConserved = "forall t: LeptonNumber(t) == InitialLeptonNumber(t)"
+EntropyNonDecreasing = "forall t: EntropyDelta(t) >= 0"
+SymplecticEnergyBounded = "forall t: SymplecticDriftMicro(t) <= SymplecticTolMicro(t)"
+MassEnergyPositive = "forall t: RestEnergyMicro(t) >= 0"
+WorkEnergyTheorem = "forall t: DeltaKineticEnergy(t) == NetWorkDone(t)"

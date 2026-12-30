@@ -1,0 +1,37 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/rate-limiter`.
+
+use src::lib
+
+test pruned_bucket_overflow_or_negative_tokens {
+  // Negative tokens violates TokenBucketBounded -> pruned
+  apply_token_decision(-1, 100)
+  assert BucketTokens(1) == 100
+
+  // Tokens > capacity violates TokenBucketBounded -> pruned
+  apply_token_decision(150, 100)
+  assert BucketTokens(2) == 100
+}
+
+test pruned_pool_exhaustion_and_window_cap {
+  // SharedPoolUsed > SharedPoolCap (500) violates TenantShareConserved -> pruned
+  apply_tenant_borrow(600, 50)
+  assert SharedPoolUsed(1) == 0
+
+  // TenantReserved < TenantMinQuota (50) violates TenantFloorGuaranteed -> pruned
+  apply_tenant_borrow(100, 10)
+  assert TenantReserved(2) == 50
+
+  // WindowRequests > WindowLimit violates SlidingWindowCap -> pruned
+  apply_window_decision(101, 100)
+  assert WindowRequests(1) == 0
+}
+
+test adversarial_invalid_limiter_inputs {
+  assert token_bucket_new(0, 10, 0).is_none()
+  assert token_bucket_new(10, -1, 0).is_none()
+  assert gcra_new(0, 5).is_none()
+  assert gcra_new(10, 0).is_none()
+  assert sliding_log_new(0, 10).is_none()
+  assert sliding_log_new(1000, 0).is_none()
+  assert multi_tier_new(-5).is_none()
+}

@@ -1,0 +1,54 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/sparse-merkle`.
+
+use src::lib
+
+test pruned_negative_entry_and_proof_branches {
+  // Deleting more entries than exist violates NonNegativeEntries -> commit pruned, revert survives
+  smt_commit_delete(1)
+  assert SmtEntryCount(1) == 0
+
+  // Negative proof count violates NonNegativeProofs -> commit pruned, revert survives
+  smt_record_proof_check(-2)
+  assert SmtProofsVerified(2) == 0
+}
+
+test adversarial_tampered_proof_and_multiproof_rejection {
+  let m = smt_put(smt_put(smt_new(), "alice", 42), "bob", 99)
+  let p = smt_prove(m, "alice")
+  assert smt_verify_proof(p, m.root_hash)
+
+  // Tamper with claimed value
+  let bad_val = SmtProof {
+    key: p.key,
+    key_hash: p.key_hash,
+    included: true,
+    val: 43,
+    siblings: p.siblings,
+    root_hash: p.root_hash,
+  }
+  assert !smt_verify_proof(bad_val, m.root_hash)
+
+  // Tamper with inclusion flag
+  let bad_inc = SmtProof {
+    key: p.key,
+    key_hash: p.key_hash,
+    included: false,
+    val: 0,
+    siblings: p.siblings,
+    root_hash: p.root_hash,
+  }
+  assert !smt_verify_proof(bad_inc, m.root_hash)
+
+  // Wrong expected root
+  assert !smt_verify_proof(p, "0x0000")
+
+  // Tampered multiproof
+  let mp = smt_build_multiproof(m, ["alice", "bob"])
+  let bad_mp = SmtMultiProof {
+    targets: mp.targets,
+    nodes: mp.nodes,
+    root_hash: "0xdeadbeef",
+  }
+  assert !smt_verify_multiproof(bad_mp, m.root_hash)
+  assert !smt_verify_multiproof(mp, "0xdeadbeef")
+}

@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/complex-num"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic complex algebra, transcendental functions, Mobius transforms, and Durand-Kerner/Aberth-Ehrlich polynomial root finders"
+license = "MIT OR Apache-2.0"
+keywords = ["complex", "math", "mobius", "roots", "durand-kerner", "aberth"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+RootEvalsNonNeg = "forall t: RootEvalCount(t) >= 0"
+DegreeNonNeg = "forall t: ActiveDegree(t) >= 0"
+ResidualScaledNonNeg = "forall t: LastResidualScaled(t) >= 0"

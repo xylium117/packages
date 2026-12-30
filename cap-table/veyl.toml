@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/cap-table"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Equity cap-table engine with vesting schedules, 409A/dilution modeling, SAFE/convertible note conversion waterfalls, and exit payouts."
+license = "MIT OR Apache-2.0"
+keywords = ["cap-table", "equity", "vesting", "409a", "dilution", "safe", "convertible-note", "waterfall"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+
+[constraints]
+MonotonicCapTick = "forall t: CapTick(t) >= 0"
+NonNegativeIssuedShares = "forall t: IssuedShares(t) >= 0"
+IssuedWithinAuthorized = "forall t: IssuedShares(t) <= AuthorizedShares(t)"
+NonNegativePool = "forall t: PoolRemainingShares(t) >= 0"
+ExitProceedsConserved = "forall t: ExitProceedsCents(t) == ExitDistributedCents(t)"

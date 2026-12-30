@@ -1,0 +1,54 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/cap-table`.
+
+use std::decimal
+use src::lib
+
+test pruned_authorized_overflow_pool_overdraft_and_unconserved_exit {
+  // Issuing > AuthorizedShares (10,000,000) violates IssuedWithinAuthorized -> pruned
+  issue_shares(12000000)
+  assert CapTick(1) == 0
+  assert IssuedShares(1) == 0
+
+  // Granting > PoolRemainingShares (1,000,000) violates NonNegativePool -> pruned
+  grant_from_pool(1500000)
+  assert PoolRemainingShares(2) == 1000000
+
+  // Unconserved exit distribution violates ExitProceedsConserved -> pruned
+  record_exit_distribution(1000000, 900000)
+  assert ExitProceedsCents(3) == 0
+}
+
+test adversarial_over_authorized_and_pool_exhaustion {
+  let ct0 = match cap_table_new(1000000, 100000, 10) {
+    Option::Some(x) => x,
+    Option::None => CapTable { authorized_shares: 0, option_pool_shares: 0, fmv_409a: decimal_zero(), holdings: [], convertibles: [] },
+  }
+  let huge_common = StakeholderHolding {
+    holder_id: 1,
+    kind: SecurityKind::Common,
+    shares: 1200000,
+    vesting_total_months: 0,
+    vesting_cliff_months: 0,
+    vesting_elapsed_months: 0,
+    invested_cents: 0,
+    pref_multiple_bps: 0,
+    strike_cents: 0,
+  }
+  assert issue_equity_holding(ct0, huge_common).is_none()
+
+  let huge_opt = StakeholderHolding {
+    holder_id: 2,
+    kind: SecurityKind::OptionGrant,
+    shares: 150000,
+    vesting_total_months: 48,
+    vesting_cliff_months: 12,
+    vesting_elapsed_months: 0,
+    invested_cents: 0,
+    pref_multiple_bps: 0,
+    strike_cents: 10,
+  }
+  assert issue_equity_holding(ct0, huge_opt).is_none()
+
+  // Negative exit proceeds rejected
+  assert compute_exit_waterfall(ct0, -100).is_none()
+}

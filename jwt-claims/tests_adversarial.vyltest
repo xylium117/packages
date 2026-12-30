@@ -1,0 +1,190 @@
+use std::collections
+use src::lib
+
+test reject_alg_none_attack {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "k1",
+        alg: "RS256",
+        kty: "RSA",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-a",
+        max_skew_sec: 30,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWT",
+        alg: "none",
+        kid: "k1",
+        typ: "JWT",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "attacker",
+        aud: "svc-a",
+        exp: 3000,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-none",
+        scope: "admin",
+    }
+    let res = validate_token(env, claims, reg, policy, new_revocation_list(), 2100)
+    assert !res.valid
+    assert res.error_code == "ALG_NONE_REJECTED"
+}
+
+test reject_algorithm_confusion_hs256_against_rsa_kid {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "rsa-k1",
+        alg: "RS256",
+        kty: "RSA",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-a",
+        max_skew_sec: 30,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWT",
+        alg: "HS256",
+        kid: "rsa-k1",
+        typ: "JWT",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "attacker",
+        aud: "svc-a",
+        exp: 3000,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-alg-conf",
+        scope: "admin",
+    }
+    let res = validate_token(env, claims, reg, policy, new_revocation_list(), 2100)
+    assert !res.valid
+    assert res.error_code == "ALG_MISMATCH"
+}
+
+test reject_jti_replay_and_revoked_subject {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "k1",
+        alg: "EdDSA",
+        kty: "OKP",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-a",
+        max_skew_sec: 30,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWT",
+        alg: "EdDSA",
+        kid: "k1",
+        typ: "JWT",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "mallory",
+        aud: "svc-a",
+        exp: 3000,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-replay-1",
+        scope: "read",
+    }
+    let rev = new_revocation_list()
+    let first = validate_token(env, claims, reg, policy, rev, 2100)
+    assert first.valid
+
+    let second = validate_token(env, claims, reg, policy, first.updated_revocations, 2105)
+    assert !second.valid
+    assert second.error_code == "JTI_REPLAYED"
+
+    let rev_sub = revoke_subject(rev, "mallory", 2050)
+    let claims2 = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "mallory",
+        aud: "svc-a",
+        exp: 3000,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-fresh-2",
+        scope: "read",
+    }
+    let sub_res = validate_token(env, claims2, reg, policy, rev_sub, 2100)
+    assert !sub_res.valid
+    assert sub_res.error_code == "SUBJECT_REVOKED"
+}
+
+test reject_retired_jwk_and_expired_token_beyond_skew {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "k-ret",
+        alg: "ES256",
+        kty: "EC",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let reg_retired = rotate_jwk_status(reg, "k-ret", "retired")
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-a",
+        max_skew_sec: 10,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWT",
+        alg: "ES256",
+        kid: "k-ret",
+        typ: "JWT",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "dave",
+        aud: "svc-a",
+        exp: 2200,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-ret",
+        scope: "read",
+    }
+    let res_ret = validate_token(env, claims, reg_retired, policy, new_revocation_list(), 2100)
+    assert !res_ret.valid
+    assert res_ret.error_code == "KEY_RETIRED"
+
+    let res_exp = validate_token(env, claims, reg, policy, new_revocation_list(), 2250)
+    assert !res_exp.valid
+    assert res_exp.error_code == "TOKEN_EXPIRED"
+}

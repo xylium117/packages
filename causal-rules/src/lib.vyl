@@ -1,0 +1,190 @@
+/// `@veyll/causal-rules` — Formal Causal & Session Consistency Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time`.
+/// Covers:
+/// - Happens-before (`->`) irreflexivity, antisymmetry, and transitivity via `LamportClock` & `VectorClock`
+/// - Causal+ consistency (causal delivery + convergent conflict resolution)
+/// - Read-Your-Writes (RYW) session guarantee
+/// - Monotonic Reads (MR) session guarantee
+/// - Monotonic Writes (MW) session guarantee
+/// - Writes-Follow-Reads (WFR) session guarantee
+/// - No-Future-Read (causal frontier bound) invariant
+
+use std::time
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum CausalRelation {
+  HappensBefore,
+  HappensAfter,
+  Concurrent,
+}
+
+pub struct CausalEvent {
+  event_id: Int,
+  node_id: String,
+  lamport: LamportClock,
+  vclock: VectorClock,
+}
+
+pub struct SessionState {
+  session_id: String,
+  last_write_vc: VectorClock,
+  last_read_vc: VectorClock,
+  has_written: Bool,
+  has_read: Bool,
+}
+
+pub struct CausalReadOp {
+  read_vc: VectorClock,
+  frontier_vc: VectorClock,
+}
+
+pub struct CausalWriteOp {
+  write_vc: VectorClock,
+  preceding_read_vc: VectorClock,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CauseClock(t) : Int = 1
+state EffectClock(t) : Int = 2
+state SessionReadClock(t) : Int = 1
+state SessionLastWriteClock(t) : Int = 1
+state CurrentReadClock(t) : Int = 1
+state PrevReadClock(t) : Int = 1
+state CurrentWriteClock(t) : Int = 1
+state PrevWriteClock(t) : Int = 1
+state WriteAfterReadClock(t) : Int = 1
+state LastObservedReadClock(t) : Int = 1
+state ObservedClock(t) : Int = 1
+state CausalFrontier(t) : Int = 1
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every causal edge must strictly advance logical time (`cause < effect`).
+constraint HappensBeforeAcyclic {
+  forall t: CauseClock(t) < EffectClock(t)
+}
+
+/// Read-Your-Writes: a session read must observe at least its own last write.
+constraint ReadYourWrites {
+  forall t: SessionReadClock(t) >= SessionLastWriteClock(t)
+}
+
+/// Monotonic Reads: successive reads in a session never regress in causal state.
+constraint MonotonicReads {
+  forall t: CurrentReadClock(t) >= PrevReadClock(t)
+}
+
+/// Monotonic Writes: successive writes in a session are causally ordered.
+constraint MonotonicWrites {
+  forall t: CurrentWriteClock(t) >= PrevWriteClock(t)
+}
+
+/// Writes-Follow-Reads: any write after a read causally dominates that read.
+constraint WritesFollowReads {
+  forall t: WriteAfterReadClock(t) >= LastObservedReadClock(t)
+}
+
+/// No-Future-Reads: a session cannot observe events beyond the causal frontier.
+constraint NoFutureReads {
+  forall t: ObservedClock(t) <= CausalFrontier(t)
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Classify the causal relationship between two `VectorClock`s.
+pub fn classify_vclock_relation(a: VectorClock, b: VectorClock) : CausalRelation {
+  if vclock_happens_before(a, b) {
+    return CausalRelation::HappensBefore
+  }
+  if vclock_happens_before(b, a) {
+    return CausalRelation::HappensAfter
+  }
+  return CausalRelation::Concurrent
+}
+
+/// Verify happens-before integrity across a pair `(cause, effect)`:
+/// both Lamport clock and VectorClock must strictly advance, and `effect` cannot precede `cause`.
+pub fn happens_before_valid(cause: CausalEvent, effect: CausalEvent) : Bool {
+  let lamport_ok = lamport_happens_before(cause.lamport, effect.lamport)
+  let vc_ok = vclock_happens_before(cause.vclock, effect.vclock)
+  let antisym_ok = !vclock_happens_before(effect.vclock, cause.vclock)
+  return lamport_ok && vc_ok && antisym_ok
+}
+
+/// Verify transitivity of `a -> b -> c` implies `a -> c`.
+pub fn happens_before_transitive(a: VectorClock, b: VectorClock, c: VectorClock) : Bool {
+  if vclock_happens_before(a, b) && vclock_happens_before(b, c) {
+    return vclock_happens_before(a, c)
+  }
+  return false
+}
+
+/// Create an initial empty `SessionState`.
+pub fn session_new(session_id: String) : SessionState {
+  return SessionState {
+    session_id: session_id,
+    last_write_vc: vclock_new(),
+    last_read_vc: vclock_new(),
+    has_written: false,
+    has_read: false,
+  }
+}
+
+/// Read-Your-Writes: if session has written, `read_vc` must dominate `session.last_write_vc`.
+pub fn read_your_writes_valid(session: SessionState, read_vc: VectorClock) : Bool {
+  if !session.has_written {
+    return true
+  }
+  return vclock_dominates(read_vc, session.last_write_vc)
+}
+
+/// Monotonic Reads: if session has read, new `read_vc` must dominate `session.last_read_vc`.
+pub fn monotonic_reads_valid(session: SessionState, read_vc: VectorClock) : Bool {
+  if !session.has_read {
+    return true
+  }
+  return vclock_dominates(read_vc, session.last_read_vc)
+}
+
+/// Monotonic Writes: if session has written, new `write_vc` must strictly follow `session.last_write_vc`.
+pub fn monotonic_writes_valid(session: SessionState, write_vc: VectorClock) : Bool {
+  if !session.has_written {
+    return true
+  }
+  return vclock_happens_before(session.last_write_vc, write_vc)
+}
+
+/// Writes-Follow-Reads: if session has read, `write_vc` must strictly follow `session.last_read_vc`.
+pub fn writes_follow_reads_valid(session: SessionState, write_vc: VectorClock) : Bool {
+  if !session.has_read {
+    return true
+  }
+  return vclock_happens_before(session.last_read_vc, write_vc)
+}
+
+/// No-Future-Read: observed `read_vc` must be dominated by `frontier_vc`.
+pub fn no_future_read_valid(op: CausalReadOp) : Bool {
+  return vclock_dominates(op.frontier_vc, op.read_vc)
+}
+
+/// Causal+ convergent merge: merged vector clock dominates both concurrent branches.
+pub fn causal_plus_merge_valid(a: VectorClock, b: VectorClock) : Bool {
+  let m = vclock_merge(a, b)
+  return vclock_dominates(m, a) && vclock_dominates(m, b)
+}
+
+/// Check all session read guarantees (RYW + MR + NoFutureRead) together.
+pub fn session_read_all_valid(session: SessionState, op: CausalReadOp) : Bool {
+  return read_your_writes_valid(session, op.read_vc)
+  && monotonic_reads_valid(session, op.read_vc)
+  && no_future_read_valid(op)
+}
+
+/// Check all session write guarantees (MW + WFR) together.
+pub fn session_write_all_valid(session: SessionState, write_vc: VectorClock) : Bool {
+  return monotonic_writes_valid(session, write_vc)
+  && writes_follow_reads_valid(session, write_vc)
+}

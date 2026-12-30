@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0xcc358109840460e3dda5fde23d00abe7455ac9f45ff8be51706c1696c4f45ea3",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "CanaryTrafficPct",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xbea93a4fdf98c7823c88fefb00148b497cad7f433425b3bcb59e42236a9f7282",
+  "proof": {
+    "key": "CanaryTrafficPct",
+    "siblings": [
+      [
+        true,
+        0,
+        [
+          68,
+          8,
+          131,
+          145,
+          107,
+          150,
+          136,
+          5,
+          160,
+          130,
+          85,
+          187,
+          147,
+          231,
+          185,
+          84,
+          45,
+          240,
+          175,
+          87,
+          244,
+          159,
+          167,
+          24,
+          78,
+          57,
+          96,
+          47,
+          246,
+          120,
+          25,
+          142
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x5ac9c8c5acff4b47c1ee6d008638b06f66729e4b4ec4659c4d7d139843389439"
+}

@@ -1,0 +1,240 @@
+/// `@veyll/climate-box` — Multi-Layer Energy-Balance & Carbon Box Model (Weave).
+
+use std::math
+use std::collections
+
+state SimYear(t) : Int = 0
+state TempSurfaceMilliK(t) : Int = 288000
+state TempDeepMilliK(t) : Int = 277000
+state EnergyDriftMicro(t) : Int = 0
+state EnergyDriftTolMicro(t) : Int = 5000
+state AlbedoBps(t) : Int = 3000
+
+constraint YearNonNeg {
+  forall t: SimYear(t) >= 0
+}
+
+constraint TempSurfacePhysical {
+  forall t: TempSurfaceMilliK(t) >= 150000 && TempSurfaceMilliK(t) <= 450000
+}
+
+constraint TempDeepPhysical {
+  forall t: TempDeepMilliK(t) >= 200000 && TempDeepMilliK(t) <= 400000
+}
+
+constraint DriftWithinBound {
+  forall t: EnergyDriftMicro(t) >= 0 && EnergyDriftMicro(t) <= EnergyDriftTolMicro(t)
+}
+
+constraint AlbedoPhysical {
+  forall t: AlbedoBps(t) >= 0 && AlbedoBps(t) <= 10000
+}
+
+branch record_climate_step(years: Int, ts_mk: Int, td_mk: Int, drift_u: Int, albedo_bps: Int) {
+  commit ~> SimYear(t + 1) = SimYear(t) + years
+  commit ~> TempSurfaceMilliK(t + 1) = ts_mk
+  commit ~> TempDeepMilliK(t + 1) = td_mk
+  commit ~> EnergyDriftMicro(t + 1) = drift_u
+  commit ~> AlbedoBps(t + 1) = albedo_bps
+  revert ~> SimYear(t + 1) = SimYear(t)
+  revert ~> TempSurfaceMilliK(t + 1) = TempSurfaceMilliK(t)
+  revert ~> TempDeepMilliK(t + 1) = TempDeepMilliK(t)
+  revert ~> EnergyDriftMicro(t + 1) = EnergyDriftMicro(t)
+  revert ~> AlbedoBps(t + 1) = AlbedoBps(t)
+}
+
+pub struct ClimateParams {
+  solar_const_wm2: Float,
+  c_surface_j_m2k: Float,
+  c_deep_j_m2k: Float,
+  gamma_exchange_wm2k: Float,
+  lambda_planck_wm2k: Float,
+  co2_ref_ppm: Float,
+  t_ref_k: Float,
+  albedo_ice: Float,
+  albedo_ocean: Float,
+}
+
+pub struct ClimateState {
+  year: Float,
+  t_surface_k: Float,
+  t_deep_k: Float,
+  c_atm_gtc: Float,
+  c_ocean_up_gtc: Float,
+  c_ocean_deep_gtc: Float,
+  cumulative_net_flux_j: Float,
+  initial_energy_j: Float,
+}
+
+pub struct ClimateStepReport {
+  cstate: ClimateState,
+  albedo: Float,
+  forcing_wm2: Float,
+  net_toa_wm2: Float,
+  energy_drift_rel: Float,
+}
+
+fn clamp_f(x: Float, lo: Float, hi: Float) : Float {
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+pub fn default_climate_params() : ClimateParams {
+  // Capacities scaled in W*yr/(m^2*K) so dt is in years.
+  return ClimateParams {
+    solar_const_wm2: 1361.0,
+    c_surface_j_m2k: 8.3,
+    c_deep_j_m2k: 105.0,
+    gamma_exchange_wm2k: 0.73,
+    lambda_planck_wm2k: 1.30,
+    co2_ref_ppm: 280.0,
+    t_ref_k: 287.5,
+    albedo_ice: 0.62,
+    albedo_ocean: 0.28,
+  }
+}
+
+pub fn initial_climate_state(p: ClimateParams) : ClimateState {
+  let t_s = p.t_ref_k
+  let t_d = p.t_ref_k
+  let e0 = p.c_surface_j_m2k * t_s + p.c_deep_j_m2k * t_d
+  return ClimateState {
+    year: 0.0,
+    t_surface_k: t_s,
+    t_deep_k: t_d,
+    c_atm_gtc: 590.0,
+    c_ocean_up_gtc: 900.0,
+    c_ocean_deep_gtc: 37100.0,
+    cumulative_net_flux_j: 0.0,
+    initial_energy_j: e0,
+  }
+}
+
+pub fn ice_albedo(t_surface_k: Float, p: ClimateParams) : Float {
+  // Smooth sigmoid-like linear ramp between 260 K (iceball) and 295 K (ice-free).
+  let frac = clamp_f((295.0 - t_surface_k) / 35.0, 0.0, 1.0)
+  return p.albedo_ocean + frac * (p.albedo_ice - p.albedo_ocean)
+}
+
+pub fn co2_radiative_forcing(co2_ppm: Float, p: ClimateParams) : Float {
+  let ratio = clamp_f(co2_ppm / p.co2_ref_ppm, 0.1, 100.0)
+  return 5.35 * ln(ratio)
+}
+
+pub fn carbon_ppm_from_gtc(c_atm_gtc: Float) : Float {
+  return c_atm_gtc / 2.12
+}
+
+pub fn step_carbon_cycle(
+c_atm: Float,
+c_up: Float,
+c_deep: Float,
+emissions_gtc_yr: Float,
+dt_yr: Float
+) : List<Float> {
+  // Linear 3-box conservation-preserving exchange + anthropogenic emissions.
+  let k_au = 0.08
+  let k_ua = 0.052
+  let k_ud = 0.03
+  let k_du = 0.00073
+
+  let flux_au = (k_au * c_atm - k_ua * c_up) * dt_yr
+  let flux_ud = (k_ud * c_up - k_du * c_deep) * dt_yr
+
+  let next_atm = clamp_f(c_atm + emissions_gtc_yr * dt_yr - flux_au, 10.0, 20000.0)
+  let next_up = clamp_f(c_up + flux_au - flux_ud, 10.0, 50000.0)
+  let next_deep = clamp_f(c_deep + flux_ud, 100.0, 100000.0)
+  return [next_atm, next_up, next_deep]
+}
+
+pub fn step_climate_box(
+st: ClimateState,
+p: ClimateParams,
+emissions_gtc_yr: Float,
+dt_yr: Float
+) : ClimateStepReport {
+  let c_next = step_carbon_cycle(
+  st.c_atm_gtc,
+  st.c_ocean_up_gtc,
+  st.c_ocean_deep_gtc,
+  emissions_gtc_yr,
+  dt_yr
+  )
+  let next_atm = c_next[0]
+  let next_up = c_next[1]
+  let next_deep = c_next[2]
+  let ppm = carbon_ppm_from_gtc(next_atm)
+  let forcing = co2_radiative_forcing(ppm, p)
+
+  // Midpoint (symplectic-style time-centered) 2-layer energy balance update.
+  let alb0 = ice_albedo(st.t_surface_k, p)
+  let alb_ref = ice_albedo(p.t_ref_k, p)
+  let asr_anom0 = (p.solar_const_wm2 / 4.0) * (alb_ref - alb0)
+  let olr_anom0 = p.lambda_planck_wm2k * (st.t_surface_k - p.t_ref_k)
+  let deep_flux0 = p.gamma_exchange_wm2k * (st.t_surface_k - st.t_deep_k)
+  let net_toa0 = forcing + asr_anom0 - olr_anom0
+
+  let t_s_mid = st.t_surface_k + 0.5 * dt_yr * (net_toa0 - deep_flux0) / p.c_surface_j_m2k
+  let t_d_mid = st.t_deep_k + 0.5 * dt_yr * deep_flux0 / p.c_deep_j_m2k
+
+  let alb_mid = ice_albedo(t_s_mid, p)
+  let asr_anom_mid = (p.solar_const_wm2 / 4.0) * (alb_ref - alb_mid)
+  let olr_anom_mid = p.lambda_planck_wm2k * (t_s_mid - p.t_ref_k)
+  let deep_flux_mid = p.gamma_exchange_wm2k * (t_s_mid - t_d_mid)
+  let net_toa_mid = forcing + asr_anom_mid - olr_anom_mid
+
+  let t_s_next = clamp_f(st.t_surface_k + dt_yr * (net_toa_mid - deep_flux_mid) / p.c_surface_j_m2k, 150.0, 450.0)
+  let t_d_next = clamp_f(st.t_deep_k + dt_yr * deep_flux_mid / p.c_deep_j_m2k, 200.0, 400.0)
+
+  let next_cum_flux = st.cumulative_net_flux_j + dt_yr * net_toa_mid
+  let total_energy_now = p.c_surface_j_m2k * t_s_next + p.c_deep_j_m2k * t_d_next
+  let expected_energy = st.initial_energy_j + next_cum_flux
+  let drift_rel = abs_f(total_energy_now - expected_energy) / (abs_f(st.initial_energy_j) + 1.0)
+
+  let next_state = ClimateState {
+    year: st.year + dt_yr,
+    t_surface_k: t_s_next,
+    t_deep_k: t_d_next,
+    c_atm_gtc: next_atm,
+    c_ocean_up_gtc: next_up,
+    c_ocean_deep_gtc: next_deep,
+    cumulative_net_flux_j: next_cum_flux,
+    initial_energy_j: st.initial_energy_j,
+  }
+
+  return ClimateStepReport {
+    cstate: next_state,
+    albedo: alb_mid,
+    forcing_wm2: forcing,
+    net_toa_wm2: net_toa_mid,
+    energy_drift_rel: drift_rel,
+  }
+}
+
+pub fn run_climate_trajectory(
+st: ClimateState,
+p: ClimateParams,
+emissions_gtc_yr: Float,
+dt_yr: Float,
+steps: Int
+) : ClimateStepReport {
+  let rep = step_climate_box(st, p, emissions_gtc_yr, dt_yr)
+  let k = 1
+  while k < steps {
+    let rep = step_climate_box(rep.cstate, p, emissions_gtc_yr, dt_yr)
+    let k = k + 1
+  }
+  return rep
+}

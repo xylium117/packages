@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/diff-myers"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Myers, Patience, and Histogram sequence diff engines with hunk generation, 3-way merge, conflict markers, and reversible patch apply."
+license = "MIT OR Apache-2.0"
+keywords = ["diff", "myers", "patience", "histogram", "patch", "three-way-merge", "hunk"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: DiffTick(t) >= 0"
+NonNegativeHunks = "forall t: HunkCount(t) >= 0"
+NonNegativeConflicts = "forall t: ConflictCount(t) >= 0"
+ReversibleValid = "forall t: PatchReversible(t) == 1"

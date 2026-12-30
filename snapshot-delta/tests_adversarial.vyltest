@@ -1,0 +1,28 @@
+use src::lib
+
+test pruned_negative_snapshot_and_delta_bytes {
+  append_patch(-1, 10)
+  assert LatestSnapshotId(1) == 0
+  append_patch(1, -5)
+  assert TotalDeltaBytes(2) == 0
+}
+
+test adversarial_corrupted_patch_chain_rejected {
+  let s0 = make_snapshot(0, [make_virtual_file("/a.bin", [1, 2, 3, 4])])
+  let s1 = make_snapshot(1, [make_virtual_file("/a.bin", [1, 2, 9, 4])])
+  let p1 = diff_snapshots(1, "bad_prev_hash", s0, s1, 2)
+  let chain = PatchChain { base_snapshot: s0, patches: [p1] }
+  assert materialize_chain(chain).is_none()
+}
+
+test adversarial_oob_copy_and_snapshot_mismatch {
+  let base = [1, 2, 3]
+  let bad_ops = [DeltaOp::Copy(1, 10)]
+  assert apply_byte_delta(base, bad_ops).is_none()
+
+  let s0 = make_snapshot(0, [make_virtual_file("/a.bin", [1, 2])])
+  let s1 = make_snapshot(1, [make_virtual_file("/a.bin", [3, 4])])
+  let p1 = diff_snapshots(1, s0.tree_checksum, s0, s1, 1)
+  let wrong_base = make_snapshot(5, [make_virtual_file("/a.bin", [1, 2])])
+  assert apply_patch(wrong_base, p1).is_none()
+}

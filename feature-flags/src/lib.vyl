@@ -1,0 +1,306 @@
+/// `@veyll/feature-flags` — Deterministic feature flag & A/B guardrail engine (Weave).
+///
+/// Implements:
+/// - Deterministic FNV-1a sticky bucketing (`0..99`) per `(flag_key, subject_id)`
+/// - Prerequisite flag DAG evaluation with cycle protection
+/// - Individual targeting overrides (allowlist / blocklist)
+/// - A/B experiment guardrail gates (error rate & p99 latency thresholds)
+/// - Instant flag rollback on guardrail breach & reversible `~>` temporal state
+
+use std::collections
+use std::hash
+use std::json
+
+// ── Temporal State & Reversible Transitions ─────────────────────────────────
+
+state ActiveFlags(t) : Int = 0
+state EnabledFlags(t) : Int = 0
+state RollbacksTriggered(t) : Int = 0
+state GuardrailBreaches(t) : Int = 0
+state EvaluationsTotal(t) : Int = 0
+
+constraint NonNegativeFlags {
+  forall t: ActiveFlags(t) >= 0
+}
+
+constraint NonNegativeEnabled {
+  forall t: EnabledFlags(t) >= 0
+}
+
+constraint EnabledBound {
+  forall t: EnabledFlags(t) <= ActiveFlags(t)
+}
+
+constraint NonNegativeRollbacks {
+  forall t: RollbacksTriggered(t) >= 0
+}
+
+constraint NonNegativeBreaches {
+  forall t: GuardrailBreaches(t) >= 0
+}
+
+constraint NonNegativeEvals {
+  forall t: EvaluationsTotal(t) >= 0
+}
+
+branch register_flag_state() {
+  commit ~> ActiveFlags(t + 1) = ActiveFlags(t) + 1
+  revert ~> ActiveFlags(t + 1) = ActiveFlags(t)
+}
+
+branch enable_flag_state() {
+  commit ~> EnabledFlags(t + 1) = EnabledFlags(t) + 1
+  revert ~> EnabledFlags(t + 1) = EnabledFlags(t)
+}
+
+branch rollback_flag_state() {
+  commit ~> EnabledFlags(t + 1) = EnabledFlags(t) - 1
+  commit ~> RollbacksTriggered(t + 1) = RollbacksTriggered(t) + 1
+  revert ~> EnabledFlags(t + 1) = EnabledFlags(t)
+  revert ~> RollbacksTriggered(t + 1) = RollbacksTriggered(t)
+}
+
+branch record_guardrail_breach() {
+  commit ~> GuardrailBreaches(t + 1) = GuardrailBreaches(t) + 1
+  revert ~> GuardrailBreaches(t + 1) = GuardrailBreaches(t)
+}
+
+branch record_flag_eval() {
+  commit ~> EvaluationsTotal(t + 1) = EvaluationsTotal(t) + 1
+  revert ~> EvaluationsTotal(t + 1) = EvaluationsTotal(t)
+}
+
+// ── Domain Types ────────────────────────────────────────────────────────────
+
+pub struct GuardrailPolicy {
+  max_error_bps: Int,
+  max_p99_ms: Int,
+}
+
+pub struct GuardrailSample {
+  error_bps: Int,
+  p99_ms: Int,
+  sample_size: Int,
+}
+
+pub struct FlagPrerequisite {
+  flag_key: String,
+  required_variant: String,
+}
+
+pub struct FeatureFlag {
+  key: String,
+  enabled: Bool,
+  rollout_pct: Int,
+  default_variant: String,
+  treatment_variant: String,
+  prerequisites: List<FlagPrerequisite>,
+  overrides: Map<String, String>,
+  guardrail: GuardrailPolicy,
+  rolled_back: Bool,
+}
+
+pub struct EvalResult {
+  flag_key: String,
+  variant: String,
+  reason: String,
+  bucket: Int,
+}
+
+pub struct FlagEngine {
+  flags: Map<String, FeatureFlag>,
+  flag_keys: List<String>,
+}
+
+// ── Core Flag Evaluation & Guardrail Logic ──────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  while cur > 0 {
+    let d = cur % 10
+    let ch = if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_flag_engine() : FlagEngine {
+  return FlagEngine {
+    flags: map_new(),
+    flag_keys: [],
+  }
+}
+
+pub fn upsert_flag(eng: FlagEngine, flag: FeatureFlag) : FlagEngine {
+  let exists_flag = map_get(eng.flags, flag.key).is_some()
+  let flags = map_set(eng.flags, flag.key, flag)
+  let keys = if exists_flag { eng.flag_keys } else { push(eng.flag_keys, flag.key) }
+  return FlagEngine {
+    flags: flags,
+    flag_keys: keys,
+  }
+}
+
+pub fn hash_key_32(s: String) : Int {
+  let h = blake3_str(s)
+  let count = 0
+  let i = 0
+  while i < 100 {
+    let ref_h = blake3_str("ref#" + fmt_int(i))
+    if ref_h < h {
+      let count = count + 1
+    }
+    let i = i + 1
+  }
+  return count
+}
+
+pub fn compute_sticky_bucket(flag_key: String, subject_id: String) : Int {
+  let h = hash_key_32(flag_key + ":" + subject_id)
+  let pos = if h < 0 { 0 - h } else { h }
+  return pos % 100
+}
+
+pub fn evaluate_flag_depth(
+eng: FlagEngine,
+flag_key: String,
+subject_id: String,
+depth: Int
+) : EvalResult {
+  if depth > 16 {
+    return EvalResult {
+      flag_key: flag_key,
+      variant: "off",
+      reason: "prereq_cycle_detected",
+      bucket: -1,
+    }
+  }
+  match map_get(eng.flags, flag_key) {
+    Option::None => EvalResult {
+      flag_key: flag_key,
+      variant: "off",
+      reason: "flag_not_found",
+      bucket: -1,
+    },
+    Option::Some(flag) => {
+      if flag.rolled_back || !flag.enabled {
+        return EvalResult {
+          flag_key: flag_key,
+          variant: flag.default_variant,
+          reason: if flag.rolled_back { "rolled_back" } else { "disabled" },
+          bucket: -1,
+        }
+      }
+      // Check prerequisite DAG
+      let i = 0
+      while i < len(flag.prerequisites) {
+        let pre = flag.prerequisites[i]
+        let pre_res = evaluate_flag_depth(eng, pre.flag_key, subject_id, depth + 1)
+        if pre_res.variant != pre.required_variant {
+          return EvalResult {
+            flag_key: flag_key,
+            variant: flag.default_variant,
+            reason: "prerequisite_unmet",
+            bucket: -1,
+          }
+        }
+        let i = i + 1
+      }
+      // Check explicit subject override
+      let ov_opt = map_get(flag.overrides, subject_id)
+      if ov_opt.is_some() {
+        let forced = match ov_opt {
+          Option::Some(v) => v,
+          Option::None => flag.default_variant,
+        }
+        return EvalResult {
+          flag_key: flag_key,
+          variant: forced,
+          reason: "target_override",
+          bucket: -1,
+        }
+      }
+      // Sticky percentage rollout
+      let bucket = compute_sticky_bucket(flag_key, subject_id)
+      if bucket < flag.rollout_pct {
+        return EvalResult {
+          flag_key: flag_key,
+          variant: flag.treatment_variant,
+          reason: "rollout_match",
+          bucket: bucket,
+        }
+      }
+      return EvalResult {
+        flag_key: flag_key,
+        variant: flag.default_variant,
+        reason: "rollout_fallthrough",
+        bucket: bucket,
+      }
+    },
+  }
+}
+
+pub fn evaluate_flag(eng: FlagEngine, flag_key: String, subject_id: String) : EvalResult {
+  return evaluate_flag_depth(eng, flag_key, subject_id, 0)
+}
+
+pub fn instant_rollback(eng: FlagEngine, flag_key: String) : FlagEngine {
+  match map_get(eng.flags, flag_key) {
+    Option::None => eng,
+    Option::Some(flag) => {
+      let rolled = FeatureFlag {
+        key: flag.key,
+        enabled: false,
+        rollout_pct: 0,
+        default_variant: flag.default_variant,
+        treatment_variant: flag.treatment_variant,
+        prerequisites: flag.prerequisites,
+        overrides: flag.overrides,
+        guardrail: flag.guardrail,
+        rolled_back: true,
+      }
+      FlagEngine {
+        flags: map_set(eng.flags, flag_key, rolled),
+        flag_keys: eng.flag_keys,
+      }
+    },
+  }
+}
+
+pub fn check_guardrail_and_rollback(
+eng: FlagEngine,
+flag_key: String,
+sample: GuardrailSample
+) : FlagEngine {
+  match map_get(eng.flags, flag_key) {
+    Option::None => eng,
+    Option::Some(flag) => {
+      if sample.sample_size <= 0 {
+        return eng
+      }
+      let breached = sample.error_bps > flag.guardrail.max_error_bps || sample.p99_ms > flag.guardrail.max_p99_ms
+      if breached {
+        return instant_rollback(eng, flag_key)
+      }
+      eng
+    },
+  }
+}

@@ -1,0 +1,108 @@
+/// Property-based, boundary & roundtrip tests (● VERIFIED) for `@veyll/varint-codec`.
+
+use src::lib
+
+fn check_zigzag_roundtrip(vals: List<Int>) : Bool {
+  for i in 0..vals.len() {
+    let v = vals[i]
+    let enc = zigzag_encode(v)
+    if enc < 0 {
+      return false
+    }
+    let dec = zigzag_decode(enc)
+    let ok = match dec {
+      Option::Some(d) => d == v,
+      Option::None => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}
+
+fn check_leb128_roundtrip(vals: List<Int>) : Bool {
+  for i in 0..vals.len() {
+    let v = vals[i]
+    let enc_opt = leb128_encode_u64(v)
+    let bs = match enc_opt { Option::Some(b) => b, Option::None => [] }
+    if bs.len() == 0 {
+      return false
+    }
+    let dec_opt = leb128_decode_u64(bs, 0)
+    let ok = match dec_opt {
+      Option::Some(d) => d.value == v && d.next_offset == bs.len(),
+      Option::None => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}
+
+test property_leb128_and_zigzag_roundtrip {
+  assert check_zigzag_roundtrip([0, 1, -1, 2, -2, 63, -64, 16384, -16384, 1000000, -1000000])
+  assert check_leb128_roundtrip([0, 1, 127, 128, 16383, 16384, 2097151, 268435455, 1000000000])
+
+  let s_bs = sleb128_encode(-42)
+  let s_dec = sleb128_decode(s_bs, 0)
+  assert match s_dec {
+    Option::Some(d) => d.value == -42 && d.next_offset == s_bs.len(),
+    Option::None => false,
+  }
+}
+
+test property_protobuf_wire_roundtrip {
+  let fields = [
+    ProtoField { field_num: 1, wire_type: 0, varint_val: 150, bytes_val: [] },
+    ProtoField { field_num: 2, wire_type: 2, varint_val: 0, bytes_val: [116, 101, 115, 116] },
+    ProtoField { field_num: 3, wire_type: 5, varint_val: 305419896, bytes_val: [] },
+  ]
+  let enc = match proto_encode_fields(fields) { Option::Some(b) => b, Option::None => [] }
+  assert enc.len() > 0
+
+  let dec = match proto_decode_fields(enc, default_bounds()) {
+    Option::Some(fs) => fs,
+    Option::None => [],
+  }
+  assert dec.len() == 3
+  assert dec[0].field_num == 1 && dec[0].varint_val == 150
+  assert dec[1].field_num == 2 && dec[1].bytes_val.len() == 4
+  assert dec[2].field_num == 3 && dec[2].varint_val == 305419896
+}
+
+test property_cbor_and_canonical_frame_roundtrip {
+  let nodes = [
+    CborNode { kind: 0, int_val: 42, bytes_val: [], children: [] },
+    CborNode { kind: 1, int_val: -100, bytes_val: [], children: [] },
+    CborNode { kind: 2, int_val: 0, bytes_val: [1, 2, 3], children: [] },
+    CborNode { kind: 4, int_val: 0, bytes_val: [], children: [0, 1, 2] },
+  ]
+  let doc = CborDoc { nodes: nodes, root: 3 }
+  let bounds = default_bounds()
+  let cbor_bs = match cbor_encode(doc, bounds) { Option::Some(b) => b, Option::None => [] }
+  assert cbor_bs.len() > 0
+
+  let dec_doc = match cbor_decode(cbor_bs, bounds) {
+    Option::Some(d) => d,
+    Option::None => CborDoc { nodes: [], root: -1 },
+  }
+  assert dec_doc.root == 3
+  assert dec_doc.nodes.len() == 4
+  assert dec_doc.nodes[0].int_val == 42
+  assert dec_doc.nodes[1].int_val == -100
+  assert dec_doc.nodes[2].bytes_val.len() == 3
+
+  let frame_bs = match canon_encode_frame(7, cbor_bs) { Option::Some(b) => b, Option::None => [] }
+  let frame = match canon_decode_frame(frame_bs, 1024) {
+    Option::Some(f) => f,
+    Option::None => CanonFrame { version: 0, tag: 0, payload: [], checksum: 0 },
+  }
+  assert frame.tag == 7
+  assert frame.payload.len() == cbor_bs.len()
+
+  record_codec_op(frame_bs.len(), 2)
+  assert BytesProcessed(1) == frame_bs.len()
+  assert NestingDepth(1) == 2
+}

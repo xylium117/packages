@@ -1,0 +1,178 @@
+/// `@veyll/retry-laws` — Formal Retry, Backoff & Idempotency Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal` and `std::hash`.
+/// Covers:
+/// - Idempotency-key gating for all retries
+/// - Max-attempt budgets
+/// - Exponential & decorrelated-jitter delay ceilings
+/// - Terminal error non-retry laws
+/// - Global retry-storm circuit caps
+
+use std::temporal
+use std::hash
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum ErrorClass {
+  Transient,
+  RateLimited,
+  TerminalClient,
+  TerminalAuth,
+  TerminalValidation,
+}
+
+pub struct RetryPolicy {
+  max_attempts: Int,
+  base_delay_ms: Int,
+  max_delay_ms: Int,
+  retry_storm_cap_pct: Int,
+  require_idempotency_key: Bool,
+}
+
+pub struct RetryRequest {
+  idempotency_key: String,
+  attempt: Int,
+  error_class: ErrorClass,
+  global_retry_rate_pct: Int,
+  delay_ms: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state AttemptCount(t) : Int = 0
+state MaxAttempts(t) : Int = 3
+state IsIdempotent(t) : Int = 1
+state IsTerminalError(t) : Int = 0
+state RetryIssued(t) : Int = 0
+state DelayMs(t) : Int = 0
+state MaxDelayCeilingMs(t) : Int = 30000
+state GlobalRetryRatePct(t) : Int = 0
+state RetryStormCapPct(t) : Int = 20
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Attempt count must remain within `[0, MaxAttempts]`.
+constraint MaxAttemptBudget {
+  forall t: AttemptCount(t) >= 0 && AttemptCount(t) <= MaxAttempts(t)
+}
+
+/// Retrying a non-idempotent operation is strictly forbidden.
+constraint IdempotencyGatedRetry {
+  forall t: !(RetryIssued(t) == 1 && IsIdempotent(t) == 0)
+}
+
+/// Terminal errors (4xx client/auth/validation) must never be retried.
+constraint TerminalErrorNonRetry {
+  forall t: !(RetryIssued(t) == 1 && IsTerminalError(t) == 1)
+}
+
+/// Backoff delay must stay within `[0, MaxDelayCeilingMs]`.
+constraint DelayCeilingEnforced {
+  forall t: DelayMs(t) >= 0 && DelayMs(t) <= MaxDelayCeilingMs(t)
+}
+
+/// Retries must be suppressed when global retry traffic exceeds `RetryStormCapPct`.
+constraint RetryStormCircuitCap {
+  forall t: !(RetryIssued(t) == 1 && GlobalRetryRatePct(t) > RetryStormCapPct(t))
+}
+
+// ── Pure Domain Validators & Backoff Calculators ───────────────────────────
+
+/// Return `true` if `ec` is a terminal (non-retryable) error class.
+pub fn is_terminal_error(ec: ErrorClass) : Bool {
+  return match ec {
+    ErrorClass::Transient => false,
+    ErrorClass::RateLimited => false,
+    ErrorClass::TerminalClient => true,
+    ErrorClass::TerminalAuth => true,
+    ErrorClass::TerminalValidation => true,
+  }
+}
+
+/// Compute deterministic BLAKE3 digest for an idempotency key.
+pub fn idempotency_key_hash(key: String) : String {
+  return blake3_str(key)
+}
+
+/// Validate idempotency key presence when `require_key` is enabled.
+pub fn idempotency_valid(key: String, require_key: Bool) : Bool {
+  if !require_key {
+    return true
+  }
+  return key.len() > 0 && blake3_str(key).len() > 0
+}
+
+/// Validate `RetryPolicy` bounds.
+pub fn retry_policy_valid(pol: RetryPolicy) : Bool {
+  if pol.max_attempts < 1 || pol.base_delay_ms <= 0 || pol.max_delay_ms < pol.base_delay_ms {
+    return false
+  }
+  return pol.retry_storm_cap_pct >= 0 && pol.retry_storm_cap_pct <= 100
+}
+
+/// Compute capped exponential backoff `min(max_delay_ms, base_ms * 2^attempt)`.
+pub fn exp_backoff_ceiling(base_ms: Int, attempt: Int, max_delay_ms: Int) : Int {
+  if base_ms <= 0 || max_delay_ms <= 0 {
+    return 0
+  }
+  let att = if attempt < 0 { 0 } else { attempt }
+  let capped_att = if att > 20 { 20 } else { att }
+  let delay = base_ms
+  for i in 0..capped_att {
+    let next_d = delay * 2
+    let delay = if next_d > max_delay_ms { max_delay_ms } else { next_d }
+  }
+  return if delay > max_delay_ms { max_delay_ms } else { delay }
+}
+
+/// Compute deterministic decorrelated jitter delay in `[base_ms, min(max_delay_ms, prev_delay_ms * 3)]`.
+pub fn decorrelated_jitter_delay(seed: Int, base_ms: Int, prev_delay_ms: Int, max_delay_ms: Int) : Int {
+  if base_ms <= 0 || max_delay_ms < base_ms {
+    return 0
+  }
+  let hi_raw = prev_delay_ms * 3
+  let hi = if hi_raw > max_delay_ms { max_delay_ms } else { hi_raw }
+  let clamped_hi = if hi <= base_ms { base_ms + 1 } else { hi + 1 }
+  let rng = rng_from_seed(seed)
+  let step = rng_next_range(rng, base_ms, clamped_hi)
+  let val = step[1]
+  return if val > max_delay_ms { max_delay_ms } else { val }
+}
+
+/// Return `true` if `req` is legally permitted to retry under `pol`.
+pub fn retry_permitted(req: RetryRequest, pol: RetryPolicy) : Bool {
+  if !retry_policy_valid(pol) {
+    return false
+  }
+  if !idempotency_valid(req.idempotency_key, pol.require_idempotency_key) {
+    return false
+  }
+  if is_terminal_error(req.error_class) {
+    return false
+  }
+  if req.attempt < 0 || req.attempt >= pol.max_attempts {
+    return false
+  }
+  if req.global_retry_rate_pct < 0 || req.global_retry_rate_pct > pol.retry_storm_cap_pct {
+    return false
+  }
+  return req.delay_ms >= 0 && req.delay_ms <= pol.max_delay_ms
+}
+
+/// Verify an attempt trace is monotonically non-decreasing and bounded by `max_attempts`.
+pub fn trace_attempts_monotonic(attempts: List<Int>, max_attempts: Int) : Bool {
+  let n = attempts.len()
+  if n == 0 {
+    return true
+  }
+  if !monotonic_inc(attempts) {
+    return false
+  }
+  return match window_max_int(attempts, 0, n) {
+    Option::Some(mx) => match window_min_int(attempts, 0, n) {
+      Option::Some(mn) => mn >= 0 && mx <= max_attempts,
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}

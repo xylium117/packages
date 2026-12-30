@@ -1,0 +1,49 @@
+/// Integration tests for `@veyll/key-rotation`.
+
+use src::lib
+
+test dual_decrypt_grace_window_and_expiry {
+  let k0 = kms_new(50)
+  let k1 = match kms_create_key(k0, "app-key", 10) {
+    Result::Ok(k) => k,
+    Result::Err(_) => k0,
+  }
+  let ep1 = match kms_encrypt_envelope(k1, "app-key", "hello-v1", 20) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k1, EnvelopeCiphertext { key_id: "", key_version: 0, wrapped_dek: "", ciphertext: "" }),
+  }
+  let k2 = ep1[0]
+  let env_v1 = ep1[1]
+  let rp = match kms_rotate_key(k2, "app-key", 30) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k2, 0),
+  }
+  let k3 = rp[0]
+  let new_ver = rp[1]
+  assert new_ver == 2
+
+  // Inside grace window (30 + 50 = 80): v1 still decrypts.
+  let dp1 = match kms_decrypt_envelope(k3, env_v1, 75) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k3, ""),
+  }
+  let k4 = dp1[0]
+  let pt1 = dp1[1]
+  assert pt1 == "hello-v1"
+
+  // New encryptions use v2.
+  let ep2 = match kms_encrypt_envelope(k4, "app-key", "hello-v2", 76) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k4, EnvelopeCiphertext { key_id: "", key_version: 0, wrapped_dek: "", ciphertext: "" }),
+  }
+  let k5 = ep2[0]
+  let env_v2 = ep2[1]
+  assert env_v2.key_version == 2
+
+  // After grace window expires (now_ts = 100 > 80), sweep marks v1 Expired.
+  let sw = kms_sweep_expired_grace(k5, 100)
+  let k6 = sw[0]
+  let expired = sw[1]
+  assert expired == 1
+  assert kms_invariants_hold(k6)
+}

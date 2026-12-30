@@ -1,0 +1,171 @@
+/// `@veyll/2pc-3pc-laws` — Formal 2PC & 3PC Atomic Commit Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::io`.
+
+use std::io
+
+// ── Domain Variants & Structures ───────────────────────────────────────────
+
+pub enum ThreePcPhase {
+  CanCommit,
+  PreCommit,
+  DoCommit,
+  Aborted,
+}
+
+pub enum Vote {
+  Yes,
+  No,
+  Timeout,
+}
+
+pub struct TwoPcCohort {
+  participants: Int,
+  yes_votes: Int,
+  no_votes: Int,
+  committed: Int,
+  aborted: Int,
+  wal_flushed: Bool,
+}
+
+pub struct ThreePcTx {
+  tx_id: Int,
+  phase: ThreePcPhase,
+  participants: Int,
+  yes_votes: Int,
+  precommit_acks: Int,
+  epoch: Int,
+  timed_out_in_precommit: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CommitCount(t) : Int = 3
+state AbortCount(t) : Int = 0
+state ParticipantCount(t) : Int = 3
+state DurableYesVotes(t) : Int = 3
+state DurableNoVotes(t) : Int = 0
+state PreCommitAcked(t) : Int = 3
+state CoordinatorEpoch(t) : Int = 1
+state PrevCoordinatorEpoch(t) : Int = 1
+state OrphanTxUnresolved(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Atomic commit: either all participants commit, all abort, or none have decided yet.
+constraint AllCommitOrAllAbort {
+  forall t: (CommitCount(t) == 0 && AbortCount(t) == ParticipantCount(t))
+  || (AbortCount(t) == 0 && CommitCount(t) == ParticipantCount(t))
+  || (CommitCount(t) == 0 && AbortCount(t) == 0)
+}
+
+/// Durable vote precondition: no commit without unanimous durable Yes votes and zero No votes.
+constraint DurableVotePrecondition {
+  forall t: CommitCount(t) == 0 || (DurableYesVotes(t) >= ParticipantCount(t) && DurableNoVotes(t) == 0)
+}
+
+/// 3PC safety: DoCommit requires all participants to have acknowledged PreCommit.
+constraint ThreePcPreCommitBeforeCommit {
+  forall t: CommitCount(t) == 0 || PreCommitAcked(t) >= ParticipantCount(t)
+}
+
+/// Coordinator failover epoch must be monotonically non-decreasing.
+constraint CoordinatorEpochMonotonic {
+  forall t: CoordinatorEpoch(t) >= PrevCoordinatorEpoch(t)
+}
+
+/// No orphan transactions may remain unresolved after recovery.
+constraint OrphanTxResolved {
+  forall t: OrphanTxUnresolved(t) == 0
+}
+
+// ── Pure Domain Calculators & Protocol Validators ──────────────────────────
+
+/// Validate 2PC cohort atomicity (all-commit, all-abort, or undecided).
+pub fn twopc_atomicity_valid(c: TwoPcCohort) : Bool {
+  if c.participants < 1 {
+    return false
+  }
+  let all_committed = c.committed == c.participants && c.aborted == 0
+  let all_aborted = c.aborted == c.participants && c.committed == 0
+  let undecided = c.committed == 0 && c.aborted == 0
+  return all_committed || all_aborted || undecided
+}
+
+/// Validate 2PC durable vote precondition: commit requires flushed WAL and unanimous Yes votes.
+pub fn twopc_durable_precondition_valid(c: TwoPcCohort) : Bool {
+  if c.committed == 0 {
+    return true
+  }
+  return c.wal_flushed && c.no_votes == 0 && c.yes_votes >= c.participants
+}
+
+/// Non-blocking 3PC timeout resolution: PreCommit with unanimous Yes commits; CanCommit aborts.
+pub fn threepc_nonblocking_timeout_decision(tx: ThreePcTx) : ThreePcPhase {
+  return match tx.phase {
+    ThreePcPhase::CanCommit => ThreePcPhase::Aborted,
+    ThreePcPhase::PreCommit => if tx.yes_votes >= tx.participants && tx.precommit_acks >= tx.participants {
+      ThreePcPhase::DoCommit
+    } else {
+      ThreePcPhase::Aborted
+    },
+    ThreePcPhase::DoCommit => ThreePcPhase::DoCommit,
+    ThreePcPhase::Aborted => ThreePcPhase::Aborted,
+  }
+}
+
+/// Valid 3PC state machine transitions.
+pub fn threepc_can_transition(from: ThreePcPhase, to: ThreePcPhase) : Bool {
+  return match from {
+    ThreePcPhase::CanCommit => match to {
+      ThreePcPhase::PreCommit => true,
+      ThreePcPhase::Aborted => true,
+      _ => false,
+    },
+    ThreePcPhase::PreCommit => match to {
+      ThreePcPhase::DoCommit => true,
+      ThreePcPhase::Aborted => true,
+      _ => false,
+    },
+    ThreePcPhase::DoCommit => match to {
+      ThreePcPhase::DoCommit => true,
+      _ => false,
+    },
+    ThreePcPhase::Aborted => match to {
+      ThreePcPhase::Aborted => true,
+      _ => false,
+    },
+  }
+}
+
+/// Verify coordinator failover safety: strictly higher epoch and durable WAL decision recorded.
+pub fn coordinator_failover_safe(
+old_epoch: Int,
+new_epoch: Int,
+wal_log: EffectLog,
+tx_channel: String,
+tick: Int
+) : Bool {
+  if new_epoch <= old_epoch {
+    return false
+  }
+  return match effect_replay_at(wal_log, tick, tx_channel) {
+    Option::Some(_) => true,
+    Option::None => false,
+  }
+}
+
+/// Presumed-abort orphan resolution: without a durable commit record, orphan tx must abort.
+pub fn orphan_resolution_valid(has_commit_record: Bool, decision: ThreePcPhase) : Bool {
+  if has_commit_record {
+    return match decision {
+      ThreePcPhase::DoCommit => true,
+      _ => false,
+    }
+  } else {
+    return match decision {
+      ThreePcPhase::Aborted => true,
+      _ => false,
+    }
+  }
+}

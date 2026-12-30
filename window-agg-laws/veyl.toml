@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/window-agg-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Tumbling, hopping, sliding, and session window axioms, watermark monotonicity, late-data dropping/side-output bounds, and exact pane completeness."
+license = "MIT OR Apache-2.0"
+keywords = ["streaming", "windows", "watermarks", "tumbling", "session", "late-data", "completeness"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+WatermarkMonotonic = "forall t: WatermarkTick(t) >= PrevWatermarkTick(t)"
+WindowBoundsOrdered = "forall t: WindowStartTick(t) < WindowEndTick(t)"
+AllowedLatenessNonNegative = "forall t: AllowedLatenessTicks(t) >= 0"
+LateDropBounded = "forall t: DroppedLateEvents(t) <= LateEventBudget(t)"
+SideOutputConserved = "forall t: MainOutputCount(t) + SideOutputCount(t) == TotalIngestedCount(t)"
+PaneCompletenessExact = "forall t: EmittedPaneEvents(t) == ExpectedPaneEvents(t)"
+SessionGapPositive = "forall t: SessionGapTicks(t) >= 1"
+HopSlidePositive = "forall t: HopSlideTicks(t) >= 1"
+TumblingDisjoint = "forall t: TumblingOverlapCount(t) == 0"
+FinalizedPaneImmutable = "forall t: MutatedClosedPane(t) == 0"

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/fairness-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Weak/strong fairness, bounded overtaking, proportional-share scheduling, max-min fairness, DRF multi-resource fairness, and starvation-freedom specs."
+license = "MIT OR Apache-2.0"
+keywords = ["fairness", "scheduling", "drf", "max-min", "starvation-freedom", "overtaking"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+WeakFairnessProgress = "forall t: ContinuouslyEnabledIdle(t) <= MaxIdleTicks(t)"
+StrongFairnessProgress = "forall t: InfinitelyEnabledStarved(t) == 0"
+BoundedOvertaking = "forall t: OvertakeCount(t) <= MaxOvertakes(t)"
+StarvationFreedom = "forall t: WaitTicks(t) <= StarvationLimit(t)"
+ProportionalShareBounded = "forall t: ShareLagUnits(t) <= MaxLagUnits(t)"
+MaxMinFairnessNonNegative = "forall t: MinAgentShare(t) >= 0"
+DrfDominantShareCap = "forall t: DominantShareBps(t) <= 10000"
+ResourceCapacityConserved = "forall t: AllocatedUnits(t) <= TotalCapacity(t)"
+NoNegativeWeight = "forall t: AgentWeight(t) >= 1"
+WorkConservingIdleZero = "forall t: UnallocatedWhileDemand(t) == 0"

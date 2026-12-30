@@ -1,0 +1,310 @@
+/// `@veyll/batch-coalescer` — Dual-Trigger Micro-Batcher with Adaptive Sizing & Flush Proofs (Strand).
+
+use std::temporal
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state PendingCount(t) : Int = 0
+state PendingBytes(t) : Int = 0
+state TargetCount(t) : Int = 4
+state NextBatchId(t) : Int = 0
+
+constraint NonNegativePending {
+  forall t: PendingCount(t) >= 0
+}
+
+constraint NonNegativeBytes {
+  forall t: PendingBytes(t) >= 0
+}
+
+constraint BoundedTargetCount {
+  forall t: TargetCount(t) >= 1
+}
+
+constraint MonotonicBatchId {
+  forall t: NextBatchId(t) >= 0
+}
+
+branch enqueue_item(item_bytes: Int) {
+  commit ~> PendingCount(t + 1) = PendingCount(t) + 1
+  commit ~> PendingBytes(t + 1) = PendingBytes(t) + item_bytes
+  revert ~> PendingCount(t + 1) = PendingCount(t)
+  revert ~> PendingBytes(t + 1) = PendingBytes(t)
+}
+
+branch flush_batch(flushed_count: Int, flushed_bytes: Int) {
+  commit ~> PendingCount(t + 1) = PendingCount(t) - flushed_count
+  commit ~> PendingBytes(t + 1) = PendingBytes(t) - flushed_bytes
+  commit ~> NextBatchId(t + 1) = NextBatchId(t) + 1
+  revert ~> PendingCount(t + 1) = PendingCount(t)
+  revert ~> PendingBytes(t + 1) = PendingBytes(t)
+  revert ~> NextBatchId(t + 1) = NextBatchId(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum FlushReason {
+  CountLimit,
+  ByteLimit,
+  TickDeadline,
+  ManualDrain,
+}
+
+pub enum BackpressureSignal {
+  Open,
+  SoftThrottle,
+  HardPause,
+}
+
+pub struct BatchItem {
+  seq_id: Int,
+  byte_size: Int,
+  enqueued_tick: Int,
+  payload: String,
+}
+
+pub struct FlushedBatch {
+  batch_id: Int,
+  items: List<BatchItem>,
+  total_bytes: Int,
+  reason: FlushReason,
+  flushed_tick: Int,
+  min_seq_id: Int,
+  max_seq_id: Int,
+}
+
+pub struct CoalescerConfig {
+  min_batch_count: Int,
+  max_batch_count: Int,
+  max_batch_bytes: Int,
+  deadline_ticks: Int,
+  soft_queue_limit: Int,
+  hard_queue_limit: Int,
+}
+
+pub struct BatchCoalescer {
+  config: CoalescerConfig,
+  pending: List<BatchItem>,
+  pending_bytes: Int,
+  batch_start_tick: Int,
+  next_batch_id: Int,
+  last_flushed_seq: Int,
+  current_target_count: Int,
+  backpressure: BackpressureSignal,
+  flushed_history: List<FlushedBatch>,
+}
+
+// ── Constructors & Adaptive Sizing ─────────────────────────────────────────
+
+pub fn new_coalescer_config(
+min_batch_count: Int,
+max_batch_count: Int,
+max_batch_bytes: Int,
+deadline_ticks: Int,
+soft_queue_limit: Int,
+hard_queue_limit: Int
+) : CoalescerConfig {
+  let safe_min = clamp_int(min_batch_count, 1, 10000)
+  let safe_max = clamp_int(max_batch_count, safe_min, 100000)
+  let safe_bytes = clamp_int(max_batch_bytes, 1, 1073741824)
+  let safe_deadline = clamp_int(deadline_ticks, 1, 1000000)
+  let safe_soft = clamp_int(soft_queue_limit, 1, 1000000)
+  let safe_hard = clamp_int(hard_queue_limit, safe_soft, 10000000)
+  return CoalescerConfig {
+    min_batch_count: safe_min,
+    max_batch_count: safe_max,
+    max_batch_bytes: safe_bytes,
+    deadline_ticks: safe_deadline,
+    soft_queue_limit: safe_soft,
+    hard_queue_limit: safe_hard,
+  }
+}
+
+pub fn new_coalescer(cfg: CoalescerConfig) : BatchCoalescer {
+  let init_target = clamp_int((cfg.min_batch_count + cfg.max_batch_count) / 2, cfg.min_batch_count, cfg.max_batch_count)
+  return BatchCoalescer {
+    config: cfg,
+    pending: [],
+    pending_bytes: 0,
+    batch_start_tick: 0,
+    next_batch_id: 0,
+    last_flushed_seq: -1,
+    current_target_count: init_target,
+    backpressure: BackpressureSignal::Open,
+    flushed_history: [],
+  }
+}
+
+pub fn compute_backpressure(pending_count: Int, cfg: CoalescerConfig) : BackpressureSignal {
+  if pending_count >= cfg.hard_queue_limit {
+    return BackpressureSignal::HardPause
+  }
+  if pending_count >= cfg.soft_queue_limit {
+    return BackpressureSignal::SoftThrottle
+  }
+  return BackpressureSignal::Open
+}
+
+fn adapt_target_count(current: Int, cfg: CoalescerConfig, reason: FlushReason) : Int {
+  let next = match reason {
+    FlushReason::CountLimit => current + 1,
+    FlushReason::ByteLimit => current + 1,
+    FlushReason::TickDeadline => if current > cfg.min_batch_count { current - 1 } else { current },
+    FlushReason::ManualDrain => current,
+  }
+  return clamp_int(next, cfg.min_batch_count, cfg.max_batch_count)
+}
+
+fn perform_flush(c: BatchCoalescer, reason: FlushReason, now_tick: Int) : (BatchCoalescer, Option<FlushedBatch>) {
+  let n = c.pending.len()
+  if n == 0 {
+    return (c, Option::None)
+  }
+  let min_seq = c.pending[0].seq_id
+  let max_seq = c.pending[n - 1].seq_id
+  let batch = FlushedBatch {
+    batch_id: c.next_batch_id,
+    items: c.pending,
+    total_bytes: c.pending_bytes,
+    reason: reason,
+    flushed_tick: now_tick,
+    min_seq_id: min_seq,
+    max_seq_id: max_seq,
+  }
+
+  let next_history = list_push(c.flushed_history, batch)
+  let next_target = adapt_target_count(c.current_target_count, c.config, reason)
+  let next_bp = compute_backpressure(0, c.config)
+
+  let next_c = BatchCoalescer {
+    config: c.config,
+    pending: [],
+    pending_bytes: 0,
+    batch_start_tick: now_tick,
+    next_batch_id: c.next_batch_id + 1,
+    last_flushed_seq: max_seq,
+    current_target_count: next_target,
+    backpressure: next_bp,
+    flushed_history: next_history,
+  }
+  return (next_c, Option::Some(batch))
+}
+
+// ── Enqueue, Tick Deadline & Flush Ordering Proof ──────────────────────────
+
+pub fn enqueue(
+c: BatchCoalescer,
+seq_id: Int,
+byte_size: Int,
+payload: String,
+now_tick: Int
+) : (BatchCoalescer, Option<FlushedBatch>, BackpressureSignal) {
+  let cur_len = c.pending.len()
+  if cur_len >= c.config.hard_queue_limit {
+    let paused = BatchCoalescer {
+      config: c.config,
+      pending: c.pending,
+      pending_bytes: c.pending_bytes,
+      batch_start_tick: c.batch_start_tick,
+      next_batch_id: c.next_batch_id,
+      last_flushed_seq: c.last_flushed_seq,
+      current_target_count: c.current_target_count,
+      backpressure: BackpressureSignal::HardPause,
+      flushed_history: c.flushed_history,
+    }
+    return (paused, Option::None, BackpressureSignal::HardPause)
+  }
+
+  let safe_bytes = byte_size
+  if safe_bytes < 0 {
+    let safe_bytes = 0
+  }
+
+  let start_tick = c.batch_start_tick
+  if cur_len == 0 {
+    let start_tick = now_tick
+  }
+
+  let item = BatchItem {
+    seq_id: seq_id,
+    byte_size: safe_bytes,
+    enqueued_tick: now_tick,
+    payload: payload,
+  }
+  let next_pending = list_push(c.pending, item)
+  let next_bytes = c.pending_bytes + safe_bytes
+  let next_len = cur_len + 1
+  let bp = compute_backpressure(next_len, c.config)
+
+  let updated = BatchCoalescer {
+    config: c.config,
+    pending: next_pending,
+    pending_bytes: next_bytes,
+    batch_start_tick: start_tick,
+    next_batch_id: c.next_batch_id,
+    last_flushed_seq: c.last_flushed_seq,
+    current_target_count: c.current_target_count,
+    backpressure: bp,
+    flushed_history: c.flushed_history,
+  }
+
+  if next_bytes >= c.config.max_batch_bytes {
+    let res = perform_flush(updated, FlushReason::ByteLimit, now_tick)
+    let flushed_c = res[0]
+    return (flushed_c, res[1], flushed_c.backpressure)
+  }
+  if next_len >= c.current_target_count {
+    let res = perform_flush(updated, FlushReason::CountLimit, now_tick)
+    let flushed_c = res[0]
+    return (flushed_c, res[1], flushed_c.backpressure)
+  }
+  if now_tick - start_tick >= c.config.deadline_ticks {
+    let res = perform_flush(updated, FlushReason::TickDeadline, now_tick)
+    let flushed_c = res[0]
+    return (flushed_c, res[1], flushed_c.backpressure)
+  }
+
+  return (updated, Option::None, bp)
+}
+
+pub fn tick(c: BatchCoalescer, now_tick: Int) : (BatchCoalescer, Option<FlushedBatch>) {
+  if c.pending.len() == 0 {
+    return (c, Option::None)
+  }
+  if now_tick - c.batch_start_tick >= c.config.deadline_ticks {
+    return perform_flush(c, FlushReason::TickDeadline, now_tick)
+  }
+  return (c, Option::None)
+}
+
+pub fn drain(c: BatchCoalescer, now_tick: Int) : (BatchCoalescer, Option<FlushedBatch>) {
+  return perform_flush(c, FlushReason::ManualDrain, now_tick)
+}
+
+pub fn verify_flush_ordering(history: List<FlushedBatch>) : Bool {
+  let n = history.len()
+  let prev_max_seq = -1
+  for b in 0..n {
+    let batch = history[b]
+    if batch.batch_id != b {
+      return false
+    }
+    let m = batch.items.len()
+    if m == 0 || batch.min_seq_id > batch.max_seq_id {
+      return false
+    }
+    if b > 0 {
+      if batch.min_seq_id <= prev_max_seq {
+        return false
+      }
+    }
+    for i in 1..m {
+      if batch.items[i].seq_id <= batch.items[i - 1].seq_id {
+        return false
+      }
+    }
+    let prev_max_seq = batch.max_seq_id
+  }
+  return true
+}

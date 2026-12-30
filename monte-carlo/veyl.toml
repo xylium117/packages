@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/monte-carlo"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Variance-reduced reproducible Monte Carlo simulation framework: antithetic variates, control variates, Latin hypercube sampling, Sobol QMC, and Metropolis-Hastings MCMC."
+license = "MIT OR Apache-2.0"
+keywords = ["monte-carlo", "variance-reduction", "sobol", "qmc", "latin-hypercube", "mcmc", "simulation"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NonNegativeSamples = "forall t: SamplesDrawn(t) >= 0"
+PositiveSeed = "forall t: RngSeedState(t) >= 1"
+VarianceNonNegative = "forall t: VarianceEstimateMicro(t) >= 0"
+AcceptanceCountBounded = "forall t: McmcAccepted(t) <= McmcProposals(t)"
+NonNegativeProposals = "forall t: McmcProposals(t) >= 0"

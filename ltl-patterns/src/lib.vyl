@@ -1,0 +1,430 @@
+/// `@veyll/ltl-patterns` — Formal LTL/MTL/CTL Specification & Dwyer Pattern Library.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal`.
+/// Covers:
+/// - Linear Temporal Logic (LTL): Always, Eventually, Until, Weak Until, Release
+/// - Metric Temporal Logic (MTL): Bounded-horizon Eventually, Bounded Until, Bounded LeadsTo
+/// - Dwyer Property Specification Patterns across Global, Before, After, Between, and After-Until scopes
+/// - Computation Tree Logic (CTL) branching-time path-set evaluators (AG, AF, EF, EG)
+/// - Minimal counterexample prefix/lasso templates
+
+use std::temporal
+
+// ── Temporal Logic & Dwyer Taxonomy ───────────────────────────────────────
+
+pub enum DwyerScope {
+  Global,
+  BeforeR,
+  AfterQ,
+  BetweenQAndR,
+  AfterQUntilR,
+}
+
+pub enum DwyerPattern {
+  Absence,
+  Universality,
+  Existence,
+  BoundedExistence,
+  Precedence,
+  Response,
+  ChainPrecedence,
+  ChainResponse,
+}
+
+pub enum TemporalOperator {
+  Always,
+  Eventually,
+  Next,
+  Until,
+  WeakUntil,
+  Release,
+  LeadsTo,
+  BoundedEventually,
+  BoundedUntil,
+}
+
+pub enum CtlQuantifier {
+  AG,
+  AF,
+  EG,
+  EF,
+  AX,
+  EX,
+  AU,
+  EU,
+}
+
+pub struct DwyerSpec {
+  scope: DwyerScope,
+  pattern: DwyerPattern,
+  bound: Int,
+}
+
+pub struct CounterexampleWitness {
+  prefix_len: Int,
+  lasso_start: Int,
+  lasso_len: Int,
+  violates_safety: Bool,
+  violates_liveness: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state SafetyHolds(t) : Int = 1
+state PendingTicks(t) : Int = 0
+state MaxResponseTicks(t) : Int = 5
+state UntilViolated(t) : Int = 0
+state ReleaseViolated(t) : Int = 0
+state LeadsToOverdue(t) : Int = 0
+state ForbiddenInScope(t) : Int = 0
+state EffectWithoutCause(t) : Int = 0
+state UnreachableRecovery(t) : Int = 0
+state CounterexampleDepth(t) : Int = 0
+state ProgressCounter(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Safety invariant (`G p`): bad state never occurs at any tick.
+constraint SafetyInvariant {
+  forall t: SafetyHolds(t) == 1
+}
+
+/// Bounded liveness: pending obligation age never exceeds its response deadline.
+constraint BoundedLiveness {
+  forall t: PendingTicks(t) <= MaxResponseTicks(t)
+}
+
+/// Strong/bounded Until (`p U_[0,k] q`) violation flag remains cleared.
+constraint BoundedUntilHolds {
+  forall t: UntilViolated(t) == 0
+}
+
+/// Release (`p R q`) invariant violation flag remains cleared.
+constraint ReleaseInvariant {
+  forall t: ReleaseViolated(t) == 0
+}
+
+/// LeadsTo (`p ~>_[0,k] q`) deadline-overdue flag remains cleared.
+constraint LeadsToDeadline {
+  forall t: LeadsToOverdue(t) == 0
+}
+
+/// Dwyer Absence pattern within active scope: forbidden event count is zero.
+constraint DwyerAbsenceScope {
+  forall t: ForbiddenInScope(t) == 0
+}
+
+/// Dwyer Precedence pattern: no effect occurs before its enabling cause.
+constraint DwyerPrecedenceOrder {
+  forall t: EffectWithoutCause(t) == 0
+}
+
+/// CTL branching invariant (`AG EF recovery`): recovery remains reachable.
+constraint CtlBranchingInvariant {
+  forall t: UnreachableRecovery(t) == 0
+}
+
+/// Minimal counterexample witness depth is non-negative.
+constraint MinimalCounterexampleBounded {
+  forall t: CounterexampleDepth(t) >= 0
+}
+
+/// Progress counter never regresses below zero.
+constraint MonotonicProgressTick {
+  forall t: ProgressCounter(t) >= 0
+}
+
+// ── Pure LTL / MTL Evaluators ──────────────────────────────────────────────
+
+/// LTL Always (`G p`): `p[i]` is `true` at every tick in `0..n`.
+pub fn ltl_always(p: List<Bool>) : Bool {
+  let n = p.len()
+  let ok = true
+  for i in 0..n {
+    if !p[i] {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// LTL Eventually (`F p`): `p[i]` is `true` at least once in `0..n`.
+pub fn ltl_eventually(p: List<Bool>) : Bool {
+  let n = p.len()
+  let found = false
+  for i in 0..n {
+    if p[i] {
+      let found = true
+    }
+  }
+  return found
+}
+
+/// LTL Strong Until (`p U q`): exists `k` with `q[k]` and `p[j]` for all `0 <= j < k`.
+pub fn ltl_until(p: List<Bool>, q: List<Bool>) : Bool {
+  let n = p.len()
+  if n == 0 || n != q.len() {
+    return false
+  }
+  let satisfied = false
+  let p_prefix = true
+  for i in 0..n {
+    if !satisfied {
+      if q[i] && p_prefix {
+        let satisfied = true
+      } else {
+        if !p[i] {
+          let p_prefix = false
+        }
+      }
+    }
+  }
+  return satisfied
+}
+
+/// LTL Weak Until (`p W q`): `(p U q) || G p`.
+pub fn ltl_weak_until(p: List<Bool>, q: List<Bool>) : Bool {
+  if p.len() != q.len() || p.len() == 0 {
+    return false
+  }
+  return ltl_until(p, q) || ltl_always(p)
+}
+
+/// LTL Release (`p R q`): `q` holds up to and including the first tick where `p` holds, or `G q`.
+pub fn ltl_release(p: List<Bool>, q: List<Bool>) : Bool {
+  let n = p.len()
+  if n == 0 || n != q.len() {
+    return false
+  }
+  let released = false
+  let ok = true
+  for i in 0..n {
+    if !released {
+      if !q[i] {
+        let ok = false
+      }
+      if p[i] {
+        let released = true
+      }
+    }
+  }
+  return ok
+}
+
+/// MTL Bounded Eventually (`F_[0, horizon] p` from `start`).
+pub fn mtl_bounded_eventually(p: List<Bool>, start: Int, horizon: Int) : Bool {
+  let n = p.len()
+  if start < 0 || start >= n || horizon < 0 {
+    return false
+  }
+  let end = min(n - 1, start + horizon)
+  let found = false
+  for i in start..(end + 1) {
+    if p[i] {
+      let found = true
+    }
+  }
+  return found
+}
+
+/// MTL Bounded Until (`p U_[0, horizon] q` from `start`).
+pub fn mtl_bounded_until(p: List<Bool>, q: List<Bool>, start: Int, horizon: Int) : Bool {
+  let n = p.len()
+  if start < 0 || start >= n || horizon < 0 || n != q.len() {
+    return false
+  }
+  let end = min(n - 1, start + horizon)
+  let satisfied = false
+  let p_prefix = true
+  for i in start..(end + 1) {
+    if !satisfied {
+      if q[i] && p_prefix {
+        let satisfied = true
+      } else {
+        if !p[i] {
+          let p_prefix = false
+        }
+      }
+    }
+  }
+  return satisfied
+}
+
+/// Bounded LeadsTo (`trigger ~>_[0, max_delay] response`): every `trigger[i]` is followed by `response` within `max_delay` ticks.
+pub fn ltl_leads_to_bounded(trigger: List<Bool>, response: List<Bool>, max_delay: Int) : Bool {
+  let n = trigger.len()
+  if n == 0 || n != response.len() || max_delay < 0 {
+    return false
+  }
+  let ok = true
+  for i in 0..n {
+    if trigger[i] {
+      if !mtl_bounded_eventually(response, i, max_delay) {
+        let ok = false
+      }
+    }
+  }
+  return ok
+}
+
+// ── Dwyer Property Specification Patterns ──────────────────────────────────
+
+/// Dwyer Absence (`G !p`): forbidden predicate never holds globally.
+pub fn dwyer_absence_global(forbidden: List<Bool>) : Bool {
+  let n = forbidden.len()
+  let ok = true
+  for i in 0..n {
+    if forbidden[i] {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Dwyer Absence Between `Q` and `R`: `forbidden` never holds inside `[q_tick, r_tick)`.
+pub fn dwyer_absence_between(forbidden: List<Bool>, q: List<Bool>, r: List<Bool>) : Bool {
+  let n = forbidden.len()
+  if n != q.len() || n != r.len() {
+    return false
+  }
+  let in_scope = false
+  let ok = true
+  for i in 0..n {
+    if q[i] && !r[i] {
+      let in_scope = true
+    } else {
+      if r[i] {
+        let in_scope = false
+      }
+    }
+    if in_scope && forbidden[i] {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Dwyer Universality After `Q`: once `q` holds, `inv` holds for all remaining ticks.
+pub fn dwyer_universality_after(inv: List<Bool>, q: List<Bool>) : Bool {
+  let n = inv.len()
+  if n != q.len() {
+    return false
+  }
+  let active = false
+  let ok = true
+  for i in 0..n {
+    if q[i] {
+      let active = true
+    }
+    if active && !inv[i] {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Dwyer Precedence Global (`cause` precedes `effect`): `effect` cannot occur before `cause` has occurred.
+pub fn dwyer_precedence_global(cause: List<Bool>, effect: List<Bool>) : Bool {
+  let n = cause.len()
+  if n != effect.len() {
+    return false
+  }
+  let cause_seen = false
+  let ok = true
+  for i in 0..n {
+    if cause[i] {
+      let cause_seen = true
+    }
+    if effect[i] && !cause_seen {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Dwyer Bounded Existence Global: `event` occurs at most `max_occurrences` times.
+pub fn dwyer_bounded_existence_global(event: List<Bool>, max_occurrences: Int) : Bool {
+  if max_occurrences < 0 {
+    return false
+  }
+  let n = event.len()
+  let count = 0
+  for i in 0..n {
+    if event[i] {
+      let count = count + 1
+    }
+  }
+  return count <= max_occurrences
+}
+
+// ── CTL Branching-Time & Counterexample Evaluators ─────────────────────────
+
+/// CTL `AG p`: `p` holds on every state of every branch trace.
+pub fn ctl_ag_holds(branch_traces: List<List<Bool>>) : Bool {
+  let m = branch_traces.len()
+  if m == 0 {
+    return false
+  }
+  let ok = true
+  for b in 0..m {
+    if !ltl_always(branch_traces[b]) {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// CTL `EF p`: `p` is eventually true on at least one branch trace.
+pub fn ctl_ef_reachable(branch_traces: List<List<Bool>>) : Bool {
+  let m = branch_traces.len()
+  if m == 0 {
+    return false
+  }
+  let found = false
+  for b in 0..m {
+    if ltl_eventually(branch_traces[b]) {
+      let found = true
+    }
+  }
+  return found
+}
+
+/// CTL `AF p`: `p` is eventually true on every branch trace.
+pub fn ctl_af_inevitable(branch_traces: List<List<Bool>>) : Bool {
+  let m = branch_traces.len()
+  if m == 0 {
+    return false
+  }
+  let ok = true
+  for b in 0..m {
+    if !ltl_eventually(branch_traces[b]) {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate a minimal counterexample witness (finite safety prefix or infinite lasso for liveness).
+pub fn counterexample_is_minimal_lasso(w: CounterexampleWitness) : Bool {
+  if w.prefix_len < 0 || w.lasso_start < 0 || w.lasso_len < 0 {
+    return false
+  }
+  if w.violates_safety && w.violates_liveness {
+    return false
+  }
+  if w.violates_safety {
+    return w.prefix_len >= 1 && w.lasso_len == 0
+  }
+  if w.violates_liveness {
+    return w.lasso_len >= 1 && w.lasso_start <= w.prefix_len
+  }
+  return false
+}
+
+/// Verify monotonic progress and bounded step delta on integer state trajectories via `std::temporal`.
+pub fn trajectory_progress_valid(xs: List<Int>, max_step: Int, stable_tail: Int) : Bool {
+  if max_step < 0 || stable_tail < 1 {
+    return false
+  }
+  return monotonic_inc(xs) && bounded_delta(xs, max_step) && stable_for(xs, stable_tail)
+}

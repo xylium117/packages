@@ -1,0 +1,39 @@
+/// Adversarial & Clock-Skew Suite (✕ PRUNED) for `@veyll/uuid-det`.
+
+use src::lib
+
+test pruned_negative_timestamp_or_seq {
+  // Negative timestamp violates NonNegativeTimestamp -> commit pruned
+  issue_id(-10, 0)
+  assert LastTimestampMs(1) == 0
+  assert GeneratedCount(1) == 0
+
+  // Negative sequence violates ValidSeq -> commit pruned
+  issue_id(100, -1)
+  assert MonotonicSeq(2) == 0
+}
+
+test adversarial_clock_regression_and_invalid_inputs {
+  // Out-of-range node_id rejected
+  assert idgen_new(1, -1).is_none()
+  assert idgen_new(1, 1024).is_none()
+
+  let st = match idgen_new(7, 3) { Option::Some(s) => s, Option::None => IdGenState { seed: 0, counter: 0, last_ms: 0, seq: 0, node_id: 0 } }
+  let r1 = match next_uuid_v7(st, 5000) { Option::Some(r) => r, Option::None => IdResult { id: "", gen_state: st } }
+  // Clock regresses to 4000ms: must clamp to 5000ms and stay strictly greater
+  let r2 = match next_uuid_v7(r1.gen_state, 4000) { Option::Some(r) => r, Option::None => IdResult { id: "", gen_state: st } }
+  assert r2.gen_state.last_ms == 5000
+  assert r2.id > r1.id
+
+  // Negative timestamps rejected
+  assert next_uuid_v7(st, -1).is_none()
+  assert next_ulid(st, -1).is_none()
+  assert next_snowflake(st, 900, 1000).is_none()
+  assert snowflake_decode(-1, 0).is_none()
+
+  // Invalid UUID / ULID strings rejected
+  assert !uuid_is_valid("not-a-uuid")
+  assert uuid_parse_version("00000000-0000-9000-8000-000000000000").is_none()
+  assert !ulid_is_valid("01ARZ3NDEKTSV4RRFFQ69G5FA") // 25 chars
+  assert !ulid_is_valid("01ARZ3NDEKTSV4RRFFQ69G5FAI") // 'I' forbidden in Crockford Base32
+}

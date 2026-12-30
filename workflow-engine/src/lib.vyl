@@ -1,0 +1,489 @@
+/// `@veyll/workflow-engine` — Durable execution & saga orchestrator (Weave).
+///
+/// Implements:
+/// - Forward saga step execution with idempotency keys
+/// - Reverse compensation graph execution on failure
+/// - Durable timers and external workflow signals
+/// - Safe workflow versioning (`get_version` / `VersionPatch`)
+/// - Deterministic event-sourced replay & reversible `~>` temporal state
+
+use std::collections
+use std::io
+use std::state_machine
+use std::time
+
+// ── Temporal State & Reversible Transitions ─────────────────────────────────
+
+state WorkflowPhase(t) : Int = 0
+state ExecutedSteps(t) : Int = 0
+state CompensatedSteps(t) : Int = 0
+state ActiveTimers(t) : Int = 0
+state PendingSignals(t) : Int = 0
+state ReplayCursor(t) : Int = 0
+
+constraint ValidPhase {
+  forall t: WorkflowPhase(t) >= 0
+}
+
+constraint MaxPhase {
+  forall t: WorkflowPhase(t) <= 4
+}
+
+constraint NonNegativeExecuted {
+  forall t: ExecutedSteps(t) >= 0
+}
+
+constraint NonNegativeCompensated {
+  forall t: CompensatedSteps(t) >= 0
+}
+
+constraint CompensatedBound {
+  forall t: CompensatedSteps(t) <= ExecutedSteps(t)
+}
+
+constraint NonNegativeTimers {
+  forall t: ActiveTimers(t) >= 0
+}
+
+constraint NonNegativeSignals {
+  forall t: PendingSignals(t) >= 0
+}
+
+constraint NonNegativeCursor {
+  forall t: ReplayCursor(t) >= 0
+}
+
+branch start_workflow() {
+  commit ~> WorkflowPhase(t + 1) = 1
+  revert ~> WorkflowPhase(t + 1) = WorkflowPhase(t)
+}
+
+branch record_step_exec() {
+  commit ~> ExecutedSteps(t + 1) = ExecutedSteps(t) + 1
+  revert ~> ExecutedSteps(t + 1) = ExecutedSteps(t)
+}
+
+branch begin_compensation() {
+  commit ~> WorkflowPhase(t + 1) = 2
+  revert ~> WorkflowPhase(t + 1) = WorkflowPhase(t)
+}
+
+branch record_compensation() {
+  commit ~> CompensatedSteps(t + 1) = CompensatedSteps(t) + 1
+  revert ~> CompensatedSteps(t + 1) = CompensatedSteps(t)
+}
+
+branch complete_workflow() {
+  commit ~> WorkflowPhase(t + 1) = 3
+  revert ~> WorkflowPhase(t + 1) = WorkflowPhase(t)
+}
+
+branch fail_workflow() {
+  commit ~> WorkflowPhase(t + 1) = 4
+  revert ~> WorkflowPhase(t + 1) = WorkflowPhase(t)
+}
+
+branch arm_timer() {
+  commit ~> ActiveTimers(t + 1) = ActiveTimers(t) + 1
+  revert ~> ActiveTimers(t + 1) = ActiveTimers(t)
+}
+
+branch fire_timer() {
+  commit ~> ActiveTimers(t + 1) = ActiveTimers(t) - 1
+  revert ~> ActiveTimers(t + 1) = ActiveTimers(t)
+}
+
+branch enqueue_signal() {
+  commit ~> PendingSignals(t + 1) = PendingSignals(t) + 1
+  revert ~> PendingSignals(t + 1) = PendingSignals(t)
+}
+
+branch consume_signal() {
+  commit ~> PendingSignals(t + 1) = PendingSignals(t) - 1
+  revert ~> PendingSignals(t + 1) = PendingSignals(t)
+}
+
+branch advance_replay() {
+  commit ~> ReplayCursor(t + 1) = ReplayCursor(t) + 1
+  revert ~> ReplayCursor(t + 1) = ReplayCursor(t)
+}
+
+// ── Domain Types ────────────────────────────────────────────────────────────
+
+pub struct HistoryEvent {
+  seq: Int,
+  kind: String,
+  step_id: String,
+  payload: String,
+  timestamp_ms: Int,
+}
+
+pub struct SagaStep {
+  id: String,
+  action_name: String,
+  compensate_name: String,
+  depends_on: List<String>,
+  status: String,
+}
+
+pub struct DurableTimer {
+  timer_id: String,
+  fire_at_ms: Int,
+  fired: Bool,
+}
+
+pub struct WorkflowSignal {
+  name: String,
+  payload: String,
+  received_ms: Int,
+  consumed: Bool,
+}
+
+pub struct VersionPatch {
+  change_id: String,
+  min_version: Int,
+  max_version: Int,
+  active_version: Int,
+}
+
+pub struct WorkflowInstance {
+  workflow_id: String,
+  phase: String,
+  steps: List<SagaStep>,
+  completed_ids: Map<String, Bool>,
+  compensation_stack: List<String>,
+  timers: List<DurableTimer>,
+  signals: List<WorkflowSignal>,
+  versions: Map<String, VersionPatch>,
+  history: List<HistoryEvent>,
+  next_seq: Int,
+}
+
+// ── Core Orchestrator Functions ─────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  while cur > 0 {
+    let d = cur % 10
+    let ch = if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_workflow(workflow_id: String) : WorkflowInstance {
+  return WorkflowInstance {
+    workflow_id: workflow_id,
+    phase: "running",
+    steps: [],
+    completed_ids: map_new(),
+    compensation_stack: [],
+    timers: [],
+    signals: [],
+    versions: map_new(),
+    history: [],
+    next_seq: 1,
+  }
+}
+
+pub fn add_saga_step(
+wf: WorkflowInstance,
+id: String,
+action_name: String,
+compensate_name: String,
+depends_on: List<String>
+) : WorkflowInstance {
+  let step = SagaStep {
+    id: id,
+    action_name: action_name,
+    compensate_name: compensate_name,
+    depends_on: depends_on,
+    status: "pending",
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: wf.phase,
+    steps: push(wf.steps, step),
+    completed_ids: wf.completed_ids,
+    compensation_stack: wf.compensation_stack,
+    timers: wf.timers,
+    signals: wf.signals,
+    versions: wf.versions,
+    history: wf.history,
+    next_seq: wf.next_seq,
+  }
+}
+
+pub fn step_deps_satisfied(wf: WorkflowInstance, deps: List<String>) : Bool {
+  let i = 0
+  while i < len(deps) {
+    let dep = deps[i]
+    let dep_ok = match map_get(wf.completed_ids, dep) {
+      Option::None => false,
+      Option::Some(done) => done,
+    }
+    if !dep_ok {
+      return false
+    }
+    let i = i + 1
+  }
+  return true
+}
+
+pub fn execute_next_step(wf: WorkflowInstance, now_ms: Int) : WorkflowInstance {
+  if wf.phase != "running" {
+    return wf
+  }
+  let idx = -1
+  let i = 0
+  while i < len(wf.steps) {
+    let s = wf.steps[i]
+    if s.status == "pending" {
+      if step_deps_satisfied(wf, s.depends_on) {
+        if idx < 0 {
+          let idx = i
+        }
+      }
+    }
+    let i = i + 1
+  }
+  if idx < 0 {
+    return wf
+  }
+  let target = wf.steps[idx]
+  let updated = SagaStep {
+    id: target.id,
+    action_name: target.action_name,
+    compensate_name: target.compensate_name,
+    depends_on: target.depends_on,
+    status: "executed",
+  }
+  let steps = list_set(wf.steps, idx, updated)
+  let completed = map_set(wf.completed_ids, target.id, true)
+  let comp_stack = push(wf.compensation_stack, target.id)
+  let ev = HistoryEvent {
+    seq: wf.next_seq,
+    kind: "StepExecuted",
+    step_id: target.id,
+    payload: target.action_name,
+    timestamp_ms: now_ms,
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: wf.phase,
+    steps: steps,
+    completed_ids: completed,
+    compensation_stack: comp_stack,
+    timers: wf.timers,
+    signals: wf.signals,
+    versions: wf.versions,
+    history: push(wf.history, ev),
+    next_seq: wf.next_seq + 1,
+  }
+}
+
+pub fn trigger_compensation(wf: WorkflowInstance, reason: String, now_ms: Int) : WorkflowInstance {
+  let history = wf.history
+  let seq = wf.next_seq
+  let steps = wf.steps
+  let i = len(wf.compensation_stack) - 1
+  while i >= 0 {
+    let sid = wf.compensation_stack[i]
+    let j = 0
+    while j < len(steps) {
+      let s = steps[j]
+      if s.id == sid {
+        let comp_step = SagaStep {
+          id: s.id,
+          action_name: s.action_name,
+          compensate_name: s.compensate_name,
+          depends_on: s.depends_on,
+          status: "compensated",
+        }
+        let steps = list_set(steps, j, comp_step)
+        let ev = HistoryEvent {
+          seq: seq,
+          kind: "StepCompensated",
+          step_id: s.id,
+          payload: s.compensate_name + ":" + reason,
+          timestamp_ms: now_ms,
+        }
+        let history = push(history, ev)
+        let seq = seq + 1
+      }
+      let j = j + 1
+    }
+    let i = i - 1
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: "compensated",
+    steps: steps,
+    completed_ids: wf.completed_ids,
+    compensation_stack: [],
+    timers: wf.timers,
+    signals: wf.signals,
+    versions: wf.versions,
+    history: history,
+    next_seq: seq,
+  }
+}
+
+pub fn register_timer(wf: WorkflowInstance, timer_id: String, fire_at_ms: Int, now_ms: Int) : WorkflowInstance {
+  let t = DurableTimer {
+    timer_id: timer_id,
+    fire_at_ms: fire_at_ms,
+    fired: false,
+  }
+  let ev = HistoryEvent {
+    seq: wf.next_seq,
+    kind: "TimerStarted",
+    step_id: timer_id,
+    payload: fmt_int(fire_at_ms),
+    timestamp_ms: now_ms,
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: wf.phase,
+    steps: wf.steps,
+    completed_ids: wf.completed_ids,
+    compensation_stack: wf.compensation_stack,
+    timers: push(wf.timers, t),
+    signals: wf.signals,
+    versions: wf.versions,
+    history: push(wf.history, ev),
+    next_seq: wf.next_seq + 1,
+  }
+}
+
+pub fn poll_due_timers(wf: WorkflowInstance, now_ms: Int) : WorkflowInstance {
+  let timers = wf.timers
+  let history = wf.history
+  let seq = wf.next_seq
+  let i = 0
+  while i < len(timers) {
+    let tm = timers[i]
+    if !tm.fired {
+      if tm.fire_at_ms <= now_ms {
+        let fired_tm = DurableTimer {
+          timer_id: tm.timer_id,
+          fire_at_ms: tm.fire_at_ms,
+          fired: true,
+        }
+        let timers = list_set(timers, i, fired_tm)
+        let ev = HistoryEvent {
+          seq: seq,
+          kind: "TimerFired",
+          step_id: tm.timer_id,
+          payload: "due",
+          timestamp_ms: now_ms,
+        }
+        let history = push(history, ev)
+        let seq = seq + 1
+      }
+    }
+    let i = i + 1
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: wf.phase,
+    steps: wf.steps,
+    completed_ids: wf.completed_ids,
+    compensation_stack: wf.compensation_stack,
+    timers: timers,
+    signals: wf.signals,
+    versions: wf.versions,
+    history: history,
+    next_seq: seq,
+  }
+}
+
+pub fn send_signal(wf: WorkflowInstance, name: String, payload: String, now_ms: Int) : WorkflowInstance {
+  let sig = WorkflowSignal {
+    name: name,
+    payload: payload,
+    received_ms: now_ms,
+    consumed: false,
+  }
+  let ev = HistoryEvent {
+    seq: wf.next_seq,
+    kind: "SignalReceived",
+    step_id: name,
+    payload: payload,
+    timestamp_ms: now_ms,
+  }
+  return WorkflowInstance {
+    workflow_id: wf.workflow_id,
+    phase: wf.phase,
+    steps: wf.steps,
+    completed_ids: wf.completed_ids,
+    compensation_stack: wf.compensation_stack,
+    timers: wf.timers,
+    signals: push(wf.signals, sig),
+    versions: wf.versions,
+    history: push(wf.history, ev),
+    next_seq: wf.next_seq + 1,
+  }
+}
+
+pub fn consume_signal_by_name(wf: WorkflowInstance, name: String) : Option<String> {
+  let i = 0
+  while i < len(wf.signals) {
+    let s = wf.signals[i]
+    if s.name == name {
+      if !s.consumed {
+        return Option::Some(s.payload)
+      }
+    }
+    let i = i + 1
+  }
+  return Option::None
+}
+
+pub fn apply_version_patch(
+wf: WorkflowInstance,
+change_id: String,
+min_v: Int,
+max_v: Int,
+now_ms: Int
+) : Int {
+  match map_get(wf.versions, change_id) {
+    Option::Some(v) => v.active_version,
+    Option::None => max_v,
+  }
+}
+
+pub fn replay_history_deterministic(events: List<HistoryEvent>) : Bool {
+  if len(events) == 0 {
+    return true
+  }
+  let expected_seq = 1
+  let i = 0
+  while i < len(events) {
+    let ev = events[i]
+    if ev.seq != expected_seq {
+      return false
+    }
+    let expected_seq = expected_seq + 1
+    let i = i + 1
+  }
+  return true
+}

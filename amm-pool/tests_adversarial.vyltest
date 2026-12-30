@@ -1,0 +1,15 @@
+use src::lib
+
+test adversarial_slippage_guard_reverts_swap {
+  let pool = amm_new("CP-SLIP", CurveType::ConstantProduct, 100000, 100000, 1, 30)
+  let pool = amm_swap_x_for_y(pool, 10000, 99999)
+  assert pool.reserve_x == 100000
+  assert pool.reserve_y == 100000
+}
+
+test adversarial_invalid_tick_bounds_rejected {
+  let pool = amm_new("TICK-ADV", CurveType::Concentrated, 100000, 100000, 1, 30)
+  let pool = amm_mint_tick_position(pool, "BAD1", "U1", 100, 100, 500)
+  let pool = amm_mint_tick_position(pool, "BAD2", "U1", -900000, 100, 500)
+  assert pool.positions.len() == 0
+}

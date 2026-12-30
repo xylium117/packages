@@ -1,0 +1,48 @@
+use src::lib
+
+pub fn run_demo() : Int {
+  let eng = new_abac_engine(["dept"])
+  let r_allow = AbacRule {
+    rule_id: "allow-eng-docs",
+    effect: "PERMIT",
+    priority: 10,
+    actions: ["read", "write"],
+    resource_types: ["design_doc"],
+    predicates: [
+    pred_str("subject", "dept", "eq", "engineering"),
+    pred_int("subject", "clearance", "gte_int", 2),
+    ],
+  }
+  let r_deny = AbacRule {
+    rule_id: "deny-untrusted-ip",
+    effect: "DENY",
+    priority: 100,
+    actions: ["*"],
+    resource_types: ["design_doc"],
+    predicates: [
+    pred_str("env", "network", "eq", "public"),
+    ],
+  }
+  let eng = add_rule(eng, r_allow)
+  let eng = add_rule(eng, r_deny)
+
+  let req = AbacRequest {
+    subject_id: "alice",
+    action: "read",
+    resource_id: "doc-42",
+    resource_type: "design_doc",
+    subject_str: map_set(map_new(), "dept", "engineering"),
+    subject_int: map_set(map_new(), "clearance", 3),
+    resource_str: map_new(),
+    resource_int: map_new(),
+    env_str: map_set(map_new(), "network", "corp_vpn"),
+    env_int: map_new(),
+  }
+  let resp = evaluate(eng, req, 1000)
+  let eng = resp.engine
+  return eng.audit_log.len()
+}
+
+test demo_abac_engine {
+  assert run_demo() == 1
+}

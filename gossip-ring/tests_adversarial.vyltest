@@ -1,0 +1,34 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/gossip-ring`.
+
+use src::lib
+
+test pruned_negative_peers_and_zero_fanout {
+  // prune_peer when EagerPeers == 0 violates NonNegativeEager -> pruned, revert survives
+  prune_peer()
+  assert EagerPeers(1) == 0
+  assert LazyPeers(1) == 0
+
+  // set_fanout(0) violates PositiveFanout -> pruned, revert survives
+  set_fanout(0)
+  assert Fanout(2) == 3
+}
+
+test adversarial_stale_version_and_self_peer_rejection {
+  let n0 = gossip_node_new("n1", 0)
+  // Fanout clamped to >= 1
+  assert n0.fanout == 1
+
+  // Adding self as eager peer is ignored
+  let n1 = plumtree_add_eager(n0, "n1")
+  assert strset_len(n1.eager_peers) == 0
+
+  // Stale version write is ignored
+  let n2 = gossip_put(n1, "k1", 100, 5)
+  let n3 = gossip_put(n2, "k1", 999, 3)
+  let val = match map_lookup(n3.entries, "k1") {
+    Option::Some(e) => e.val,
+    Option::None => 0,
+  }
+  assert val == 100
+  assert gossip_invariants_hold(n3)
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x25fac8e0e3d5581d1686f67532357cacbe0573b2f6997488d117ca043b9c886d",
+  "timeline_id": 3,
+  "tick": 0,
+  "key": "CoordinatorEpoch",
+  "value": {
+    "Int": 1
+  },
+  "root_hash": "0x080ff420a453280875c0dad78558c47191790045862afff114325d672194874a",
+  "proof": {
+    "key": "CoordinatorEpoch",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          148,
+          47,
+          161,
+          61,
+          89,
+          90,
+          50,
+          141,
+          55,
+          253,
+          62,
+          36,
+          188,
+          100,
+          230,
+          18,
+          246,
+          42,
+          170,
+          205,
+          165,
+          155,
+          10,
+          192,
+          23,
+          192,
+          134,
+          11,
+          198,
+          29,
+          220,
+          215
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x844180701630e206c1b3af21000ce1444fb479c0bb1a0fa20eccdd5aceec93b0"
+}

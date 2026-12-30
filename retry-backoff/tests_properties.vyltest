@@ -1,0 +1,86 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/retry-backoff`.
+
+use src::lib
+
+test property_exponential_and_fibonacci_curves {
+  let exp_cfg = BackoffConfig {
+    curve: BackoffCurve::Exponential,
+    jitter: JitterMode::None,
+    base_ms: 100,
+    max_ms: 1000,
+    max_attempts: 6,
+  }
+  assert raw_backoff_ms(exp_cfg, 0) == 100
+  assert raw_backoff_ms(exp_cfg, 1) == 200
+  assert raw_backoff_ms(exp_cfg, 2) == 400
+  assert raw_backoff_ms(exp_cfg, 3) == 800
+  assert raw_backoff_ms(exp_cfg, 4) == 1000
+
+  let fib_cfg = BackoffConfig {
+    curve: BackoffCurve::Fibonacci,
+    jitter: JitterMode::None,
+    base_ms: 50,
+    max_ms: 500,
+    max_attempts: 6,
+  }
+  assert raw_backoff_ms(fib_cfg, 0) == 50
+  assert raw_backoff_ms(fib_cfg, 1) == 50
+  assert raw_backoff_ms(fib_cfg, 2) == 100
+  assert raw_backoff_ms(fib_cfg, 3) == 150
+  assert raw_backoff_ms(fib_cfg, 4) == 250
+}
+
+fn all_within_bounds(xs: List<Int>, lo: Int, hi: Int) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] < lo || xs[i] > hi {
+      return false
+    }
+  }
+  return true
+}
+
+test property_seeded_jitter_determinism_and_hedging {
+  let cfg = BackoffConfig {
+    curve: BackoffCurve::Exponential,
+    jitter: JitterMode::Full,
+    base_ms: 50,
+    max_ms: 800,
+    max_attempts: 5,
+  }
+  let s1 = retry_schedule_preview(cfg, 9001, 5)
+  let s2 = retry_schedule_preview(cfg, 9001, 5)
+  assert s1.len() == 5
+  assert s1 == s2
+  assert all_within_bounds(s1, 0, 800)
+
+  let eq_cfg = BackoffConfig {
+    curve: BackoffCurve::Exponential,
+    jitter: JitterMode::Equal,
+    base_ms: 50,
+    max_ms: 800,
+    max_attempts: 4,
+  }
+  let s_eq = retry_schedule_preview(eq_cfg, 123, 4)
+  assert all_within_bounds(s_eq, 25, 800)
+
+  let dec_cfg = BackoffConfig {
+    curve: BackoffCurve::Exponential,
+    jitter: JitterMode::Decorrelated,
+    base_ms: 50,
+    max_ms: 800,
+    max_attempts: 4,
+  }
+  let s_dec = retry_schedule_preview(dec_cfg, 456, 4)
+  assert all_within_bounds(s_dec, 50, 800)
+}
+
+test witness_reversible_strand_branches {
+  record_attempt(2)
+  consume_budget(3)
+  refill_budget(1)
+  fire_hedge(1)
+  assert RetryAttempt(1) == 2
+  assert RetryBudgetTokens(3) == 8
+  assert HedgeCount(4) == 1
+}

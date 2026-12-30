@@ -1,0 +1,27 @@
+/// Adversarial tests for `@veyll/shard-manager`.
+
+use src::lib
+
+test rack_aware_placement_respects_single_rack_cap {
+  let c = new_shard_cluster(3, 1000)
+  // Two nodes in the SAME rack; only 1 replica can be placed on rack-1
+  let c = add_storage_node(c, StorageNode { node_id: "n1", rack_id: "rack-1", capacity_gb: 500, used_gb: 10, qps_load: 0 })
+  let c = add_storage_node(c, StorageNode { node_id: "n2", rack_id: "rack-1", capacity_gb: 500, used_gb: 10, qps_load: 0 })
+  let reps = plan_rack_aware_replicas(c, 0)
+  assert len(reps) == 1
+}
+
+test non_adjacent_shards_cannot_be_merged {
+  let c = new_shard_cluster(1, 1000)
+  let c = add_shard(c, ShardRange { shard_id: "a", start_key: 0, end_key: 10, qps: 10, size_gb: 1, replicas: [], hot_isolated: false })
+  let c = add_shard(c, ShardRange { shard_id: "b", start_key: 20, end_key: 30, qps: 10, size_gb: 1, replicas: [], hot_isolated: false })
+  let c = merge_adjacent_shards(c, "a", "b")
+  assert len(c.shards) == 2
+}
+
+test unit_width_shard_is_not_split_further {
+  let c = new_shard_cluster(1, 1000)
+  let c = add_shard(c, ShardRange { shard_id: "tiny", start_key: 5, end_key: 6, qps: 10, size_gb: 1, replicas: [], hot_isolated: false })
+  let c = split_shard(c, "tiny")
+  assert len(c.shards) == 1
+}

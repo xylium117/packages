@@ -1,0 +1,24 @@
+/// Runnable example for `@veyll/paxos-core`.
+
+use src::lib
+
+fn main() : Int {
+  let s0 = synod_slot_new(0)
+  let b1 = PaxosBallot { round: 1, proposer_id: 1 }
+  let p = synod_prepare(s0, b1)
+  assert p[1]
+  let a = synod_accept(p[0], b1, 42)
+  assert a[1]
+
+  let mp0 = multi_paxos_new(5, 1)
+  let mp1 = match multi_paxos_propose_slot(mp0, 0, 100, 3) {
+    Option::Some(m) => m,
+    Option::None => mp0
+  }
+  let mp2 = match reconfigure_epoch(mp1, 7, 2) {
+    Option::Some(m) => m,
+    Option::None => mp1
+  }
+  assert mp2.epoch == 2
+  return 0
+}

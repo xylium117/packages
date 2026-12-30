@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/consistent-hash"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Virtual-node, Rendezvous (HRW), Maglev, and Jump consistent hashing rings with rack-aware replication and minimal-movement rebalance plans."
+license = "MIT OR Apache-2.0"
+keywords = ["consistent-hashing", "vnode", "rendezvous", "hrw", "maglev", "jump-hash", "rack-aware"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeNodes = "forall t: NodeCount(t) >= 0"
+NonNegativeVnodes = "forall t: VnodeCount(t) >= 0"
+PositiveReplication = "forall t: ReplicationFactor(t) >= 1"
+NonNegativeMoved = "forall t: MovedKeys(t) >= 0"

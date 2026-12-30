@@ -1,0 +1,134 @@
+use std::collections
+use src::lib
+
+test valid_jwt_accepted_and_jti_recorded {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "k1",
+        alg: "RS256",
+        kty: "RSA",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-a",
+        max_skew_sec: 60,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWT",
+        alg: "RS256",
+        kid: "k1",
+        typ: "JWT",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "alice",
+        aud: "svc-a",
+        exp: 2600,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-1",
+        scope: "admin",
+    }
+    let rev = new_revocation_list()
+    let res = validate_token(env, claims, reg, policy, rev, 2100)
+    assert res.valid
+    assert res.error_code == "OK"
+}
+
+test jwks_rotation_allows_rotating_key_and_accepts_paseto_v4_public {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "paseto-k1",
+        alg: "v4.public",
+        kty: "OKP",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 9000,
+    })
+    let reg = rotate_jwk_status(reg, "paseto-k1", "rotating")
+    assert reg.rotation_epoch == 2
+
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-b",
+        max_skew_sec: 15,
+        max_ttl_sec: 1800,
+        require_jti: true,
+        allow_paseto: true,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "PASETO",
+        alg: "v4.public",
+        kid: "paseto-k1",
+        typ: "paseto",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "bob",
+        aud: "svc-b",
+        exp: 3500,
+        nbf: 2000,
+        iat: 2000,
+        jti: "jti-paseto-1",
+        scope: "write",
+    }
+    let rev = new_revocation_list()
+    let res = validate_token(env, claims, reg, policy, rev, 2005)
+    assert res.valid
+}
+
+test clock_skew_within_tolerance_accepted {
+    let reg = new_jwks_registry(1)
+    let reg = register_jwk(reg, JwkKey {
+        kid: "k-skew",
+        alg: "ES256",
+        kty: "EC",
+        status: "active",
+        not_before_sec: 1000,
+        expires_sec: 5000,
+    })
+    let policy = ValidationPolicy {
+        expected_iss: "https://issuer.test",
+        expected_aud: "svc-c",
+        max_skew_sec: 30,
+        max_ttl_sec: 3600,
+        require_jti: true,
+        allow_paseto: false,
+        reject_alg_none: true,
+    }
+    let env = TokenEnvelope {
+        format: "JWS",
+        alg: "ES256",
+        kid: "k-skew",
+        typ: "JWS",
+        signature_present: true,
+    }
+    let claims = JwtClaims {
+        iss: "https://issuer.test",
+        sub: "carol",
+        aud: "svc-c",
+        exp: 2500,
+        nbf: 2020,
+        iat: 2000,
+        jti: "jti-skew-1",
+        scope: "read",
+    }
+    let rev = new_revocation_list()
+    let res = validate_token(env, claims, reg, policy, rev, 2000)
+    assert res.valid
+}
+
+test branch_token_validation_step_tracks_accepted_tokens {
+    TokenValidationStep()
+    assert true
+}

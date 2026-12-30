@@ -1,0 +1,302 @@
+/// `@veyll/fairness-laws` — Formal Scheduling Fairness & Multi-Resource Allocation Laws.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal` and `std::decimal`.
+/// Covers:
+/// - Weak Fairness (Justice) and Strong Fairness (Compassion)
+/// - Bounded Overtaking and Starvation-Freedom
+/// - Proportional-Share (Weighted Fair Queueing) lag bounds
+/// - Max-Min Fairness (water-filling)
+/// - Dominant Resource Fairness (DRF) across heterogeneous multi-resource pools
+
+use std::temporal
+use std::decimal
+
+// ── Domain Enums & Structures ─────────────────────────────────────────────
+
+pub enum FairnessClass {
+  WeakFairness,
+  StrongFairness,
+  BoundedOvertaking,
+  ProportionalShare,
+  MaxMin,
+  DominantResourceFairness,
+}
+
+pub struct ShareAllocation {
+  agent_id: Int,
+  weight: Decimal,
+  allocated: Decimal,
+}
+
+pub struct DrfAgent {
+  agent_id: Int,
+  cpu_alloc: Decimal,
+  mem_alloc: Decimal,
+  cpu_cap: Decimal,
+  mem_cap: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ContinuouslyEnabledIdle(t) : Int = 0
+state MaxIdleTicks(t) : Int = 3
+state InfinitelyEnabledStarved(t) : Int = 0
+state OvertakeCount(t) : Int = 0
+state MaxOvertakes(t) : Int = 2
+state WaitTicks(t) : Int = 0
+state StarvationLimit(t) : Int = 10
+state ShareLagUnits(t) : Int = 0
+state MaxLagUnits(t) : Int = 5
+state MinAgentShare(t) : Int = 10
+state DominantShareBps(t) : Int = 2500
+state AllocatedUnits(t) : Int = 0
+state TotalCapacity(t) : Int = 1000
+state AgentWeight(t) : Int = 1
+state UnallocatedWhileDemand(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Weak fairness: continuously enabled transition cannot stay idle beyond `MaxIdleTicks`.
+constraint WeakFairnessProgress {
+  forall t: ContinuouslyEnabledIdle(t) <= MaxIdleTicks(t)
+}
+
+/// Strong fairness: repeatedly enabled transition is never permanently starved.
+constraint StrongFairnessProgress {
+  forall t: InfinitelyEnabledStarved(t) == 0
+}
+
+/// Bounded overtaking: no waiting contender is bypassed more than `MaxOvertakes` times.
+constraint BoundedOvertaking {
+  forall t: OvertakeCount(t) <= MaxOvertakes(t)
+}
+
+/// Starvation freedom: waiting duration never exceeds `StarvationLimit`.
+constraint StarvationFreedom {
+  forall t: WaitTicks(t) <= StarvationLimit(t)
+}
+
+/// Proportional-share scheduler lag stays within `MaxLagUnits`.
+constraint ProportionalShareBounded {
+  forall t: ShareLagUnits(t) <= MaxLagUnits(t)
+}
+
+/// Max-min fairness guarantees non-negative minimum agent share.
+constraint MaxMinFairnessNonNegative {
+  forall t: MinAgentShare(t) >= 0
+}
+
+/// DRF dominant share never exceeds 100% (`10000` bps) of any resource pool.
+constraint DrfDominantShareCap {
+  forall t: DominantShareBps(t) <= 10000
+}
+
+/// Total allocated resource units never exceed available capacity.
+constraint ResourceCapacityConserved {
+  forall t: AllocatedUnits(t) <= TotalCapacity(t)
+}
+
+/// Agent scheduling weight is strictly positive (`>= 1`).
+constraint NoNegativeWeight {
+  forall t: AgentWeight(t) >= 1
+}
+
+/// Work-conserving scheduler leaves zero unallocated capacity while demand exists.
+constraint WorkConservingIdleZero {
+  forall t: UnallocatedWhileDemand(t) == 0
+}
+
+// ── Pure Fairness & Allocation Evaluators ──────────────────────────────────
+
+/// Weak fairness on finite trace: no contiguous stretch of `enabled && !executed` exceeds `max_idle`.
+pub fn weak_fairness_holds(enabled: List<Bool>, executed: List<Bool>, max_idle: Int) : Bool {
+  let n = enabled.len()
+  if n == 0 || n != executed.len() || max_idle < 0 {
+    return false
+  }
+  let streak = 0
+  let ok = true
+  for i in 0..n {
+    if enabled[i] && !executed[i] {
+      let streak = streak + 1
+      if streak > max_idle {
+        let ok = false
+      }
+    } else {
+      let streak = 0
+    }
+  }
+  return ok
+}
+
+/// Strong fairness on finite trace: if `enabled` is true at least once, `executed` must occur at least once.
+pub fn strong_fairness_holds(enabled: List<Bool>, executed: List<Bool>) : Bool {
+  let n = enabled.len()
+  if n == 0 || n != executed.len() {
+    return false
+  }
+  let was_enabled = false
+  let was_executed = false
+  for i in 0..n {
+    if enabled[i] {
+      let was_enabled = true
+    }
+    if executed[i] {
+      let was_executed = true
+    }
+  }
+  return !was_enabled || was_executed
+}
+
+/// Bounded overtaking: while `waiting[i]` holds, `other_served[i]` may occur at most `max_overtakes` times before `self_served[i]`.
+pub fn bounded_overtaking_holds(
+waiting: List<Bool>,
+other_served: List<Bool>,
+self_served: List<Bool>,
+max_overtakes: Int
+) : Bool {
+  let n = waiting.len()
+  if n == 0 || n != other_served.len() || n != self_served.len() || max_overtakes < 0 {
+    return false
+  }
+  let overtakes = 0
+  let ok = true
+  for i in 0..n {
+    if self_served[i] {
+      let overtakes = 0
+    } else {
+      if waiting[i] && other_served[i] {
+        let overtakes = overtakes + 1
+        if overtakes > max_overtakes {
+          let ok = false
+        }
+      }
+    }
+  }
+  return ok
+}
+
+/// Starvation freedom: every waiting period resolves with `granted` within `max_wait` ticks.
+pub fn starvation_free_bounded(waiting: List<Bool>, granted: List<Bool>, max_wait: Int) : Bool {
+  return weak_fairness_holds(waiting, granted, max_wait)
+}
+
+/// Proportional-share fairness: each agent's allocation is within `tolerance` of `(weight / total_weight) * total_supply`.
+pub fn proportional_share_valid(
+allocs: List<ShareAllocation>,
+total_supply: Decimal,
+tolerance: Decimal
+) : Bool {
+  let n = allocs.len()
+  if n == 0 || dec_is_negative(total_supply) || dec_is_negative(tolerance) {
+    return false
+  }
+  let total_weight = decimal_zero()
+  let total_alloc = decimal_zero()
+  for i in 0..n {
+    let a = allocs[i]
+    if !dec_is_positive(a.weight) || dec_is_negative(a.allocated) {
+      return false
+    }
+    let total_weight = dec_add(total_weight, a.weight)
+    let total_alloc = dec_add(total_alloc, a.allocated)
+  }
+  if dec_gt(total_alloc, total_supply) {
+    return false
+  }
+  let ok = true
+  for i in 0..n {
+    let a = allocs[i]
+    let ideal = dec_div(dec_mul(total_supply, a.weight), total_weight, a.allocated.scale, RoundingMode::HalfEven)
+    let diff = dec_abs(dec_sub(a.allocated, ideal))
+    if dec_gt(diff, tolerance) {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Max-min fairness: `grants[i] <= demands[i]`, sum <= capacity, and no agent with unmet demand receives less than any other agent.
+pub fn max_min_fairness_valid(
+demands: List<Decimal>,
+grants: List<Decimal>,
+capacity: Decimal
+) : Bool {
+  let n = demands.len()
+  if n == 0 || n != grants.len() || dec_is_negative(capacity) {
+    return false
+  }
+  let sum_grants = decimal_zero()
+  for i in 0..n {
+    if dec_is_negative(demands[i]) || dec_is_negative(grants[i]) || dec_gt(grants[i], demands[i]) {
+      return false
+    }
+    let sum_grants = dec_add(sum_grants, grants[i])
+  }
+  if dec_gt(sum_grants, capacity) {
+    return false
+  }
+  let ok = true
+  for i in 0..n {
+    if dec_lt(grants[i], demands[i]) {
+      for j in 0..n {
+        if dec_gt(grants[j], grants[i]) {
+          let ok = false
+        }
+      }
+    }
+  }
+  return ok
+}
+
+/// Compute an agent's dominant resource share `max(cpu_alloc / cpu_cap, mem_alloc / mem_cap)` at scale 4.
+pub fn drf_dominant_share(agent: DrfAgent) : Option<Decimal> {
+  if !dec_is_positive(agent.cpu_cap) || !dec_is_positive(agent.mem_cap) {
+    return Option::None
+  }
+  if dec_is_negative(agent.cpu_alloc) || dec_is_negative(agent.mem_alloc) {
+    return Option::None
+  }
+  let cpu_share = dec_div(agent.cpu_alloc, agent.cpu_cap, 4, RoundingMode::HalfEven)
+  let mem_share = dec_div(agent.mem_alloc, agent.mem_cap, 4, RoundingMode::HalfEven)
+  return Option::Some(dec_max(cpu_share, mem_share))
+}
+
+/// Verify DRF multi-resource capacity conservation and dominant-share equalization within `tolerance`.
+pub fn drf_allocation_valid(agents: List<DrfAgent>, tolerance: Decimal) : Bool {
+  let n = agents.len()
+  if n == 0 || dec_is_negative(tolerance) {
+    return false
+  }
+  let cpu_cap = agents[0].cpu_cap
+  let mem_cap = agents[0].mem_cap
+  if !dec_is_positive(cpu_cap) || !dec_is_positive(mem_cap) {
+    return false
+  }
+  let sum_cpu = decimal_zero()
+  let sum_mem = decimal_zero()
+  let min_dom = decimal_from_int(1)
+  let max_dom = decimal_zero()
+  for i in 0..n {
+    let a = agents[i]
+    let sum_cpu = dec_add(sum_cpu, a.cpu_alloc)
+    let sum_mem = dec_add(sum_mem, a.mem_alloc)
+    let ok_dom = match drf_dominant_share(a) {
+      Option::Some(d) => true,
+      Option::None => false,
+    }
+    if !ok_dom {
+      return false
+    }
+    let d = match drf_dominant_share(a) {
+      Option::Some(v) => v,
+      Option::None => decimal_zero(),
+    }
+    let min_dom = dec_min(min_dom, d)
+    let max_dom = dec_max(max_dom, d)
+  }
+  if dec_gt(sum_cpu, cpu_cap) || dec_gt(sum_mem, mem_cap) {
+    return false
+  }
+  return dec_le(dec_sub(max_dom, min_dom), tolerance)
+}

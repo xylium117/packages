@@ -1,0 +1,378 @@
+/// `@veyll/api-gateway` — Policy enforcement API gateway (Weave).
+///
+/// Implements:
+/// - Bearer token authentication & role-based access policy enforcement
+/// - Per-tenant token-bucket quota enforcement with window refill
+/// - Required-field & max-size request schema validation
+/// - Upstream circuit-breaker protection
+/// - Singleflight request coalescing for identical cacheable keys
+/// - Structured access logging & reversible `~>` temporal state
+
+use std::collections
+
+// ── Temporal State & Reversible Transitions ─────────────────────────────────
+
+state GatewayRequests(t) : Int = 0
+state RejectedAuth(t) : Int = 0
+state RateLimitedCount(t) : Int = 0
+state CoalescedHits(t) : Int = 0
+state SchemaFailures(t) : Int = 0
+state OpenUpstreamBreakers(t) : Int = 0
+
+constraint NonNegativeRequests {
+  forall t: GatewayRequests(t) >= 0
+}
+
+constraint NonNegativeAuthRejects {
+  forall t: RejectedAuth(t) >= 0
+}
+
+constraint NonNegativeRateLimited {
+  forall t: RateLimitedCount(t) >= 0
+}
+
+constraint NonNegativeCoalesced {
+  forall t: CoalescedHits(t) >= 0
+}
+
+constraint NonNegativeSchemaFailures {
+  forall t: SchemaFailures(t) >= 0
+}
+
+constraint NonNegativeBreakers {
+  forall t: OpenUpstreamBreakers(t) >= 0
+}
+
+branch record_gateway_request() {
+  commit ~> GatewayRequests(t + 1) = GatewayRequests(t) + 1
+  revert ~> GatewayRequests(t + 1) = GatewayRequests(t)
+}
+
+branch record_auth_reject() {
+  commit ~> RejectedAuth(t + 1) = RejectedAuth(t) + 1
+  revert ~> RejectedAuth(t + 1) = RejectedAuth(t)
+}
+
+branch record_rate_limit() {
+  commit ~> RateLimitedCount(t + 1) = RateLimitedCount(t) + 1
+  revert ~> RateLimitedCount(t + 1) = RateLimitedCount(t)
+}
+
+branch record_coalesce_hit() {
+  commit ~> CoalescedHits(t + 1) = CoalescedHits(t) + 1
+  revert ~> CoalescedHits(t + 1) = CoalescedHits(t)
+}
+
+branch record_schema_failure() {
+  commit ~> SchemaFailures(t + 1) = SchemaFailures(t) + 1
+  revert ~> SchemaFailures(t + 1) = SchemaFailures(t)
+}
+
+branch trip_upstream_breaker() {
+  commit ~> OpenUpstreamBreakers(t + 1) = OpenUpstreamBreakers(t) + 1
+  revert ~> OpenUpstreamBreakers(t + 1) = OpenUpstreamBreakers(t)
+}
+
+branch close_upstream_breaker() {
+  commit ~> OpenUpstreamBreakers(t + 1) = OpenUpstreamBreakers(t) - 1
+  revert ~> OpenUpstreamBreakers(t + 1) = OpenUpstreamBreakers(t)
+}
+
+// ── Domain Types ────────────────────────────────────────────────────────────
+
+pub struct AuthToken {
+  token_id: String,
+  tenant_id: String,
+  role: String,
+  expires_ms: Int,
+}
+
+pub struct QuotaBucket {
+  tenant_id: String,
+  tokens_remaining: Int,
+  max_tokens: Int,
+  window_reset_ms: Int,
+  window_duration_ms: Int,
+}
+
+pub struct SchemaRule {
+  route: String,
+  required_role: String,
+  required_fields: List<String>,
+  max_body_bytes: Int,
+  coalesceable: Bool,
+}
+
+pub struct UpstreamCircuit {
+  service_name: String,
+  is_open: Bool,
+  failures: Int,
+  threshold: Int,
+}
+
+pub struct AccessLogEntry {
+  request_id: String,
+  tenant_id: String,
+  route: String,
+  status_code: Int,
+  coalesced: Bool,
+  timestamp_ms: Int,
+}
+
+pub struct GatewayRequest {
+  request_id: String,
+  token_id: String,
+  route: String,
+  coalesce_key: String,
+  fields: Map<String, String>,
+  body_bytes: Int,
+  timestamp_ms: Int,
+}
+
+pub struct GatewayDecision {
+  status_code: Int,
+  reason: String,
+  coalesced: Bool,
+  gateway: ApiGateway,
+}
+
+pub struct ApiGateway {
+  tokens: Map<String, AuthToken>,
+  quotas: Map<String, QuotaBucket>,
+  schemas: Map<String, SchemaRule>,
+  breakers: Map<String, UpstreamCircuit>,
+  inflight_coalesce: Map<String, String>,
+  access_logs: List<AccessLogEntry>,
+}
+
+// ── Core Gateway Logic ──────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  while cur > 0 {
+    let d = cur % 10
+    let ch = if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_gateway() : ApiGateway {
+  return ApiGateway {
+    tokens: map_new(),
+    quotas: map_new(),
+    schemas: map_new(),
+    breakers: map_new(),
+    inflight_coalesce: map_new(),
+    access_logs: [],
+  }
+}
+
+pub fn register_token(gw: ApiGateway, tok: AuthToken) : ApiGateway {
+  return ApiGateway {
+    tokens: map_set(gw.tokens, tok.token_id, tok),
+    quotas: gw.quotas,
+    schemas: gw.schemas,
+    breakers: gw.breakers,
+    inflight_coalesce: gw.inflight_coalesce,
+    access_logs: gw.access_logs,
+  }
+}
+
+pub fn register_quota(gw: ApiGateway, q: QuotaBucket) : ApiGateway {
+  return ApiGateway {
+    tokens: gw.tokens,
+    quotas: map_set(gw.quotas, q.tenant_id, q),
+    schemas: gw.schemas,
+    breakers: gw.breakers,
+    inflight_coalesce: gw.inflight_coalesce,
+    access_logs: gw.access_logs,
+  }
+}
+
+pub fn register_schema(gw: ApiGateway, s: SchemaRule) : ApiGateway {
+  return ApiGateway {
+    tokens: gw.tokens,
+    quotas: gw.quotas,
+    schemas: map_set(gw.schemas, s.route, s),
+    breakers: gw.breakers,
+    inflight_coalesce: gw.inflight_coalesce,
+    access_logs: gw.access_logs,
+  }
+}
+
+pub fn register_upstream(gw: ApiGateway, br: UpstreamCircuit) : ApiGateway {
+  return ApiGateway {
+    tokens: gw.tokens,
+    quotas: gw.quotas,
+    schemas: gw.schemas,
+    breakers: map_set(gw.breakers, br.service_name, br),
+    inflight_coalesce: gw.inflight_coalesce,
+    access_logs: gw.access_logs,
+  }
+}
+
+pub fn validate_schema(rule: SchemaRule, req: GatewayRequest) : Bool {
+  if req.body_bytes > rule.max_body_bytes {
+    return false
+  }
+  let i = 0
+  while i < len(rule.required_fields) {
+    let fname = rule.required_fields[i]
+    if !map_get(req.fields, fname).is_some() {
+      return false
+    }
+    let i = i + 1
+  }
+  return true
+}
+
+pub fn append_log(
+gw: ApiGateway,
+req: GatewayRequest,
+tenant_id: String,
+status: Int,
+coalesced: Bool
+) : ApiGateway {
+  let entry = AccessLogEntry {
+    request_id: req.request_id,
+    tenant_id: tenant_id,
+    route: req.route,
+    status_code: status,
+    coalesced: coalesced,
+    timestamp_ms: req.timestamp_ms,
+  }
+  return ApiGateway {
+    tokens: gw.tokens,
+    quotas: gw.quotas,
+    schemas: gw.schemas,
+    breakers: gw.breakers,
+    inflight_coalesce: gw.inflight_coalesce,
+    access_logs: push(gw.access_logs, entry),
+  }
+}
+
+pub fn handle_gateway_request(gw: ApiGateway, req: GatewayRequest) : GatewayDecision {
+  // 1. Auth check
+  match map_get(gw.tokens, req.token_id) {
+    Option::None => {
+      let gw2 = append_log(gw, req, "anonymous", 401, false)
+      return GatewayDecision { status_code: 401, reason: "invalid_token", coalesced: false, gateway: gw2 }
+    },
+    Option::Some(tok) => {
+      if tok.expires_ms <= req.timestamp_ms {
+        let gw2 = append_log(gw, req, tok.tenant_id, 401, false)
+        return GatewayDecision { status_code: 401, reason: "expired_token", coalesced: false, gateway: gw2 }
+      }
+      // 2. Schema & RBAC lookup
+      match map_get(gw.schemas, req.route) {
+        Option::None => {
+          let gw2 = append_log(gw, req, tok.tenant_id, 404, false)
+          return GatewayDecision { status_code: 404, reason: "unknown_route", coalesced: false, gateway: gw2 }
+        },
+        Option::Some(rule) => {
+          if rule.required_role != "" {
+            if tok.role != rule.required_role {
+              let gw2 = append_log(gw, req, tok.tenant_id, 403, false)
+              return GatewayDecision { status_code: 403, reason: "forbidden_role", coalesced: false, gateway: gw2 }
+            }
+          }
+          // 3. Quota enforcement
+          let qb_opt = map_get(gw.quotas, tok.tenant_id)
+          if qb_opt.is_some() {
+            let qb = match qb_opt {
+              Option::Some(q) => q,
+              Option::None => QuotaBucket { tenant_id: "", tokens_remaining: 0, max_tokens: 0, window_reset_ms: 0, window_duration_ms: 0 },
+            }
+            let rem = if req.timestamp_ms >= qb.window_reset_ms {
+              qb.max_tokens
+            } else {
+              qb.tokens_remaining
+            }
+            if rem <= 0 {
+              let gw2 = append_log(gw, req, tok.tenant_id, 429, false)
+              return GatewayDecision { status_code: 429, reason: "rate_limited", coalesced: false, gateway: gw2 }
+            }
+          }
+          let quotas = match qb_opt {
+            Option::Some(qb) => {
+              let rem = if req.timestamp_ms >= qb.window_reset_ms { qb.max_tokens } else { qb.tokens_remaining }
+              let next_reset = if req.timestamp_ms >= qb.window_reset_ms { req.timestamp_ms + qb.window_duration_ms } else { qb.window_reset_ms }
+              let updated_q = QuotaBucket {
+                tenant_id: qb.tenant_id,
+                tokens_remaining: rem - 1,
+                max_tokens: qb.max_tokens,
+                window_reset_ms: next_reset,
+                window_duration_ms: qb.window_duration_ms,
+              }
+              map_set(gw.quotas, tok.tenant_id, updated_q)
+            },
+            Option::None => gw.quotas,
+          }
+          let gw_q = ApiGateway {
+            tokens: gw.tokens,
+            quotas: quotas,
+            schemas: gw.schemas,
+            breakers: gw.breakers,
+            inflight_coalesce: gw.inflight_coalesce,
+            access_logs: gw.access_logs,
+          }
+          // 4. Schema validation
+          if !validate_schema(rule, req) {
+            let gw2 = append_log(gw_q, req, tok.tenant_id, 400, false)
+            return GatewayDecision { status_code: 400, reason: "schema_invalid", coalesced: false, gateway: gw2 }
+          }
+          // 5. Upstream circuit breaker
+          let br_open = match map_get(gw_q.breakers, req.route) {
+            Option::Some(br) => br.is_open,
+            Option::None => false,
+          }
+          if br_open {
+            let gw2 = append_log(gw_q, req, tok.tenant_id, 503, false)
+            return GatewayDecision { status_code: 503, reason: "circuit_open", coalesced: false, gateway: gw2 }
+          }
+          // 6. Request coalescing
+          let coalesced = false
+          let inflight = gw_q.inflight_coalesce
+          if rule.coalesceable {
+            if req.coalesce_key != "" {
+              if map_get(inflight, req.coalesce_key).is_some() {
+                let coalesced = true
+              } else {
+                let inflight = map_set(inflight, req.coalesce_key, req.request_id)
+              }
+            }
+          }
+          let gw_c = ApiGateway {
+            tokens: gw_q.tokens,
+            quotas: gw_q.quotas,
+            schemas: gw_q.schemas,
+            breakers: gw_q.breakers,
+            inflight_coalesce: inflight,
+            access_logs: gw_q.access_logs,
+          }
+          let gw_final = append_log(gw_c, req, tok.tenant_id, 200, coalesced)
+          return GatewayDecision { status_code: 200, reason: "ok", coalesced: coalesced, gateway: gw_final }
+        },
+      }
+    },
+  }
+}

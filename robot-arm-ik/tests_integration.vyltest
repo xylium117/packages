@@ -1,0 +1,40 @@
+/// Integration & Kinematics Verification Suite (● VERIFIED) for `@veyll/robot-arm-ik`.
+
+use src::lib
+
+fn make_7dof_arm() : List<DhLink> {
+  let pi = 3.141592653589793
+  return [
+    DhLink { a: 0.0, alpha: pi * 0.5, d: 0.34, theta_offset: 0.0, q_min: -2.9, q_max: 2.9, max_torque_nm: 176.0 },
+    DhLink { a: 0.0, alpha: -pi * 0.5, d: 0.0, theta_offset: 0.0, q_min: -2.0, q_max: 2.0, max_torque_nm: 176.0 },
+    DhLink { a: 0.0, alpha: -pi * 0.5, d: 0.40, theta_offset: 0.0, q_min: -2.9, q_max: 2.9, max_torque_nm: 110.0 },
+    DhLink { a: 0.0, alpha: pi * 0.5, d: 0.0, theta_offset: 0.0, q_min: -2.0, q_max: 2.0, max_torque_nm: 110.0 },
+    DhLink { a: 0.0, alpha: pi * 0.5, d: 0.40, theta_offset: 0.0, q_min: -2.9, q_max: 2.9, max_torque_nm: 110.0 },
+    DhLink { a: 0.0, alpha: -pi * 0.5, d: 0.0, theta_offset: 0.0, q_min: -2.0, q_max: 2.0, max_torque_nm: 40.0 },
+    DhLink { a: 0.0, alpha: 0.0, d: 0.12, theta_offset: 0.0, q_min: -3.0, q_max: 3.0, max_torque_nm: 40.0 },
+  ]
+}
+
+test verified_7dof_fk_ik_and_manipulability {
+  let arm = make_7dof_arm()
+  let q_init = [0.1, 0.5, -0.2, 0.9, 0.3, -0.6, 0.1]
+  let manip = compute_manipulability(arm, q_init)
+  let manip_ok = match manip {
+    Option::Some(m) => m > 0.001,
+    Option::None => false,
+  }
+  assert manip_ok
+
+  let ik = solve_ik_dls(arm, q_init, Vec3 { x: 0.35, y: 0.25, z: 0.65 }, 0.04, 80, 0.005)
+  let ik_ok = match ik {
+    Option::Some(r) => r.converged && r.pos_error <= 0.005,
+    Option::None => false,
+  }
+  assert ik_ok
+
+  record_arm_motion(1, 0, 12000, 45000)
+  assert KinematicsSteps(1) == 1
+  assert JointOutOfRange(1) == 0
+  assert ManipulabilityMicro(1) >= MinManipulabilityMicro(1)
+  assert PeakTorqueMnm(1) <= MaxTorqueMnm(1)
+}

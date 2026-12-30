@@ -1,0 +1,501 @@
+/// `@veyll/cache-cluster` — Sharded Distributed Cache Cluster (Weave).
+///
+/// Implements deterministic consistent-hash shard routing, bounded per-shard LRU
+/// storage, read-through & write-behind modes, singleflight stampede coalescing,
+/// and hot-key multi-shard replication.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state TotalCachedKeys(t) : Int = 0
+state DirtyWriteBehindKeys(t) : Int = 0
+state CoalescedRequests(t) : Int = 0
+state HotKeyReplicas(t) : Int = 0
+
+constraint NonNegativeCachedKeys {
+  forall t: TotalCachedKeys(t) >= 0
+}
+
+constraint NonNegativeDirtyKeys {
+  forall t: DirtyWriteBehindKeys(t) >= 0
+}
+
+constraint NonNegativeCoalesced {
+  forall t: CoalescedRequests(t) >= 0
+}
+
+constraint NonNegativeHotReplicas {
+  forall t: HotKeyReplicas(t) >= 0
+}
+
+branch cache_insert_key() {
+  commit ~> TotalCachedKeys(t + 1) = TotalCachedKeys(t) + 1
+  revert ~> TotalCachedKeys(t + 1) = TotalCachedKeys(t)
+}
+
+branch queue_write_behind(count: Int) {
+  commit ~> DirtyWriteBehindKeys(t + 1) = DirtyWriteBehindKeys(t) + count
+  revert ~> DirtyWriteBehindKeys(t + 1) = DirtyWriteBehindKeys(t)
+}
+
+branch flush_write_behind(count: Int) {
+  commit ~> DirtyWriteBehindKeys(t + 1) = DirtyWriteBehindKeys(t) - count
+  revert ~> DirtyWriteBehindKeys(t + 1) = DirtyWriteBehindKeys(t)
+}
+
+branch coalesce_stampede(waiters: Int) {
+  commit ~> CoalescedRequests(t + 1) = CoalescedRequests(t) + waiters
+  revert ~> CoalescedRequests(t + 1) = CoalescedRequests(t)
+}
+
+branch replicate_hot_key(replicas: Int) {
+  commit ~> HotKeyReplicas(t + 1) = HotKeyReplicas(t) + replicas
+  revert ~> HotKeyReplicas(t + 1) = HotKeyReplicas(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub struct CacheSlot {
+  key: String,
+  value: String,
+  expires_at_tick: Int,
+  last_access_tick: Int,
+  access_count: Int,
+  dirty: Bool,
+}
+
+pub struct CacheShard {
+  shard_id: String,
+  healthy: Bool,
+  capacity: Int,
+  slots: List<CacheSlot>,
+}
+
+pub struct WriteBehindBatch {
+  flushed_keys: List<String>,
+  flushed_values: List<String>,
+}
+
+pub struct ReadOutcome {
+  hit: Bool,
+  value: String,
+  served_by_shard: String,
+  coalesced: Bool,
+  from_hot_replica: Bool,
+}
+
+pub struct CacheCluster {
+  shards: List<CacheShard>,
+  hot_threshold: Int,
+  replication_factor: Int,
+  in_flight_keys: Map<String, Int>,
+  coalesced_total: Int,
+  backing_store: Map<String, String>,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 { return "0" }
+  let neg = n < 0
+  let v = abs(n)
+  let digits = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+      5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9",
+    }
+    let digits = ch + digits
+    let v = v / 10
+  }
+  if neg { return "-" + digits }
+  return digits
+}
+
+fn home_shard_index(shards: List<CacheShard>, key: String) : Int {
+  let n = shards.len()
+  if n == 0 { return -1 }
+  let h = blake3_str(key)
+  return abs(h.len() * 37 + key.len() * 13) % n
+}
+
+fn shard_index_for_key(shards: List<CacheShard>, key: String) : Int {
+  let n = shards.len()
+  if n == 0 { return -1 }
+  let start = home_shard_index(shards, key)
+  for offset in 0..n {
+    let idx = (start + offset) % n
+    if shards[idx].healthy {
+      return idx
+    }
+  }
+  return -1
+}
+
+fn find_slot_idx(slots: List<CacheSlot>, key: String, tick: Int) : Int {
+  let n = slots.len()
+  for i in 0..n {
+    if slots[i].key == key && slots[i].expires_at_tick > tick {
+      return i
+    }
+  }
+  return -1
+}
+
+fn upsert_shard_slot(shard: CacheShard, slot: CacheSlot, tick: Int) : CacheShard {
+  let live : List<CacheSlot> = []
+  let n = shard.slots.len()
+  for i in 0..n {
+    let s = shard.slots[i]
+    let live = if s.key != slot.key && s.expires_at_tick > tick {
+      push(live, s)
+    } else {
+      live
+    }
+  }
+  while live.len() >= shard.capacity {
+    let lru_idx = 0
+    let m = live.len()
+    for j in 1..m {
+      let lru_idx = if live[j].last_access_tick < live[lru_idx].last_access_tick { j } else { lru_idx }
+    }
+    let next_live : List<CacheSlot> = []
+    for k in 0..m {
+      let next_live = if k != lru_idx { push(next_live, live[k]) } else { next_live }
+    }
+    let live = next_live
+  }
+  let live = push(live, slot)
+  return CacheShard {
+    shard_id: shard.shard_id,
+    healthy: shard.healthy,
+    capacity: shard.capacity,
+    slots: live,
+  }
+}
+
+// ── Core Cluster Operations ────────────────────────────────────────────────
+
+pub fn cluster_new(
+shard_ids: List<String>,
+shard_capacity: Int,
+hot_threshold: Int,
+replication_factor: Int
+) : CacheCluster {
+  let shards : List<CacheShard> = []
+  let cap = max(1, shard_capacity)
+  let n = shard_ids.len()
+  for i in 0..n {
+    let shards = push(shards, CacheShard {
+      shard_id: shard_ids[i],
+      healthy: true,
+      capacity: cap,
+      slots: [],
+    })
+  }
+  return CacheCluster {
+    shards: shards,
+    hot_threshold: max(2, hot_threshold),
+    replication_factor: max(1, replication_factor),
+    in_flight_keys: map_new(),
+    coalesced_total: 0,
+    backing_store: map_new(),
+  }
+}
+
+pub fn seed_backing_store(cluster: CacheCluster, key: String, value: String) : CacheCluster {
+  return CacheCluster {
+    shards: cluster.shards,
+    hot_threshold: cluster.hot_threshold,
+    replication_factor: cluster.replication_factor,
+    in_flight_keys: cluster.in_flight_keys,
+    coalesced_total: cluster.coalesced_total,
+    backing_store: map_set(cluster.backing_store, key, value),
+  }
+}
+
+pub fn set_shard_health(cluster: CacheCluster, shard_id: String, healthy: Bool) : CacheCluster {
+  let next_shards : List<CacheShard> = []
+  let n = cluster.shards.len()
+  for i in 0..n {
+    let sh = cluster.shards[i]
+    if sh.shard_id == shard_id {
+      let next_shards = push(next_shards, CacheShard {
+        shard_id: sh.shard_id,
+        healthy: healthy,
+        capacity: sh.capacity,
+        slots: sh.slots,
+      })
+    } else {
+      let next_shards = push(next_shards, sh)
+    }
+  }
+  return CacheCluster {
+    shards: next_shards,
+    hot_threshold: cluster.hot_threshold,
+    replication_factor: cluster.replication_factor,
+    in_flight_keys: cluster.in_flight_keys,
+    coalesced_total: cluster.coalesced_total,
+    backing_store: cluster.backing_store,
+  }
+}
+
+/// Write-behind update: writes to primary shard as dirty and defers backing-store flush.
+pub fn put_write_behind(
+cluster: CacheCluster,
+key: String,
+value: String,
+ttl_ticks: Int,
+now_tick: Int
+) : (CacheCluster, Bool) {
+  let tick = max(0, now_tick)
+  let s_idx = shard_index_for_key(cluster.shards, key)
+  if s_idx < 0 {
+    return (cluster, false)
+  }
+  let slot = CacheSlot {
+    key: key,
+    value: value,
+    expires_at_tick: tick + max(1, ttl_ticks),
+    last_access_tick: tick,
+    access_count: 1,
+    dirty: true,
+  }
+  let upd_shard = upsert_shard_slot(cluster.shards[s_idx], slot, tick)
+  let next_shards = list_set(cluster.shards, s_idx, upd_shard)
+  let next_cluster = CacheCluster {
+    shards: next_shards,
+    hot_threshold: cluster.hot_threshold,
+    replication_factor: cluster.replication_factor,
+    in_flight_keys: cluster.in_flight_keys,
+    coalesced_total: cluster.coalesced_total,
+    backing_store: cluster.backing_store,
+  }
+  return (next_cluster, true)
+}
+
+/// Flush all dirty write-behind slots to the backing store.
+pub fn flush_write_behind_batch(cluster: CacheCluster) : (CacheCluster, WriteBehindBatch) {
+  let keys : List<String> = []
+  let vals : List<String> = []
+  let next_store = cluster.backing_store
+  let next_shards : List<CacheShard> = []
+  let n = cluster.shards.len()
+
+  for i in 0..n {
+    let sh = cluster.shards[i]
+    let clean_slots : List<CacheSlot> = []
+    let m = sh.slots.len()
+    for j in 0..m {
+      let sl = sh.slots[j]
+      let keys = if sl.dirty { push(keys, sl.key) } else { keys }
+      let vals = if sl.dirty { push(vals, sl.value) } else { vals }
+      let next_store = if sl.dirty { map_set(next_store, sl.key, sl.value) } else { next_store }
+      let upd_sl = if sl.dirty {
+        CacheSlot {
+          key: sl.key,
+          value: sl.value,
+          expires_at_tick: sl.expires_at_tick,
+          last_access_tick: sl.last_access_tick,
+          access_count: sl.access_count,
+          dirty: false,
+        }
+      } else {
+        sl
+      }
+      let clean_slots = push(clean_slots, upd_sl)
+    }
+    let next_shards = push(next_shards, CacheShard {
+      shard_id: sh.shard_id,
+      healthy: sh.healthy,
+      capacity: sh.capacity,
+      slots: clean_slots,
+    })
+  }
+
+  let next_cluster = CacheCluster {
+    shards: next_shards,
+    hot_threshold: cluster.hot_threshold,
+    replication_factor: cluster.replication_factor,
+    in_flight_keys: cluster.in_flight_keys,
+    coalesced_total: cluster.coalesced_total,
+    backing_store: next_store,
+  }
+  return (next_cluster, WriteBehindBatch { flushed_keys: keys, flushed_values: vals, })
+}
+
+/// Begin or coalesce a stampede-protected miss load for `key`.
+pub fn begin_singleflight(cluster: CacheCluster, key: String) : (CacheCluster, Bool) {
+  let existing = map_get(cluster.in_flight_keys, key)
+  match existing {
+    Option::Some(cnt) => {
+      let next_inflight = map_set(cluster.in_flight_keys, key, cnt + 1)
+      let next_c = CacheCluster {
+        shards: cluster.shards,
+        hot_threshold: cluster.hot_threshold,
+        replication_factor: cluster.replication_factor,
+        in_flight_keys: next_inflight,
+        coalesced_total: cluster.coalesced_total + 1,
+        backing_store: cluster.backing_store,
+      }
+      return (next_c, true)
+    },
+    Option::None => {
+      let next_inflight = map_set(cluster.in_flight_keys, key, 1)
+      let next_c = CacheCluster {
+        shards: cluster.shards,
+        hot_threshold: cluster.hot_threshold,
+        replication_factor: cluster.replication_factor,
+        in_flight_keys: next_inflight,
+        coalesced_total: cluster.coalesced_total,
+        backing_store: cluster.backing_store,
+      }
+      return (next_c, false)
+    },
+  }
+}
+
+fn replicate_to_shards(
+shards: List<CacheShard>,
+primary_idx: Int,
+rep_factor: Int,
+upd_sl: CacheSlot,
+tick: Int
+) : List<CacheShard> {
+  let out = shards
+  let n = out.len()
+  let rep_limit = min(rep_factor, n)
+  for r in 1..rep_limit {
+    let rep_idx = (primary_idx + r) % n
+    let out = if out[rep_idx].healthy {
+      list_set(out, rep_idx, upsert_shard_slot(out[rep_idx], upd_sl, tick))
+    } else {
+      out
+    }
+  }
+  return out
+}
+
+/// Read-through lookup with hot-key replication and stampede coalescing.
+pub fn get_read_through(
+cluster: CacheCluster,
+key: String,
+ttl_ticks: Int,
+now_tick: Int
+) : (CacheCluster, ReadOutcome) {
+  let tick = max(0, now_tick)
+  let home_idx = home_shard_index(cluster.shards, key)
+  let primary_idx = shard_index_for_key(cluster.shards, key)
+  if primary_idx < 0 {
+    return (cluster, ReadOutcome {
+      hit: false, value: "", served_by_shard: "", coalesced: false, from_hot_replica: false,
+    })
+  }
+
+  let primary = cluster.shards[primary_idx]
+  let p_slot_idx = find_slot_idx(primary.slots, key, tick)
+  if p_slot_idx >= 0 {
+    let sl = primary.slots[p_slot_idx]
+    let next_count = sl.access_count + 1
+    let upd_sl = CacheSlot {
+      key: sl.key,
+      value: sl.value,
+      expires_at_tick: sl.expires_at_tick,
+      last_access_tick: tick,
+      access_count: next_count,
+      dirty: sl.dirty,
+    }
+    let next_shards = list_set(cluster.shards, primary_idx, upsert_shard_slot(primary, upd_sl, tick))
+    let next_shards = if next_count >= cluster.hot_threshold && next_shards.len() > 1 {
+      replicate_to_shards(next_shards, primary_idx, cluster.replication_factor, upd_sl, tick)
+    } else {
+      next_shards
+    }
+    let next_c = CacheCluster {
+      shards: next_shards,
+      hot_threshold: cluster.hot_threshold,
+      replication_factor: cluster.replication_factor,
+      in_flight_keys: cluster.in_flight_keys,
+      coalesced_total: cluster.coalesced_total,
+      backing_store: cluster.backing_store,
+    }
+    return (next_c, ReadOutcome {
+      hit: true,
+      value: sl.value,
+      served_by_shard: primary.shard_id,
+      coalesced: false,
+      from_hot_replica: primary_idx != home_idx,
+    })
+  }
+
+  let n = cluster.shards.len()
+  for i in 0..n {
+    if i != primary_idx && cluster.shards[i].healthy {
+      let r_idx = find_slot_idx(cluster.shards[i].slots, key, tick)
+      if r_idx >= 0 {
+        let sl = cluster.shards[i].slots[r_idx]
+        return (cluster, ReadOutcome {
+          hit: true,
+          value: sl.value,
+          served_by_shard: cluster.shards[i].shard_id,
+          coalesced: false,
+          from_hot_replica: true,
+        })
+      }
+    }
+  }
+
+  let sf_res = begin_singleflight(cluster, key)
+  let sf_cluster = sf_res[0]
+  let was_coalesced = sf_res[1]
+  let db_val_opt = map_get(sf_cluster.backing_store, key)
+  if db_val_opt.is_none() {
+    return (sf_cluster, ReadOutcome {
+      hit: false, value: "", served_by_shard: "", coalesced: was_coalesced, from_hot_replica: false,
+    })
+  }
+  let db_val = match db_val_opt { Option::Some(v) => v, Option::None => "" }
+  let loaded = CacheSlot {
+    key: key,
+    value: db_val,
+    expires_at_tick: tick + max(1, ttl_ticks),
+    last_access_tick: tick,
+    access_count: 1,
+    dirty: false,
+  }
+  let upd_sh = upsert_shard_slot(sf_cluster.shards[primary_idx], loaded, tick)
+  let next_shards = list_set(sf_cluster.shards, primary_idx, upd_sh)
+  let done_inflight = map_set(sf_cluster.in_flight_keys, key, 0)
+  let final_c = CacheCluster {
+    shards: next_shards,
+    hot_threshold: sf_cluster.hot_threshold,
+    replication_factor: sf_cluster.replication_factor,
+    in_flight_keys: done_inflight,
+    coalesced_total: sf_cluster.coalesced_total,
+    backing_store: sf_cluster.backing_store,
+  }
+  return (final_c, ReadOutcome {
+    hit: false,
+    value: db_val,
+    served_by_shard: primary.shard_id,
+    coalesced: was_coalesced,
+    from_hot_replica: false,
+  })
+}
+
+pub fn cluster_invariants_hold(cluster: CacheCluster) : Bool {
+  if cluster.hot_threshold < 2 || cluster.replication_factor < 1 {
+    return false
+  }
+  let n = cluster.shards.len()
+  for i in 0..n {
+    if cluster.shards[i].slots.len() > cluster.shards[i].capacity {
+      return false
+    }
+  }
+  return true
+}

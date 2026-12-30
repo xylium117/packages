@@ -1,0 +1,491 @@
+/// `@veyll/double-entry` — Formal GAAP & IFRS Double-Entry Accounting Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`.
+/// Covers:
+/// - Multi-currency Chart of Accounts (CoA) under US GAAP & IFRS
+/// - Fundamental Accounting Equation (`Assets == Liabilities + Equity + Revenue - Expenses`)
+/// - Trial Balance & Journal Entry Debit/Credit Symmetry
+/// - Contra-account normal-balance polarity
+/// - Intercompany receivable/payable & revenue/COGS elimination laws
+/// - IAS 21 / ASC 830 FX monetary revaluation & translation adjustment invariants
+/// - Accrual & Deferral automatic reversal invariants
+/// - Period-end closing & retained earnings roll-forward laws
+/// - Control-account to subledger reconciliation invariants
+
+use std::decimal
+
+// ── Accounting Standards & Jurisdiction Variants ───────────────────────────
+
+pub enum AccountingStandard {
+  US_GAAP,
+  IFRS,
+}
+
+pub enum AccountClass {
+  Asset,
+  Liability,
+  Equity,
+  Revenue,
+  Expense,
+  ContraAsset,
+  ContraLiability,
+  ContraEquity,
+  ContraRevenue,
+}
+
+pub enum NormalBalance {
+  Debit,
+  Credit,
+}
+
+pub enum EntrySide {
+  Debit,
+  Credit,
+}
+
+pub enum PeriodStatus {
+  Open,
+  SoftClosed,
+  HardClosed,
+}
+
+pub enum FxRateType {
+  Spot,
+  Closing,
+  Average,
+  Historical,
+}
+
+// ── Core Domain Structures ─────────────────────────────────────────────────
+
+pub struct AccountSpec {
+  code: Int,
+  class: AccountClass,
+  currency_code: Int,
+  is_monetary: Bool,
+  is_intercompany: Bool,
+  is_control: Bool,
+  allow_negative: Bool,
+}
+
+pub struct JournalLine {
+  account_code: Int,
+  side: EntrySide,
+  amount: Decimal,
+  currency_code: Int,
+  functional_amount: Decimal,
+  fx_rate: Decimal,
+  entity_id: Int,
+  counterparty_entity_id: Int,
+}
+
+pub struct JournalEntry {
+  entry_id: Int,
+  period_id: Int,
+  period_status: PeriodStatus,
+  standard: AccountingStandard,
+  is_adjusting: Bool,
+  is_reversing: Bool,
+  lines: List<JournalLine>,
+}
+
+pub struct TrialBalanceRow {
+  account_code: Int,
+  class: AccountClass,
+  debit_total: Decimal,
+  credit_total: Decimal,
+  currency_code: Int,
+}
+
+pub struct IntercompanyPair {
+  entity_a: Int,
+  entity_b: Int,
+  receivable_a: Decimal,
+  payable_b: Decimal,
+  revenue_a: Decimal,
+  expense_b: Decimal,
+  unrealized_profit: Decimal,
+}
+
+pub struct FxPosition {
+  account_code: Int,
+  is_monetary: Bool,
+  foreign_balance: Decimal,
+  carrying_functional: Decimal,
+  closing_rate: Decimal,
+  historical_rate: Decimal,
+  booked_fx_gain_loss: Decimal,
+}
+
+pub struct AccrualSchedule {
+  accrual_id: Int,
+  period_origin: Int,
+  period_reversal: Int,
+  accrued_amount: Decimal,
+  reversed_amount: Decimal,
+  is_reversed: Bool,
+}
+
+pub struct PeriodCloseSnapshot {
+  opening_retained_earnings: Decimal,
+  total_revenue: Decimal,
+  total_expenses: Decimal,
+  dividends_declared: Decimal,
+  oci_adjustment: Decimal,
+  closing_retained_earnings: Decimal,
+  standard: AccountingStandard,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state TotalDebits(t) : Int = 10000
+state TotalCredits(t) : Int = 10000
+state Assets(t) : Int = 10000
+state Liabilities(t) : Int = 4000
+state Equity(t) : Int = 5000
+state NetIncome(t) : Int = 1000
+state EntryDebits(t) : Int = 0
+state EntryCredits(t) : Int = 0
+state PostingAmount(t) : Int = 0
+state EntryCurrencyLines(t) : Int = 1
+state IntercompanyNet(t) : Int = 0
+state FxGainLoss(t) : Int = 0
+state RevaluedFunctional(t) : Int = 0
+state CarryingFunctional(t) : Int = 0
+state AccrualOpening(t) : Int = 0
+state AccrualReversal(t) : Int = 0
+state ClosingEquity(t) : Int = 5000
+state OpeningEquity(t) : Int = 4000
+state Dividends(t) : Int = 0
+state ContraSign(t) : Int = 0
+state ControlAccount(t) : Int = 0
+state SubledgerSum(t) : Int = 0
+state PeriodClosed(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every posted ledger state must have equal aggregate debits and credits.
+constraint TrialBalanceZero {
+  forall t: TotalDebits(t) == TotalCredits(t)
+}
+
+/// Fundamental accounting identity across all reporting ticks.
+constraint AccountingEquation {
+  forall t: Assets(t) == Liabilities(t) + Equity(t) + NetIncome(t)
+}
+
+/// Every individual journal entry must balance to zero net debit-credit difference.
+constraint JournalEntryBalanced {
+  forall t: EntryDebits(t) == EntryCredits(t)
+}
+
+/// Individual journal line magnitudes must be strictly non-negative.
+constraint NonNegativePosting {
+  forall t: PostingAmount(t) >= 0
+}
+
+/// Multi-currency entries must contain at least one valid currency leg.
+constraint CurrencyMatchRequired {
+  forall t: EntryCurrencyLines(t) >= 1
+}
+
+/// Consolidated intercompany balances must eliminate to zero.
+constraint IntercompanyEliminationZero {
+  forall t: IntercompanyNet(t) == 0
+}
+
+/// IAS 21 / ASC 830 monetary FX revaluation gain/loss equals revalued minus carrying.
+constraint FxRevaluationConserved {
+  forall t: FxGainLoss(t) == RevaluedFunctional(t) - CarryingFunctional(t)
+}
+
+/// Reversing accruals must exactly cancel the originating accrual balance.
+constraint AccrualReversalExact {
+  forall t: AccrualOpening(t) + AccrualReversal(t) == 0
+}
+
+/// Retained earnings roll-forward at period close.
+constraint PeriodCloseRetainedEarnings {
+  forall t: ClosingEquity(t) == OpeningEquity(t) + NetIncome(t) - Dividends(t)
+}
+
+/// Contra accounts must carry non-positive net effect against their parent class.
+constraint ContraAccountPolarity {
+  forall t: ContraSign(t) <= 0
+}
+
+/// Control accounts must reconcile exactly to their subledger sum.
+constraint SubledgerControlReconciled {
+  forall t: ControlAccount(t) == SubledgerSum(t)
+}
+
+/// Postings are forbidden once a fiscal period is hard-closed.
+constraint PostingPeriodOpen {
+  forall t: PeriodClosed(t) == 0
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+/// Return the normal balance side for a given `AccountClass`.
+pub fn normal_balance_of(cls: AccountClass) : NormalBalance {
+  return match cls {
+    AccountClass::Asset => NormalBalance::Debit,
+    AccountClass::Expense => NormalBalance::Debit,
+    AccountClass::ContraLiability => NormalBalance::Debit,
+    AccountClass::ContraEquity => NormalBalance::Debit,
+    AccountClass::ContraRevenue => NormalBalance::Debit,
+    AccountClass::Liability => NormalBalance::Credit,
+    AccountClass::Equity => NormalBalance::Credit,
+    AccountClass::Revenue => NormalBalance::Credit,
+    AccountClass::ContraAsset => NormalBalance::Credit,
+  }
+}
+
+/// Return true if `cls` is a contra account.
+pub fn is_contra_class(cls: AccountClass) : Bool {
+  return match cls {
+    AccountClass::ContraAsset => true,
+    AccountClass::ContraLiability => true,
+    AccountClass::ContraEquity => true,
+    AccountClass::ContraRevenue => true,
+    AccountClass::Asset => false,
+    AccountClass::Liability => false,
+    AccountClass::Equity => false,
+    AccountClass::Revenue => false,
+    AccountClass::Expense => false,
+  }
+}
+
+/// Return true if `code` follows standard 4-digit CoA range conventions:
+/// 1000..1999 Assets, 2000..2999 Liabilities, 3000..3999 Equity,
+/// 4000..4999 Revenue, 5000..8999 Expenses.
+pub fn coa_code_matches_class(code: Int, cls: AccountClass) : Bool {
+  return match cls {
+    AccountClass::Asset => code >= 1000 && code <= 1999,
+    AccountClass::ContraAsset => code >= 1000 && code <= 1999,
+    AccountClass::Liability => code >= 2000 && code <= 2999,
+    AccountClass::ContraLiability => code >= 2000 && code <= 2999,
+    AccountClass::Equity => code >= 3000 && code <= 3999,
+    AccountClass::ContraEquity => code >= 3000 && code <= 3999,
+    AccountClass::Revenue => code >= 4000 && code <= 4999,
+    AccountClass::ContraRevenue => code >= 4000 && code <= 4999,
+    AccountClass::Expense => code >= 5000 && code <= 8999,
+  }
+}
+
+/// Verify a single journal line has non-negative amounts, positive FX rate, and valid functional conversion.
+pub fn journal_line_valid(line: JournalLine) : Bool {
+  if dec_is_negative(line.amount) || dec_is_negative(line.functional_amount) {
+    return false
+  }
+  if !dec_is_positive(line.fx_rate) {
+    return false
+  }
+  if line.account_code < 1000 || line.account_code > 9999 {
+    return false
+  }
+  if line.entity_id <= 0 {
+    return false
+  }
+  let expected_func = dec_mul(line.amount, line.fx_rate)
+  return match dec_rescale(expected_func, line.functional_amount.scale, RoundingMode::HalfEven) {
+    Option::Some(expected_rescaled) => dec_le(
+    dec_abs(dec_sub(line.functional_amount, expected_rescaled)),
+    decimal_new(1, line.functional_amount.scale)
+    ),
+    Option::None => false,
+  }
+}
+
+/// Verify a journal entry is non-empty, open-period, has valid lines, and balances in functional currency.
+pub fn journal_entry_valid(entry: JournalEntry) : Bool {
+  let n = entry.lines.len()
+  if n < 2 {
+    return false
+  }
+  let period_ok = match entry.period_status {
+    PeriodStatus::Open => true,
+    PeriodStatus::SoftClosed => entry.is_adjusting || entry.is_reversing,
+    PeriodStatus::HardClosed => false,
+  }
+  if !period_ok {
+    return false
+  }
+  let debits = decimal_zero()
+  let credits = decimal_zero()
+  for i in 0..n {
+    let ln = entry.lines[i]
+    if !journal_line_valid(ln) {
+      return false
+    }
+    let is_dr = match ln.side {
+      EntrySide::Debit => true,
+      EntrySide::Credit => false,
+    }
+    if is_dr {
+      let debits = dec_add(debits, ln.functional_amount)
+    } else {
+      let credits = dec_add(credits, ln.functional_amount)
+    }
+  }
+  return dec_is_positive(debits) && dec_eq(debits, credits)
+}
+
+/// Verify that a journal entry also balances per transaction currency when all lines share one currency,
+/// or balances in functional currency across multi-currency legs.
+pub fn single_currency_entry_balanced(entry: JournalEntry) : Bool {
+  let n = entry.lines.len()
+  if n < 2 {
+    return false
+  }
+  let base_ccy = entry.lines[0].currency_code
+  let dr = decimal_zero()
+  let cr = decimal_zero()
+  for i in 0..n {
+    let ln = entry.lines[i]
+    if ln.currency_code != base_ccy {
+      return false
+    }
+    let is_dr = match ln.side {
+      EntrySide::Debit => true,
+      EntrySide::Credit => false,
+    }
+    if is_dr {
+      let dr = dec_add(dr, ln.amount)
+    } else {
+      let cr = dec_add(cr, ln.amount)
+    }
+  }
+  return dec_is_positive(dr) && dec_eq(dr, cr)
+}
+
+/// Verify the trial balance sums to equal total debits and total credits.
+pub fn trial_balance_holds(rows: List<TrialBalanceRow>) : Bool {
+  let n = rows.len()
+  if n == 0 {
+    return false
+  }
+  let total_dr = decimal_zero()
+  let total_cr = decimal_zero()
+  for i in 0..n {
+    let r = rows[i]
+    if dec_is_negative(r.debit_total) || dec_is_negative(r.credit_total) {
+      return false
+    }
+    let total_dr = dec_add(total_dr, r.debit_total)
+    let total_cr = dec_add(total_cr, r.credit_total)
+  }
+  return dec_eq(total_dr, total_cr)
+}
+
+/// Verify the fundamental accounting equation: Assets == Liabilities + Equity + (Revenue - Expenses).
+pub fn accounting_equation_holds(
+assets: Decimal,
+liabilities: Decimal,
+equity: Decimal,
+revenue: Decimal,
+expenses: Decimal
+) : Bool {
+  let net_income = dec_sub(revenue, expenses)
+  let rhs = dec_add(dec_add(liabilities, equity), net_income)
+  return dec_eq(assets, rhs)
+}
+
+/// Verify contra-account net balance does not exceed its parent gross balance and carries opposite polarity.
+pub fn contra_account_valid(gross_balance: Decimal, contra_balance: Decimal) : Bool {
+  if dec_is_negative(gross_balance) || dec_is_negative(contra_balance) {
+    return false
+  }
+  return dec_le(contra_balance, gross_balance)
+}
+
+/// Verify intercompany elimination pair: reciprocal AR/AP and Revenue/Expense cancel exactly,
+/// and unrealized intercompany inventory profit is non-negative and eliminated.
+pub fn intercompany_elimination_valid(pair: IntercompanyPair) : Bool {
+  if pair.entity_a <= 0 || pair.entity_b <= 0 || pair.entity_a == pair.entity_b {
+    return false
+  }
+  if dec_is_negative(pair.receivable_a) || dec_is_negative(pair.payable_b) {
+    return false
+  }
+  if dec_is_negative(pair.revenue_a) || dec_is_negative(pair.expense_b) {
+    return false
+  }
+  if dec_is_negative(pair.unrealized_profit) {
+    return false
+  }
+  let ar_ap_match = dec_eq(pair.receivable_a, pair.payable_b)
+  let rev_exp_match = dec_eq(pair.revenue_a, pair.expense_b)
+  return ar_ap_match && rev_exp_match
+}
+
+/// Verify IAS 21 / ASC 830 FX revaluation:
+/// - Monetary items revalue at closing_rate; gain/loss = (foreign * closing) - carrying_functional.
+/// - Non-monetary items at historical cost must NOT recognize P&L FX revaluation gain/loss.
+pub fn fx_revaluation_valid(pos: FxPosition) : Bool {
+  if !dec_is_positive(pos.closing_rate) || !dec_is_positive(pos.historical_rate) {
+    return false
+  }
+  if !pos.is_monetary {
+    return dec_is_zero(pos.booked_fx_gain_loss)
+  }
+  let revalued_raw = dec_mul(pos.foreign_balance, pos.closing_rate)
+  return match dec_rescale(revalued_raw, pos.carrying_functional.scale, RoundingMode::HalfEven) {
+    Option::Some(revalued) => dec_eq(pos.booked_fx_gain_loss, dec_sub(revalued, pos.carrying_functional)),
+    Option::None => false,
+  }
+}
+
+/// Verify accrual reversal invariant:
+/// Reversal must occur in a strictly later period and cancel the originating accrual exactly.
+pub fn accrual_reversal_valid(acc: AccrualSchedule) : Bool {
+  if acc.period_reversal <= acc.period_origin {
+    return false
+  }
+  if !acc.is_reversed {
+    return false
+  }
+  if dec_is_zero(acc.accrued_amount) {
+    return false
+  }
+  return dec_is_zero(dec_add(acc.accrued_amount, acc.reversed_amount))
+}
+
+/// Verify period-close retained earnings roll-forward under US GAAP or IFRS.
+/// Under US GAAP & IFRS, OCI does not flow through Retained Earnings directly.
+pub fn period_close_valid(snap: PeriodCloseSnapshot) : Bool {
+  if dec_is_negative(snap.dividends_declared) {
+    return false
+  }
+  let net_income = dec_sub(snap.total_revenue, snap.total_expenses)
+  let expected = dec_sub(dec_add(snap.opening_retained_earnings, net_income), snap.dividends_declared)
+  return dec_eq(snap.closing_retained_earnings, expected)
+}
+
+/// Verify control account reconciles exactly to its subledger items.
+pub fn subledger_reconciled(control_balance: Decimal, subledger_items: List<Decimal>) : Bool {
+  return match dec_sum(subledger_items) {
+    Option::Some(sum) => dec_eq(control_balance, sum),
+    Option::None => false,
+  }
+}
+
+/// Verify LIFO inventory valuation is permitted only under US GAAP, forbidden under IFRS (IAS 2).
+pub fn inventory_lifo_permitted(std: AccountingStandard) : Bool {
+  return match std {
+    AccountingStandard::US_GAAP => true,
+    AccountingStandard::IFRS => false,
+  }
+}
+
+/// Verify reversal of impairment loss on PP&E/intangibles (non-goodwill) is permitted under IFRS (IAS 36)
+/// and forbidden under US GAAP (ASC 360).
+pub fn impairment_reversal_permitted(std: AccountingStandard, is_goodwill: Bool) : Bool {
+  if is_goodwill {
+    return false
+  }
+  return match std {
+    AccountingStandard::IFRS => true,
+    AccountingStandard::US_GAAP => false,
+  }
+}

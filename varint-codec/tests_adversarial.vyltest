@@ -1,0 +1,45 @@
+/// Adversarial & Fuzz-Grade Bounds Suite (✕ PRUNED) for `@veyll/varint-codec`.
+
+use src::lib
+
+test pruned_nesting_depth_and_negative_bytes {
+  // NestingDepth > MaxNestingLimit (32) violates DepthWithinBounds -> commit pruned
+  record_codec_op(16, 33)
+  assert NestingDepth(1) == 0
+  assert BytesProcessed(1) == 0
+
+  // Negative BytesProcessed violates NonNegativeBytes
+  record_codec_op(-5, 1)
+  assert BytesProcessed(2) == 0
+}
+
+test adversarial_overlong_leb128_truncated_proto_and_cbor_bombs {
+  // Overlong non-canonical LEB128 (0x80, 0x00) must be rejected
+  assert leb128_decode_u64([128, 0], 0).is_none()
+  // Truncated LEB128 (0x81) must be rejected
+  assert leb128_decode_u64([129], 0).is_none()
+  // >10 continuation bytes must be rejected
+  assert leb128_decode_u64([129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 1], 0).is_none()
+  // Negative zigzag input rejected
+  assert zigzag_decode(-1).is_none()
+
+  // Protobuf: field_num == 0 (tag 0x00), wire_type 3 (group), truncated length-delimited
+  assert proto_decode_fields([0, 1], default_bounds()).is_none()
+  assert proto_decode_fields([11, 1], default_bounds()).is_none()
+  assert proto_decode_fields([18, 10, 1, 2], default_bounds()).is_none()
+
+  // CBOR: non-canonical 1-byte uint for value < 24 (0x18, 0x05)
+  assert cbor_decode([24, 5], default_bounds()).is_none()
+  // CBOR: trailing garbage after valid uint 1
+  assert cbor_decode([1, 2], default_bounds()).is_none()
+  // CBOR: nesting depth bomb exceeding max_depth = 2
+  let tight = DecodeBounds { max_bytes: 1024, max_depth: 2, max_items: 100 }
+  // [[[0]]] -> 0x81 0x81 0x81 0x00 (depth 3)
+  assert cbor_decode([129, 129, 129, 0], tight).is_none()
+
+  // Canonical frame: tampered checksum or bad magic
+  let good = match canon_encode_frame(1, [10, 20]) { Option::Some(b) => b, Option::None => [] }
+  let bad = list_set(good, good.len() - 1, (good[good.len() - 1] + 1) % 256)
+  assert canon_decode_frame(bad, 1024).is_none()
+  assert canon_decode_frame([0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], 1024).is_none()
+}

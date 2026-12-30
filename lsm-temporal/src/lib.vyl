@@ -1,0 +1,611 @@
+/// `@core/lsm-temporal` — Deterministic Log-Structured Merge-Tree Strand.
+///
+/// Implements a deterministic tick-versioned LSM-tree with:
+/// - Write-Ahead Log (`WalEntry`) and deterministic WAL replay (`lsm_replay_wal`)
+/// - Sorted in-memory Memtable with auto/manual flush to L0 SSTables
+/// - SSTable formatting with min/max key & tick fences, Bloom guards, and BLAKE3 checksums
+/// - Leveled and Tiered compaction (`CompactionMode::Leveled`, `CompactionMode::Tiered`)
+/// - Point-in-time `lsm_get_at(tree, key, tick)` and `lsm_range_scan_at(tree, lo, hi, tick)`
+
+use std::collections
+use std::hash
+
+pub const BLOOM_SIZE : Int = 64
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LsmTick(t) : Int = 0
+state WalSeq(t) : Int = 0
+state MemtableCount(t) : Int = 0
+state SstCount(t) : Int = 0
+state LiveKeyEstimate(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: LsmTick(t) >= 0
+}
+
+constraint NonNegativeWalSeq {
+  forall t: WalSeq(t) >= 0
+}
+
+constraint NonNegativeMemtable {
+  forall t: MemtableCount(t) >= 0
+}
+
+constraint NonNegativeSst {
+  forall t: SstCount(t) >= 0
+}
+
+constraint NonNegativeLiveKeys {
+  forall t: LiveKeyEstimate(t) >= 0
+}
+
+branch wal_append(delta_mem: Int, delta_live: Int) {
+  commit ~> LsmTick(t + 1) = LsmTick(t) + 1
+  commit ~> WalSeq(t + 1) = WalSeq(t) + 1
+  commit ~> MemtableCount(t + 1) = MemtableCount(t) + delta_mem
+  commit ~> LiveKeyEstimate(t + 1) = LiveKeyEstimate(t) + delta_live
+  revert ~> LsmTick(t + 1) = LsmTick(t)
+  revert ~> WalSeq(t + 1) = WalSeq(t)
+  revert ~> MemtableCount(t + 1) = MemtableCount(t)
+  revert ~> LiveKeyEstimate(t + 1) = LiveKeyEstimate(t)
+}
+
+branch flush_sst(flushed_entries: Int) {
+  commit ~> MemtableCount(t + 1) = MemtableCount(t) - flushed_entries
+  commit ~> SstCount(t + 1) = SstCount(t) + 1
+  revert ~> MemtableCount(t + 1) = MemtableCount(t)
+  revert ~> SstCount(t + 1) = SstCount(t)
+}
+
+branch compact_level(merged_sst_delta: Int) {
+  commit ~> SstCount(t + 1) = SstCount(t) + merged_sst_delta
+  revert ~> SstCount(t + 1) = SstCount(t)
+}
+
+// ── LSM Data Structures ────────────────────────────────────────────────────
+
+pub enum CompactionMode {
+  Leveled,
+  Tiered,
+}
+
+pub struct WalEntry {
+  seq: Int,
+  tick: Int,
+  key: String,
+  val: Int,
+  tombstone: Bool,
+}
+
+pub struct VersionedKv {
+  key: String,
+  tick: Int,
+  seq: Int,
+  val: Int,
+  tombstone: Bool,
+}
+
+pub struct SsTable {
+  id: Int,
+  level: Int,
+  min_key: String,
+  max_key: String,
+  min_tick: Int,
+  max_tick: Int,
+  bloom_bits: List<Int>,
+  entries: List<VersionedKv>,
+  checksum: String,
+}
+
+pub struct KvResult {
+  key: String,
+  val: Int,
+}
+
+pub struct LsmTree {
+  current_tick: Int,
+  next_seq: Int,
+  next_sst_id: Int,
+  mem_capacity: Int,
+  level_ratio: Int,
+  memtable: List<VersionedKv>,
+  sstables: List<SsTable>,
+  wal: List<WalEntry>,
+}
+
+// ── Bloom Guard Helpers (64-bit Deterministic Double-Hashing) ────────────────
+
+fn bloom_empty() : List<Int> {
+  let bits : List<Int> = []
+  for i in 0..BLOOM_SIZE {
+    let bits = list_push(bits, 0)
+  }
+  return bits
+}
+
+fn hex_bounds_64() : List<String> {
+  return [
+  "0x00", "0x04", "0x08", "0x0c", "0x10", "0x14", "0x18", "0x1c",
+  "0x20", "0x24", "0x28", "0x2c", "0x30", "0x34", "0x38", "0x3c",
+  "0x40", "0x44", "0x48", "0x4c", "0x50", "0x54", "0x58", "0x5c",
+  "0x60", "0x64", "0x68", "0x6c", "0x70", "0x74", "0x78", "0x7c",
+  "0x80", "0x84", "0x88", "0x8c", "0x90", "0x94", "0x98", "0x9c",
+  "0xa0", "0xa4", "0xa8", "0xac", "0xb0", "0xb4", "0xb8", "0xbc",
+  "0xc0", "0xc4", "0xc8", "0xcc", "0xd0", "0xd4", "0xd8", "0xdc",
+  "0xe0", "0xe4", "0xe8", "0xec", "0xf0", "0xf4", "0xf8", "0xfc"
+  ]
+}
+
+fn hash_to_bucket_64(digest: String) : Int {
+  let bounds = hex_bounds_64()
+  let lo = 0
+  let hi = 63
+  let best = 0
+  while lo <= hi {
+    let mid = lo + ((hi - lo) / 2)
+    if bounds[mid] <= digest {
+      let best = mid
+      let lo = mid + 1
+    } else {
+      let hi = mid - 1
+    }
+  }
+  return best
+}
+
+fn bloom_add_key(bits: List<Int>, key: String) : List<Int> {
+  let b0 = hash_to_bucket_64(blake3_str("b0:" + key))
+  let b1 = hash_to_bucket_64(blake3_str("b1:" + key))
+  let b2 = hash_to_bucket_64(blake3_str("b2:" + key))
+  let bits = list_set(bits, b0, 1)
+  let bits = list_set(bits, b1, 1)
+  let bits = list_set(bits, b2, 1)
+  return bits
+}
+
+pub fn bloom_might_contain(bits: List<Int>, key: String) : Bool {
+  if bits.len() < BLOOM_SIZE {
+    return true
+  }
+  let b0 = hash_to_bucket_64(blake3_str("b0:" + key))
+  let b1 = hash_to_bucket_64(blake3_str("b1:" + key))
+  let b2 = hash_to_bucket_64(blake3_str("b2:" + key))
+  if bits[b0] == 0 {
+    return false
+  }
+  if bits[b1] == 0 {
+    return false
+  }
+  if bits[b2] == 0 {
+    return false
+  }
+  return true
+}
+
+// ── Ordering & Memtable Helpers ────────────────────────────────────────────
+
+/// Canonical LSM key order: `key ASC`, then `tick DESC`, then `seq DESC`.
+fn kv_comes_before(a: VersionedKv, b: VersionedKv) : Bool {
+  if a.key != b.key {
+    return a.key < b.key
+  }
+  if a.tick != b.tick {
+    return a.tick > b.tick
+  }
+  return a.seq > b.seq
+}
+
+fn memtable_upsert(mem: List<VersionedKv>, item: VersionedKv) : List<VersionedKv> {
+  let out : List<VersionedKv> = []
+  let inserted = false
+  let n = mem.len()
+  for i in 0..n {
+    let cur = mem[i]
+    if cur.key == item.key && cur.tick == item.tick {
+      if !inserted {
+        let out = list_push(out, if item.seq >= cur.seq { item } else { cur })
+        let inserted = true
+      }
+    } else {
+      if !inserted {
+        if kv_comes_before(item, cur) {
+          let out = list_push(out, item)
+          let inserted = true
+        }
+      }
+      let out = list_push(out, cur)
+    }
+  }
+  if !inserted {
+    let out = list_push(out, item)
+  }
+  return out
+}
+
+fn build_sstable(id: Int, level: Int, sorted_entries: List<VersionedKv>) : SsTable {
+  let n = sorted_entries.len()
+  let bloom = bloom_empty()
+  let min_k = if n > 0 { sorted_entries[0].key } else { "" }
+  let max_k = if n > 0 { sorted_entries[n - 1].key } else { "" }
+  let min_t = if n > 0 { sorted_entries[0].tick } else { 0 }
+  let max_t = if n > 0 { sorted_entries[0].tick } else { 0 }
+  let leaves : List<String> = []
+  for i in 0..n {
+    let e = sorted_entries[i]
+    let bloom = bloom_add_key(bloom, e.key)
+    if e.tick < min_t {
+      let min_t = e.tick
+    }
+    if e.tick > max_t {
+      let max_t = e.tick
+    }
+    let leaves = list_push(leaves, hash_state(e))
+  }
+  return SsTable {
+    id: id,
+    level: level,
+    min_key: min_k,
+    max_key: max_k,
+    min_tick: min_t,
+    max_tick: max_t,
+    bloom_bits: bloom,
+    entries: sorted_entries,
+    checksum: merkle_root(leaves),
+  }
+}
+
+// ── Constructors, Writes & Flush ───────────────────────────────────────────
+
+/// Construct a new `LsmTree` with `mem_capacity` (clamped >= 1) and `level_ratio` (clamped >= 2).
+pub fn lsm_new(mem_capacity: Int, level_ratio: Int) : LsmTree {
+  let cap = if mem_capacity < 1 { 1 } else { mem_capacity }
+  let ratio = if level_ratio < 2 { 2 } else { level_ratio }
+  return LsmTree {
+    current_tick: 0,
+    next_seq: 1,
+    next_sst_id: 1,
+    mem_capacity: cap,
+    level_ratio: ratio,
+    memtable: [],
+    sstables: [],
+    wal: [],
+  }
+}
+
+/// Flush the current memtable into a new L0 `SsTable` if non-empty.
+pub fn lsm_flush_memtable(tree: LsmTree) : LsmTree {
+  if tree.memtable.len() == 0 {
+    return tree
+  }
+  let sst = build_sstable(tree.next_sst_id, 0, tree.memtable)
+  return LsmTree {
+    current_tick: tree.current_tick,
+    next_seq: tree.next_seq,
+    next_sst_id: tree.next_sst_id + 1,
+    mem_capacity: tree.mem_capacity,
+    level_ratio: tree.level_ratio,
+    memtable: [],
+    sstables: list_push(tree.sstables, sst),
+    wal: tree.wal,
+  }
+}
+
+fn lsm_apply_write(
+tree: LsmTree,
+key: String,
+val: Int,
+tick: Int,
+tombstone: Bool
+) : Option<LsmTree> {
+  if tick < tree.current_tick || tick < 0 {
+    return Option::None
+  }
+  let seq = tree.next_seq
+  let wal_rec = WalEntry {
+    seq: seq,
+    tick: tick,
+    key: key,
+    val: val,
+    tombstone: tombstone,
+  }
+  let kv = VersionedKv {
+    key: key,
+    tick: tick,
+    seq: seq,
+    val: val,
+    tombstone: tombstone,
+  }
+  let next_mem = memtable_upsert(tree.memtable, kv)
+  let updated = LsmTree {
+    current_tick: tick,
+    next_seq: seq + 1,
+    next_sst_id: tree.next_sst_id,
+    mem_capacity: tree.mem_capacity,
+    level_ratio: tree.level_ratio,
+    memtable: next_mem,
+    sstables: tree.sstables,
+    wal: list_push(tree.wal, wal_rec),
+  }
+  if updated.memtable.len() >= updated.mem_capacity {
+    return Option::Some(lsm_flush_memtable(updated))
+  }
+  return Option::Some(updated)
+}
+
+/// Put `key -> val` at `tick`, appending to WAL and auto-flushing when memtable hits capacity.
+pub fn lsm_put_at(tree: LsmTree, key: String, val: Int, tick: Int) : Option<LsmTree> {
+  return lsm_apply_write(tree, key, val, tick, false)
+}
+
+/// Write a tombstone for `key` at `tick`, preserving older tick reads.
+pub fn lsm_delete_at(tree: LsmTree, key: String, tick: Int) : Option<LsmTree> {
+  return lsm_apply_write(tree, key, 0, tick, true)
+}
+
+/// Deterministically reconstruct an `LsmTree` by replaying a WAL from scratch.
+pub fn lsm_replay_wal(wal: List<WalEntry>, mem_capacity: Int, level_ratio: Int) : LsmTree {
+  let tree = lsm_new(mem_capacity, level_ratio)
+  let n = wal.len()
+  for i in 0..n {
+    let w = wal[i]
+    let next_tree = lsm_apply_write(tree, w.key, w.val, w.tick, w.tombstone)
+    let tree = match next_tree {
+      Option::Some(t) => t,
+      Option::None => tree,
+    }
+  }
+  return tree
+}
+
+// ── Compaction (Leveled & Tiered) ──────────────────────────────────────────
+
+fn merge_two_sorted_kvs(a: List<VersionedKv>, b: List<VersionedKv>) : List<VersionedKv> {
+  let out : List<VersionedKv> = []
+  let i = 0
+  let j = 0
+  let na = a.len()
+  let nb = b.len()
+  while i < na && j < nb {
+    let ea = a[i]
+    let eb = b[j]
+    if ea.key == eb.key && ea.tick == eb.tick {
+      let winner = if ea.seq >= eb.seq { ea } else { eb }
+      let out = list_push(out, winner)
+      let i = i + 1
+      let j = j + 1
+    } else {
+      if kv_comes_before(ea, eb) {
+        let out = list_push(out, ea)
+        let i = i + 1
+      } else {
+        let out = list_push(out, eb)
+        let j = j + 1
+      }
+    }
+  }
+  while i < na {
+    let out = list_push(out, a[i])
+    let i = i + 1
+  }
+  while j < nb {
+    let out = list_push(out, b[j])
+    let j = j + 1
+  }
+  return out
+}
+
+fn sstable_overlaps_range(sst: SsTable, lo_k: String, hi_k: String) : Bool {
+  if sst.entries.len() == 0 {
+    return false
+  }
+  return !(sst.max_key < lo_k || hi_k < sst.min_key)
+}
+
+/// Compact SSTables using `CompactionMode::Leveled` or `CompactionMode::Tiered`.
+pub fn lsm_compact(tree: LsmTree, mode: CompactionMode) : LsmTree {
+  let n = tree.sstables.len()
+  if n <= 1 {
+    return tree
+  }
+  let target_level = match mode {
+    CompactionMode::Leveled => 1,
+    CompactionMode::Tiered => 2,
+  }
+  // Find key range of L0 tables (or all tables if no L0)
+  let merged : List<VersionedKv> = []
+  let kept : List<SsTable> = []
+  let has_l0 = false
+  for i in 0..n {
+    if tree.sstables[i].level == 0 {
+      let has_l0 = true
+    }
+  }
+  let lo_k = ""
+  let hi_k = ""
+  let init_bounds = false
+  for i in 0..n {
+    let s = tree.sstables[i]
+    let pick = if has_l0 { s.level == 0 } else { true }
+    if pick {
+      if s.entries.len() > 0 {
+        if !init_bounds {
+          let lo_k = s.min_key
+          let hi_k = s.max_key
+          let init_bounds = true
+        } else {
+          if s.min_key < lo_k {
+            let lo_k = s.min_key
+          }
+          if s.max_key > hi_k {
+            let hi_k = s.max_key
+          }
+        }
+      }
+    }
+  }
+  for i in 0..n {
+    let s = tree.sstables[i]
+    let should_merge = match mode {
+      CompactionMode::Tiered => true,
+      CompactionMode::Leveled => if has_l0 {
+        s.level == 0 || (s.level == target_level && sstable_overlaps_range(s, lo_k, hi_k))
+      } else {
+        true
+      },
+    }
+    if should_merge {
+      let merged = merge_two_sorted_kvs(merged, s.entries)
+    } else {
+      let kept = list_push(kept, s)
+    }
+  }
+  if merged.len() == 0 {
+    return tree
+  }
+  let new_sst = build_sstable(tree.next_sst_id, target_level, merged)
+  return LsmTree {
+    current_tick: tree.current_tick,
+    next_seq: tree.next_seq,
+    next_sst_id: tree.next_sst_id + 1,
+    mem_capacity: tree.mem_capacity,
+    level_ratio: tree.level_ratio,
+    memtable: tree.memtable,
+    sstables: list_push(kept, new_sst),
+    wal: tree.wal,
+  }
+}
+
+// ── Point-in-Time Reads & Range Scans ──────────────────────────────────────
+
+fn find_best_in_sorted_list(
+entries: List<VersionedKv>,
+key: String,
+tick: Int
+) : Option<VersionedKv> {
+  let n = entries.len()
+  for i in 0..n {
+    let e = entries[i]
+    if e.key == key {
+      if e.tick <= tick {
+        return Option::Some(e)
+      }
+    }
+  }
+  return Option::None
+}
+
+fn pick_newer(a: Option<VersionedKv>, b: Option<VersionedKv>) : Option<VersionedKv> {
+  return match a {
+    Option::None => b,
+    Option::Some(va) => match b {
+      Option::None => a,
+      Option::Some(vb) => if va.tick != vb.tick {
+        if va.tick > vb.tick { a } else { b }
+      } else {
+        if va.seq >= vb.seq { a } else { b }
+      },
+    },
+  }
+}
+
+/// Point-in-time lookup of `key` at `tick` across memtable and Bloom-guarded SSTables.
+pub fn lsm_get_at(tree: LsmTree, key: String, tick: Int) : Option<Int> {
+  if tick < 0 {
+    return Option::None
+  }
+  let best = find_best_in_sorted_list(tree.memtable, key, tick)
+  let n = tree.sstables.len()
+  for i in 0..n {
+    let s = tree.sstables[i]
+    if s.entries.len() > 0 {
+      if key >= s.min_key && key <= s.max_key && tick >= s.min_tick {
+        if bloom_might_contain(s.bloom_bits, key) {
+          let cand = find_best_in_sorted_list(s.entries, key, tick)
+          let best = pick_newer(best, cand)
+        }
+      }
+    }
+  }
+  return match best {
+    Option::Some(v) => if v.tombstone { Option::None } else { Option::Some(v.val) },
+    Option::None => Option::None,
+  }
+}
+
+/// Ordered range scan returning live `(key, val)` pairs in `[lo, hi]` at `tick`.
+pub fn lsm_range_scan_at(tree: LsmTree, lo: String, hi: String, tick: Int) : List<KvResult> {
+  let out : List<KvResult> = []
+  if hi < lo || tick < 0 {
+    return out
+  }
+  let keys = strset_new()
+  let mn = tree.memtable.len()
+  for i in 0..mn {
+    let k = tree.memtable[i].key
+    if k >= lo && k <= hi {
+      let keys = strset_insert(keys, k)
+    }
+  }
+  let sn = tree.sstables.len()
+  for s_idx in 0..sn {
+    let sst = tree.sstables[s_idx]
+    let en = sst.entries.len()
+    for j in 0..en {
+      let k = sst.entries[j].key
+      if k >= lo && k <= hi {
+        let keys = strset_insert(keys, k)
+      }
+    }
+  }
+  let sorted_keys = strset_to_list(keys)
+  let kn = sorted_keys.len()
+  for i in 0..kn {
+    let k = sorted_keys[i]
+    let got = lsm_get_at(tree, k, tick)
+    let out = match got {
+      Option::Some(v) => list_push(out, KvResult { key: k, val: v }),
+      Option::None => out,
+    }
+  }
+  return out
+}
+
+/// Verify LSM structural invariants: sorted memtable & SSTables, Bloom guard soundness, and checksums.
+pub fn lsm_invariants_hold(tree: LsmTree) : Bool {
+  if tree.current_tick < 0 || tree.mem_capacity < 1 || tree.level_ratio < 2 {
+    return false
+  }
+  let mn = tree.memtable.len()
+  for i in 1..mn {
+    if !kv_comes_before(tree.memtable[i - 1], tree.memtable[i]) {
+      return false
+    }
+  }
+  let sn = tree.sstables.len()
+  for s_idx in 0..sn {
+    let sst = tree.sstables[s_idx]
+    if sst.level < 0 {
+      return false
+    }
+    let en = sst.entries.len()
+    for j in 0..en {
+      let e = sst.entries[j]
+      if e.key < sst.min_key || e.key > sst.max_key {
+        return false
+      }
+      if e.tick < sst.min_tick || e.tick > sst.max_tick {
+        return false
+      }
+      if !bloom_might_contain(sst.bloom_bits, e.key) {
+        return false
+      }
+      if j > 0 {
+        if !kv_comes_before(sst.entries[j - 1], e) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}

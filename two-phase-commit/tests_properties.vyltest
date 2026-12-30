@@ -1,0 +1,61 @@
+/// Property-based, WAL recovery & heuristic reconciliation tests (● VERIFIED) for `@veyll/two-phase-commit`.
+
+use src::lib
+
+test property_2pc_unanimous_commit_and_wal_recovery {
+  let c0 = tpc_cluster_new("tx-100", TpcVariant::Standard, ["p1", "p2"])
+  let c1 = tpc_begin_prepare(c0)
+  let c2 = tpc_participant_vote(c1, "p1", true)
+  let c3 = tpc_participant_vote(c2, "p2", true)
+  let c4 = tpc_coordinator_decide(c3)
+  let c5 = tpc_deliver_decision(c4)
+
+  let is_committed = match c5.coord_state { CoordState::Committed => true, _ => false }
+  assert is_committed
+  assert c5.heuristic_conflicts.len() == 0
+  assert c5.rolled_back_undos.len() == 0
+
+  // Crash recovery from WAL yields Committed
+  let rec = tpc_crash_recover_coordinator(c5)
+  assert match rec { CoordState::Committed => true, _ => false }
+}
+
+test property_2pc_presumed_abort_and_saga_rollback {
+  let c0 = tpc_cluster_new("tx-101", TpcVariant::PresumedAbort, ["p1", "p2"])
+  let c1 = tpc_begin_prepare(c0)
+  // p1 votes yes (logged to SagaLog), p2 votes no
+  let c2 = tpc_participant_vote(c1, "p1", true)
+  let c3 = tpc_participant_vote(c2, "p2", false)
+  let c4 = tpc_coordinator_decide(c3)
+  let c5 = tpc_deliver_decision(c4)
+
+  assert match c5.coord_state { CoordState::Aborted => true, _ => false }
+  // PresumedAbort recovers Aborted without explicit ABORT WAL record
+  assert match tpc_crash_recover_coordinator(c5) { CoordState::Aborted => true, _ => false }
+  // SagaLog rollback produces undo payload for p1
+  assert c5.rolled_back_undos.len() == 1
+  assert c5.rolled_back_undos[0] == "undo:tx-101:p1"
+}
+
+test property_2pc_heuristic_mismatch_detection {
+  let c0 = tpc_begin_prepare(tpc_cluster_new("tx-102", TpcVariant::Standard, ["p1", "p2"]))
+  let c1 = tpc_participant_vote(c0, "p1", true)
+  let c2 = tpc_participant_vote(c1, "p2", false)
+  // p1 heuristically commits before receiving coordinator's Aborted decision
+  let c3 = tpc_participant_heuristic_decide(c2, "p1", true)
+  let c4 = tpc_coordinator_decide(c3)
+  let c5 = tpc_deliver_decision(c4)
+
+  assert c5.heuristic_conflicts.len() == 1
+  assert c5.heuristic_conflicts[0] == "HEURISTIC_MISMATCH:p1"
+}
+
+test witness_reversible_2pc_strand {
+  tpc_record_vote(1, 0)
+  tpc_record_vote(1, 0)
+  tpc_finalize_decision(2, 1)
+  assert CoordPhase(3) == 2
+  assert YesVotes(3) == 2
+  assert NoVotes(3) == 0
+  assert WalEntries(3) == 3
+}

@@ -1,0 +1,141 @@
+/// `@veyll/partition-laws` — Formal Network Partition & Split-Brain Prevention Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::sync` and `std::graph`.
+
+use std::sync
+use std::graph
+
+// ── Domain Variants & Structures ───────────────────────────────────────────
+
+pub enum PartitionRole {
+  MajorityLeader,
+  MinorityReadOnly,
+  IsolatedFenced,
+}
+
+pub struct PartitionGroup {
+  name: String,
+  nodes: List<String>,
+  total_cluster: Int,
+  has_quorum: Bool,
+  write_enabled: Bool,
+  fence_token: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state TotalNodes(t) : Int = 5
+state PrimaryWritable(t) : Int = 1
+state MinorityWrites(t) : Int = 0
+state QuorumThreshold(t) : Int = 3
+state ActiveFenceToken(t) : Int = 10
+state StaleFenceToken(t) : Int = 9
+state ActiveLeaseCount(t) : Int = 1
+state DivergentReplicasAfterHeal(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// At most one partition may hold write authority at any tick (split-brain impossibility).
+constraint NoSplitBrainWriters {
+  forall t: PrimaryWritable(t) <= 1
+}
+
+/// Minority partitions must degrade to read-only (zero writes).
+constraint MinorityReadOnly {
+  forall t: MinorityWrites(t) == 0
+}
+
+/// Majority quorum intersection: `2 * Q > N` guarantees any two quorums overlap.
+constraint QuorumIntersectionNonEmpty {
+  forall t: (2 * QuorumThreshold(t)) > TotalNodes(t)
+}
+
+/// Active fencing token strictly dominates any stale/fenced token.
+constraint FencingTokenMonotonic {
+  forall t: ActiveFenceToken(t) > StaleFenceToken(t)
+}
+
+/// At most one exclusivity lease may be active at any tick.
+constraint AtMostOneActiveLease {
+  forall t: ActiveLeaseCount(t) <= 1
+}
+
+/// After partition heal and quorum sync, zero replicas remain divergent.
+constraint QuorumHealConverged {
+  forall t: DivergentReplicasAfterHeal(t) == 0
+}
+
+// ── Pure Domain Calculators & Partition Validators ─────────────────────────
+
+/// Strict majority quorum size `floor(N / 2) + 1`.
+pub fn quorum_size_majority(total_nodes: Int) : Int {
+  let n = max(1, total_nodes)
+  return (n / 2) + 1
+}
+
+/// Return true if `group_size` forms a strict majority of `total_nodes`.
+pub fn is_majority_quorum(group_size: Int, total_nodes: Int) : Bool {
+  return total_nodes >= 1 && group_size >= quorum_size_majority(total_nodes)
+}
+
+/// Split-brain impossibility: two disjoint partitions cannot both hold a majority quorum.
+pub fn split_brain_impossible(group_a_size: Int, group_b_size: Int, total_nodes: Int) : Bool {
+  if group_a_size + group_b_size > total_nodes {
+    return false
+  }
+  return !(is_majority_quorum(group_a_size, total_nodes) && is_majority_quorum(group_b_size, total_nodes))
+}
+
+/// Minority read-only degradation: writes are permitted iff the partition holds majority quorum.
+pub fn minority_degradation_valid(p: PartitionGroup) : Bool {
+  let actual_quorum = is_majority_quorum(p.nodes.len(), p.total_cluster)
+  if !actual_quorum && p.write_enabled {
+    return false
+  }
+  return p.has_quorum == actual_quorum
+}
+
+/// Fencing isolation: a storage/resource server accepts a write iff `request_token >= active_token`.
+pub fn fencing_allows_write(active_token: Int, request_token: Int) : Bool {
+  return request_token >= active_token && request_token > 0
+}
+
+/// Detect an asymmetric partition between `a` and `b` in the reachability graph `g`.
+pub fn is_asymmetric_partition(g: Graph, a: String, b: String) : Bool {
+  return graph_has_path(g, a, b) != graph_has_path(g, b, a)
+}
+
+/// Return true if every pair of nodes in `nodes` can reach each other in `g`.
+pub fn cluster_is_fully_connected(g: Graph, nodes: List<String>) : Bool {
+  let n = nodes.len()
+  for i in 0..n {
+    for j in 0..n {
+      if i != j {
+        if !graph_has_path(g, nodes[i], nodes[j]) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+/// Verify that two leases do not overlap at logical tick `t`.
+pub fn lease_exclusivity_holds(a: Lease, b: Lease, tick: Int) : Bool {
+  return !(lease_is_active(a, tick) && lease_is_active(b, tick))
+}
+
+/// Verify that all replicas converged to identical state hashes after partition heal.
+pub fn heal_converged(state_hashes: List<Int>) : Bool {
+  let n = state_hashes.len()
+  if n <= 1 {
+    return true
+  }
+  let target = state_hashes[0]
+  for i in 1..n {
+    if state_hashes[i] != target {
+      return false
+    }
+  }
+  return true
+}

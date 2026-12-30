@@ -1,0 +1,17 @@
+[package]
+name = "@core/history-vec"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Persistent RRB-tree vector with O(log_32 N) random access, concatenation, slicing, and full per-tick time-travel reads."
+license = "MIT OR Apache-2.0"
+keywords = ["rrb-tree", "persistent-vector", "time-travel", "slicing", "concat", "immutable"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: VecTick(t) >= 0"
+NonNegativeLen = "forall t: VecLen(t) >= 0"
+RootCountPositive = "forall t: RootCount(t) >= 1"
+TreeBalanced = "forall t: RrbInvariantOk(t) == 1"

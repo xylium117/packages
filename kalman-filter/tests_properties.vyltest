@@ -1,0 +1,70 @@
+use src::lib
+
+fn run_cv_tracking() : Bool {
+  let dt = 1.0
+  let f_mat = [1.0, dt, 0.0, 1.0]
+  let q_mat = [0.01, 0.0, 0.0, 0.01]
+  let h_mat = [1.0, 0.0]
+  let r_mat = [0.25]
+
+  let est = KalmanEstimate {
+    x: [0.0, 0.0],
+    cov: [10.0, 0.0, 0.0, 10.0],
+    dim: 2,
+  }
+
+  let meas = [1.0, 2.0, 3.0, 4.0, 5.0]
+  for i in 0..meas.len() {
+    let pred = kf_predict(est, f_mat, [], [], q_mat)
+    let step = kf_update(pred, [meas[i]], h_mat, r_mat)
+    let est = step.est
+    if est.cov[0] <= 0.0 || est.cov[3] <= 0.0 {
+      return false
+    }
+  }
+  return abs(est.x[0] - 5.0) < 0.5
+}
+
+test property_linear_kf_constant_velocity_tracking {
+  assert run_cv_tracking()
+}
+
+test property_ukf_sigma_points_recover_mean_and_cov {
+  let est = KalmanEstimate {
+    x: [2.0, -1.0],
+    cov: [1.5, 0.3, 0.3, 0.8],
+    dim: 2,
+  }
+  let sp = ukf_sigma_points(est, 0.5, 2.0, 0.0)
+  let q0 = mat_zeros(2, 2)
+  let rec = ukf_predict_from_propagated(sp.points, sp.wm, sp.wc, 2, q0)
+  assert abs(rec.x[0] - 2.0) < 0.0000000001
+  assert abs(rec.x[1] + 1.0) < 0.0000000001
+  assert abs(rec.cov[0] - 1.5) < 0.0000000001
+  assert abs(rec.cov[1] - 0.3) < 0.0000000001
+  assert abs(rec.cov[3] - 0.8) < 0.0000000001
+}
+
+test property_rts_smoother_reduces_uncertainty {
+  let f = [1.0, 0.0, 0.0, 1.0]
+  let q = [0.1, 0.0, 0.0, 0.1]
+  let h = [1.0, 0.0, 0.0, 1.0]
+  let r = [1.0, 0.0, 0.0, 1.0]
+
+  let e0 = KalmanEstimate { x: [0.0, 0.0], cov: [2.0, 0.0, 0.0, 2.0], dim: 2 }
+  let p1 = kf_predict(e0, f, [], [], q)
+  let u1 = kf_update(p1, [1.0, 1.0], h, r)
+  let p2 = kf_predict(u1.est, f, [], [], q)
+  let u2 = kf_update(p2, [2.0, 2.0], h, r)
+
+  let rts = rts_smooth([e0, u1.est, u2.est], [f, f], [q, q])
+  assert rts.smoothed.len() == 3
+  assert rts.smoothed[1].cov[0] <= u1.est.cov[0] + 0.000000001
+}
+
+test witness_reversible_filter_branch {
+  record_filter_step(10, 0, 1)
+  assert FilterSteps(1) == 10
+  assert CovJitterCount(1) == 0
+  assert CovPsdValid(1) == 1
+}

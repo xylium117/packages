@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x21e58865dfbda857d16182ceed1c74997b54f4aad31e412d62bddd240c839270",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "LeftBuffered",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0x46435af447b94f6072e984901d9be513d76e3641eaba4b60c3d83159d65454f0",
+  "proof": {
+    "key": "LeftBuffered",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          190,
+          6,
+          144,
+          168,
+          172,
+          248,
+          106,
+          35,
+          211,
+          250,
+          220,
+          166,
+          51,
+          141,
+          83,
+          173,
+          83,
+          86,
+          38,
+          46,
+          95,
+          213,
+          182,
+          33,
+          138,
+          41,
+          172,
+          57,
+          251,
+          23,
+          204,
+          121
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xa3ebc89b80882acfce6d2e4d387b22e8a41b587c2859002d9c641b76c81c26a6"
+}

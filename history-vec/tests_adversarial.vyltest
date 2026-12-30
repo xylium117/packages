@@ -1,0 +1,32 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/history-vec`.
+
+use src::lib
+
+test pruned_negative_len_and_tick_branches {
+  // push_elem(-1) violates NonNegativeLen (0 + (-1) < 0) -> commit pruned, revert survives
+  push_elem(-1)
+  assert VecLen(1) == 0
+
+  // rollback_vec(-3, 0) violates NonNegativeTick -> commit pruned, revert survives
+  rollback_vec(-3, 0)
+  assert VecTick(2) == 0
+}
+
+test adversarial_oob_and_backward_ticks {
+  let v0 = hvec_new()
+  let v1 = match hvec_push_at(v0, 42, 5) { Option::Some(v) => v, Option::None => v0 }
+
+  // Backward ticks must be rejected
+  assert hvec_push_at(v1, 99, 4).is_none()
+  assert hvec_set_at(v1, 0, 99, 4).is_none()
+  assert hvec_concat_at(v1, 5, 5, 4).is_none()
+  assert hvec_slice_at(v1, 5, 0, 1, 4).is_none()
+
+  // Out-of-bounds indices and negative ticks
+  assert hvec_get_at(v1, -1, 5).is_none()
+  assert hvec_get_at(v1, 1, 5).is_none()
+  assert hvec_get_at(v1, 0, -1).is_none()
+  assert hvec_set_at(v1, 5, 10, 6).is_none()
+  assert hvec_rollback_to(v1, 6).is_none()
+  assert hvec_rollback_to(v1, -1).is_none()
+}

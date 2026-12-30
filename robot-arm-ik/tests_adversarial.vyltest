@@ -1,0 +1,43 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/robot-arm-ik`.
+
+use src::lib
+
+test pruned_kinematics_safety_violations {
+  // Joint out of range violates JointLimitsValid -> pruned
+  record_arm_motion(1, 1, 10000, 10000)
+  assert KinematicsSteps(1) == 0
+
+  // Manipulability below MinManipulabilityMicro (500) violates SingularityMarginOk -> pruned
+  record_arm_motion(1, 0, 100, 10000)
+  assert KinematicsSteps(2) == 0
+
+  // Torque exceeding MaxTorqueMnm (150000) violates TorqueEnvelopeOk -> pruned
+  record_arm_motion(1, 0, 10000, 200000)
+  assert KinematicsSteps(3) == 0
+
+  // Negative step delta violates KinematicsStepsNonNeg -> pruned
+  record_arm_motion(-1, 0, 10000, 10000)
+  assert KinematicsSteps(4) == 0
+}
+
+test adversarial_invalid_arm_inputs {
+  let arm = [
+    DhLink { a: 0.5, alpha: 0.0, d: 0.0, theta_offset: 0.0, q_min: -1.5, q_max: 1.5, max_torque_nm: 50.0 },
+    DhLink { a: 0.5, alpha: 0.0, d: 0.0, theta_offset: 0.0, q_min: -1.5, q_max: 1.5, max_torque_nm: 50.0 },
+  ]
+  // Joint vector length mismatch
+  assert forward_kinematics(arm, [0.0]).is_none()
+  assert compute_jacobian(arm, [0.0, 0.0, 0.0]).is_none()
+  assert solve_ik_dls(arm, [0.0], Vec3 { x: 0.5, y: 0.0, z: 0.0 }, 0.05, 10, 0.01).is_none()
+
+  // Out-of-limits start configuration in RRT* rejected
+  assert plan_rrt_star(arm, [3.0, 0.0], [0.0, 0.0], [], 0.2, 20).is_none()
+
+  // Excessive external wrench triggers torque limit violation
+  let tau = check_static_torques(arm, [0.0, 0.0], [0.0, 500.0, 0.0, 0.0, 0.0, 0.0])
+  let over_torque = match tau {
+    Option::Some(t) => !t.within_limits,
+    Option::None => false,
+  }
+  assert over_torque
+}

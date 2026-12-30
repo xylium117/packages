@@ -1,0 +1,421 @@
+/// `@veyll/autodiff` — Forward-Mode Dual Numbers & Reverse-Mode Tape AD (Strand).
+
+use std::math
+use std::collections
+
+state TapeNodesCount(t) : Int = 0
+state BackwardPasses(t) : Int = 0
+state CheckpointsActive(t) : Int = 0
+
+constraint NodesNonNeg {
+  forall t: TapeNodesCount(t) >= 0
+}
+
+constraint PassesNonNeg {
+  forall t: BackwardPasses(t) >= 0
+}
+
+constraint CheckpointsNonNeg {
+  forall t: CheckpointsActive(t) >= 0
+}
+
+branch record_ad_pass(next_nodes: Int, next_passes: Int, next_cps: Int) {
+  commit ~> TapeNodesCount(t + 1) = next_nodes
+  commit ~> BackwardPasses(t + 1) = BackwardPasses(t) + next_passes
+  commit ~> CheckpointsActive(t + 1) = next_cps
+  revert ~> TapeNodesCount(t + 1) = TapeNodesCount(t)
+  revert ~> BackwardPasses(t + 1) = BackwardPasses(t)
+  revert ~> CheckpointsActive(t + 1) = CheckpointsActive(t)
+}
+
+pub struct Dual {
+  val: Float,
+  deriv: Float,
+}
+
+pub enum OpKind {
+  Input,
+  Const,
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Neg,
+  PowConst,
+  Sqrt,
+  Exp,
+  Ln,
+  Sin,
+  Cos,
+  Tanh,
+  Sigmoid,
+  Relu,
+}
+
+pub struct TapeNode {
+  op: OpKind,
+  lhs: Int,
+  rhs: Int,
+  aux: Float,
+  val: Float,
+}
+
+pub struct Tape {
+  nodes: List<TapeNode>,
+  checkpoint_marks: List<Int>,
+}
+
+pub struct VarRef {
+  id: Int,
+}
+
+pub struct GradCheckResult {
+  fd_grad: Float,
+  ad_grad: Float,
+  abs_err: Float,
+  rel_err: Float,
+  passed: Bool,
+}
+
+// --- Forward-Mode Dual Numbers ---
+
+pub fn dual_const(v: Float) : Dual {
+  return Dual { val: v, deriv: 0.0 }
+}
+
+pub fn dual_var(v: Float) : Dual {
+  return Dual { val: v, deriv: 1.0 }
+}
+
+pub fn dual_new(v: Float, d: Float) : Dual {
+  return Dual { val: v, deriv: d }
+}
+
+pub fn dual_add(a: Dual, b: Dual) : Dual {
+  return Dual { val: a.val + b.val, deriv: a.deriv + b.deriv }
+}
+
+pub fn dual_sub(a: Dual, b: Dual) : Dual {
+  return Dual { val: a.val - b.val, deriv: a.deriv - b.deriv }
+}
+
+pub fn dual_neg(a: Dual) : Dual {
+  return Dual { val: -a.val, deriv: -a.deriv }
+}
+
+pub fn dual_mul(a: Dual, b: Dual) : Dual {
+  return Dual {
+    val: a.val * b.val,
+    deriv: a.deriv * b.val + a.val * b.deriv,
+  }
+}
+
+pub fn dual_div(a: Dual, b: Dual) : Dual {
+  let denom = b.val * b.val
+  if denom <= 0.0 {
+    return Dual { val: 0.0, deriv: 0.0 }
+  }
+  return Dual {
+    val: a.val / b.val,
+    deriv: (a.deriv * b.val - a.val * b.deriv) / denom,
+  }
+}
+
+pub fn dual_pow(a: Dual, p: Float) : Dual {
+  let v = pow_float(a.val, p)
+  let d = 0.0
+  if p != 0.0 {
+    if abs(a.val) > 0.0 {
+      let d = p * pow_float(a.val, p - 1.0) * a.deriv
+    }
+  }
+  return Dual { val: v, deriv: d }
+}
+
+pub fn dual_sqrt(a: Dual) : Dual {
+  if a.val <= 0.0 {
+    return Dual { val: 0.0, deriv: 0.0 }
+  }
+  let s = sqrt(a.val)
+  return Dual { val: s, deriv: a.deriv / (2.0 * s) }
+}
+
+pub fn dual_exp(a: Dual) : Dual {
+  let e = exp(a.val)
+  return Dual { val: e, deriv: e * a.deriv }
+}
+
+pub fn dual_ln(a: Dual) : Dual {
+  if a.val <= 0.0 {
+    return Dual { val: -700.0, deriv: 0.0 }
+  }
+  return Dual { val: ln(a.val), deriv: a.deriv / a.val }
+}
+
+pub fn dual_sin(a: Dual) : Dual {
+  return Dual { val: sin(a.val), deriv: cos(a.val) * a.deriv }
+}
+
+pub fn dual_cos(a: Dual) : Dual {
+  return Dual { val: cos(a.val), deriv: -sin(a.val) * a.deriv }
+}
+
+pub fn dual_tan(a: Dual) : Dual {
+  let c = cos(a.val)
+  let c2 = c * c
+  if c2 <= 0.0 {
+    return Dual { val: 0.0, deriv: 0.0 }
+  }
+  return Dual { val: tan(a.val), deriv: a.deriv / c2 }
+}
+
+pub fn dual_tanh(a: Dual) : Dual {
+  let e2 = exp(2.0 * a.val)
+  let t = (e2 - 1.0) / (e2 + 1.0)
+  return Dual { val: t, deriv: (1.0 - t * t) * a.deriv }
+}
+
+pub fn dual_sigmoid(a: Dual) : Dual {
+  let s = 1.0 / (1.0 + exp(-a.val))
+  return Dual { val: s, deriv: s * (1.0 - s) * a.deriv }
+}
+
+pub fn dual_relu(a: Dual) : Dual {
+  if a.val > 0.0 {
+    return a
+  }
+  return Dual { val: 0.0, deriv: 0.0 }
+}
+
+// --- Reverse-Mode Tape AD ---
+
+pub fn tape_new() : Tape {
+  return Tape { nodes: [], checkpoint_marks: [] }
+}
+
+fn tape_push(t: Tape, node: TapeNode) : (Tape, VarRef) {
+  let id = t.nodes.len()
+  let next_nodes = list_push(t.nodes, node)
+  let next_t = Tape { nodes: next_nodes, checkpoint_marks: t.checkpoint_marks }
+  return (next_t, VarRef { id: id })
+}
+
+pub fn tape_var(t: Tape, val: Float) : (Tape, VarRef) {
+  return tape_push(t, TapeNode { op: OpKind::Input, lhs: -1, rhs: -1, aux: 0.0, val: val })
+}
+
+pub fn tape_const(t: Tape, val: Float) : (Tape, VarRef) {
+  return tape_push(t, TapeNode { op: OpKind::Const, lhs: -1, rhs: -1, aux: 0.0, val: val })
+}
+
+pub fn tape_val(t: Tape, v: VarRef) : Float {
+  return t.nodes[v.id].val
+}
+
+pub fn tape_add(t: Tape, a: VarRef, b: VarRef) : (Tape, VarRef) {
+  let v = t.nodes[a.id].val + t.nodes[b.id].val
+  return tape_push(t, TapeNode { op: OpKind::Add, lhs: a.id, rhs: b.id, aux: 0.0, val: v })
+}
+
+pub fn tape_sub(t: Tape, a: VarRef, b: VarRef) : (Tape, VarRef) {
+  let v = t.nodes[a.id].val - t.nodes[b.id].val
+  return tape_push(t, TapeNode { op: OpKind::Sub, lhs: a.id, rhs: b.id, aux: 0.0, val: v })
+}
+
+pub fn tape_neg(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let v = -t.nodes[a.id].val
+  return tape_push(t, TapeNode { op: OpKind::Neg, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_mul(t: Tape, a: VarRef, b: VarRef) : (Tape, VarRef) {
+  let v = t.nodes[a.id].val * t.nodes[b.id].val
+  return tape_push(t, TapeNode { op: OpKind::Mul, lhs: a.id, rhs: b.id, aux: 0.0, val: v })
+}
+
+pub fn tape_div(t: Tape, a: VarRef, b: VarRef) : (Tape, VarRef) {
+  let bv = t.nodes[b.id].val
+  let v = 0.0
+  if abs(bv) > 0.0 {
+    let v = t.nodes[a.id].val / bv
+  }
+  return tape_push(t, TapeNode { op: OpKind::Div, lhs: a.id, rhs: b.id, aux: 0.0, val: v })
+}
+
+pub fn tape_pow_const(t: Tape, a: VarRef, p: Float) : (Tape, VarRef) {
+  let v = pow_float(t.nodes[a.id].val, p)
+  return tape_push(t, TapeNode { op: OpKind::PowConst, lhs: a.id, rhs: -1, aux: p, val: v })
+}
+
+pub fn tape_sqrt(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let av = t.nodes[a.id].val
+  let v = 0.0
+  if av > 0.0 {
+    let v = sqrt(av)
+  }
+  return tape_push(t, TapeNode { op: OpKind::Sqrt, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_exp(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let v = exp(t.nodes[a.id].val)
+  return tape_push(t, TapeNode { op: OpKind::Exp, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_ln(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let av = t.nodes[a.id].val
+  let v = -700.0
+  if av > 0.0 {
+    let v = ln(av)
+  }
+  return tape_push(t, TapeNode { op: OpKind::Ln, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_sin(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let v = sin(t.nodes[a.id].val)
+  return tape_push(t, TapeNode { op: OpKind::Sin, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_cos(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let v = cos(t.nodes[a.id].val)
+  return tape_push(t, TapeNode { op: OpKind::Cos, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_tanh(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let av = t.nodes[a.id].val
+  let e2 = exp(2.0 * av)
+  let v = (e2 - 1.0) / (e2 + 1.0)
+  return tape_push(t, TapeNode { op: OpKind::Tanh, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_sigmoid(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let v = 1.0 / (1.0 + exp(-t.nodes[a.id].val))
+  return tape_push(t, TapeNode { op: OpKind::Sigmoid, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_relu(t: Tape, a: VarRef) : (Tape, VarRef) {
+  let av = t.nodes[a.id].val
+  let v = 0.0
+  if av > 0.0 {
+    let v = av
+  }
+  return tape_push(t, TapeNode { op: OpKind::Relu, lhs: a.id, rhs: -1, aux: 0.0, val: v })
+}
+
+pub fn tape_checkpoint(t: Tape) : (Tape, Int) {
+  let mark = t.nodes.len()
+  let cp_idx = t.checkpoint_marks.len()
+  let next_marks = list_push(t.checkpoint_marks, mark)
+  return (Tape { nodes: t.nodes, checkpoint_marks: next_marks }, cp_idx)
+}
+
+pub fn tape_rollback_to_checkpoint(t: Tape, cp_idx: Int) : Tape {
+  if cp_idx < 0 || cp_idx >= t.checkpoint_marks.len() {
+    return t
+  }
+  let mark = t.checkpoint_marks[cp_idx]
+  let new_nodes = list_slice(t.nodes, 0, min(mark, t.nodes.len()))
+  let new_marks = list_slice(t.checkpoint_marks, 0, cp_idx + 1)
+  return Tape { nodes: new_nodes, checkpoint_marks: new_marks }
+}
+
+pub fn tape_backward(t: Tape, root: VarRef) : List<Float> {
+  let n = t.nodes.len()
+  let grads : List<Float> = []
+  for i in 0..n {
+    let grads = list_push(grads, 0.0)
+  }
+  if n == 0 || root.id < 0 || root.id >= n {
+    return grads
+  }
+
+  let grads = list_set(grads, root.id, 1.0)
+  let i = root.id
+  while i >= 0 {
+    let g = grads[i]
+    if g != 0.0 {
+      let node = t.nodes[i]
+      let next_grads = match node.op {
+        OpKind::Input => grads,
+        OpKind::Const => grads,
+        OpKind::Add => {
+          let g1 = list_set(grads, node.lhs, grads[node.lhs] + g)
+          list_set(g1, node.rhs, g1[node.rhs] + g)
+        },
+        OpKind::Sub => {
+          let g1 = list_set(grads, node.lhs, grads[node.lhs] + g)
+          list_set(g1, node.rhs, g1[node.rhs] - g)
+        },
+        OpKind::Neg => list_set(grads, node.lhs, grads[node.lhs] - g),
+        OpKind::Mul => {
+          let lv = t.nodes[node.lhs].val
+          let rv = t.nodes[node.rhs].val
+          let g1 = list_set(grads, node.lhs, grads[node.lhs] + g * rv)
+          list_set(g1, node.rhs, g1[node.rhs] + g * lv)
+        },
+        OpKind::Div => {
+          let lv = t.nodes[node.lhs].val
+          let rv = t.nodes[node.rhs].val
+          if abs(rv) > 0.0 {
+            let g1 = list_set(grads, node.lhs, grads[node.lhs] + g / rv)
+            list_set(g1, node.rhs, g1[node.rhs] - g * lv / (rv * rv))
+          } else {
+            grads
+          }
+        },
+        OpKind::PowConst => {
+          let lv = t.nodes[node.lhs].val
+          let p = node.aux
+          if p != 0.0 && abs(lv) > 0.0 {
+            list_set(grads, node.lhs, grads[node.lhs] + g * p * pow_float(lv, p - 1.0))
+          } else {
+            grads
+          }
+        },
+        OpKind::Sqrt => {
+          if node.val > 0.0 {
+            list_set(grads, node.lhs, grads[node.lhs] + g / (2.0 * node.val))
+          } else {
+            grads
+          }
+        },
+        OpKind::Exp => list_set(grads, node.lhs, grads[node.lhs] + g * node.val),
+        OpKind::Ln => {
+          let lv = t.nodes[node.lhs].val
+          if lv > 0.0 {
+            list_set(grads, node.lhs, grads[node.lhs] + g / lv)
+          } else {
+            grads
+          }
+        },
+        OpKind::Sin => list_set(grads, node.lhs, grads[node.lhs] + g * cos(t.nodes[node.lhs].val)),
+        OpKind::Cos => list_set(grads, node.lhs, grads[node.lhs] - g * sin(t.nodes[node.lhs].val)),
+        OpKind::Tanh => list_set(grads, node.lhs, grads[node.lhs] + g * (1.0 - node.val * node.val)),
+        OpKind::Sigmoid => list_set(grads, node.lhs, grads[node.lhs] + g * node.val * (1.0 - node.val)),
+        OpKind::Relu => {
+          if t.nodes[node.lhs].val > 0.0 {
+            list_set(grads, node.lhs, grads[node.lhs] + g)
+          } else {
+            grads
+          }
+        },
+      }
+      let grads = next_grads
+    }
+    let i = i - 1
+  }
+  return grads
+}
+
+pub fn grad_check(f_plus: Float, f_minus: Float, eps: Float, ad_grad: Float, tol: Float) : GradCheckResult {
+  let fd = (f_plus - f_minus) / (2.0 * eps)
+  let abs_err = abs(fd - ad_grad)
+  let denom = max(0.000000000001, max(abs(fd), abs(ad_grad)))
+  let rel_err = abs_err / denom
+  let passed = abs_err <= tol
+  return GradCheckResult {
+    fd_grad: fd,
+    ad_grad: ad_grad,
+    abs_err: abs_err,
+    rel_err: rel_err,
+    passed: passed,
+  }
+}

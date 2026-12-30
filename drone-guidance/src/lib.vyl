@@ -1,0 +1,308 @@
+/// `@veyll/drone-guidance` — 3D UAV Guidance, Geofencing & Failsafe Suite (Weave).
+///
+/// Implements:
+/// - Unit quaternion attitude representation and 3D vector rotation
+/// - 3D geofence containment & clamping
+/// - Spherical obstacle collision-avoidance potential field
+/// - Battery-return-to-home (RTH) failsafe mode switching
+/// - Multi-waypoint 3D trajectory planning
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state GuidanceTicks(t) : Int = 0
+state GeofenceBreaches(t) : Int = 0
+state CollisionViolations(t) : Int = 0
+state BatteryReservePct(t) : Int = 100
+state MinBatteryReservePct(t) : Int = 15
+
+constraint NonNegativeGuidanceTicks {
+  forall t: GuidanceTicks(t) >= 0
+}
+
+constraint ZeroGeofenceBreaches {
+  forall t: GeofenceBreaches(t) == 0
+}
+
+constraint ZeroCollisionViolations {
+  forall t: CollisionViolations(t) == 0
+}
+
+constraint BatteryReserveMaintained {
+  forall t: BatteryReservePct(t) >= MinBatteryReservePct(t)
+}
+
+branch record_guidance_tick(ticks_delta: Int, fence_breach: Int, col_viol: Int, batt_pct: Int) {
+  commit ~> GuidanceTicks(t + 1) = GuidanceTicks(t) + ticks_delta
+  commit ~> GeofenceBreaches(t + 1) = GeofenceBreaches(t) + fence_breach
+  commit ~> CollisionViolations(t + 1) = CollisionViolations(t) + col_viol
+  commit ~> BatteryReservePct(t + 1) = batt_pct
+  revert ~> GuidanceTicks(t + 1) = GuidanceTicks(t)
+  revert ~> GeofenceBreaches(t + 1) = GeofenceBreaches(t)
+  revert ~> CollisionViolations(t + 1) = CollisionViolations(t)
+  revert ~> BatteryReservePct(t + 1) = BatteryReservePct(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum FlightMode {
+  Takeoff,
+  Cruise,
+  AvoidObstacle,
+  ReturnToHome,
+  Landed,
+}
+
+pub struct Vec3 {
+  x: Float,
+  y: Float,
+  z: Float,
+}
+
+pub struct Quat {
+  w: Float,
+  x: Float,
+  y: Float,
+  z: Float,
+}
+
+pub struct GeofenceBox {
+  min_x: Float,
+  max_x: Float,
+  min_y: Float,
+  max_y: Float,
+  min_z: Float,
+  max_z: Float,
+}
+
+pub struct ObstacleSphere {
+  cx: Float,
+  cy: Float,
+  cz: Float,
+  radius: Float,
+}
+
+pub struct DroneState {
+  pos: Vec3,
+  vel: Vec3,
+  attitude: Quat,
+  battery_pct: Float,
+  mode: FlightMode,
+}
+
+pub struct GuidanceConfig {
+  max_speed: Float,
+  max_accel: Float,
+  safety_margin: Float,
+  rth_battery_pct: Float,
+  home: Vec3,
+  dt: Float,
+}
+
+// ── 3D Vector & Quaternion Math ───────────────────────────────────────────
+
+pub fn vec3_sub(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn vec3_add(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn vec3_scale(v: Vec3, s: Float) : Vec3 {
+  return Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn vec3_mag(v: Vec3) : Float {
+  return sqrt_f(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+pub fn quat_normalize(q: Quat) : Quat {
+  let n = sqrt_f(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+  if n < 0.000000001 {
+    return Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+  }
+  return Quat { w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n }
+}
+
+pub fn quat_from_euler(roll: Float, pitch: Float, yaw: Float) : Quat {
+  let cr = cos_f(roll * 0.5)
+  let sr = sin_f(roll * 0.5)
+  let cp = cos_f(pitch * 0.5)
+  let sp = sin_f(pitch * 0.5)
+  let cy = cos_f(yaw * 0.5)
+  let sy = sin_f(yaw * 0.5)
+  return quat_normalize(Quat {
+    w: cr * cp * cy + sr * sp * sy,
+    x: sr * cp * cy - cr * sp * sy,
+    y: cr * sp * cy + sr * cp * sy,
+    z: cr * cp * sy - sr * sp * cy,
+  })
+}
+
+pub fn quat_rotate_vec(q: Quat, v: Vec3) : Vec3 {
+  let qn = quat_normalize(q)
+  let tx = 2.0 * (qn.y * v.z - qn.z * v.y)
+  let ty = 2.0 * (qn.z * v.x - qn.x * v.z)
+  let tz = 2.0 * (qn.x * v.y - qn.y * v.x)
+  return Vec3 {
+    x: v.x + qn.w * tx + (qn.y * tz - qn.z * ty),
+    y: v.y + qn.w * ty + (qn.z * tx - qn.x * tz),
+    z: v.z + qn.w * tz + (qn.x * ty - qn.y * tx),
+  }
+}
+
+// ── Geofencing & Collision Avoidance ──────────────────────────────────────
+
+fn clamp_val(x: Float, lo: Float, hi: Float) : Float {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+
+pub fn inside_geofence(p: Vec3, fence: GeofenceBox) : Bool {
+  return p.x >= fence.min_x && p.x <= fence.max_x &&
+  p.y >= fence.min_y && p.y <= fence.max_y &&
+  p.z >= fence.min_z && p.z <= fence.max_z
+}
+
+pub fn clamp_to_geofence(p: Vec3, fence: GeofenceBox) : Vec3 {
+  return Vec3 {
+    x: clamp_val(p.x, fence.min_x, fence.max_x),
+    y: clamp_val(p.y, fence.min_y, fence.max_y),
+    z: clamp_val(p.z, fence.min_z, fence.max_z),
+  }
+}
+
+pub fn min_obstacle_clearance(p: Vec3, obstacles: List<ObstacleSphere>) : Float {
+  let min_clr = 1000000.0
+  for i in 0..obstacles.len() {
+    let ob = obstacles[i]
+    let d = vec3_mag(Vec3 { x: p.x - ob.cx, y: p.y - ob.cy, z: p.z - ob.cz }) - ob.radius
+    if d < min_clr {
+      let min_clr = d
+    }
+  }
+  return min_clr
+}
+
+pub fn compute_avoidance_velocity(
+pos: Vec3,
+target: Vec3,
+obstacles: List<ObstacleSphere>,
+cfg: GuidanceConfig
+) : Vec3 {
+  let to_goal = vec3_sub(target, pos)
+  let dist_goal = vec3_mag(to_goal)
+  let v_des = if dist_goal > 0.001 {
+    let speed = min(cfg.max_speed, dist_goal * 1.5)
+    vec3_scale(to_goal, speed / dist_goal)
+  } else {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  }
+  let v_rep = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  for i in 0..obstacles.len() {
+    let ob = obstacles[i]
+    let diff = Vec3 { x: pos.x - ob.cx, y: pos.y - ob.cy, z: pos.z - ob.cz }
+    let d = vec3_mag(diff)
+    let safe_r = ob.radius + cfg.safety_margin
+    if d < safe_r && d > 0.001 {
+      let strength = cfg.max_speed * ((safe_r - d) / cfg.safety_margin) * 1.5
+      let rep_i = vec3_scale(diff, strength / d)
+      let v_rep = vec3_add(v_rep, rep_i)
+    }
+  }
+  let v_cmd = vec3_add(v_des, v_rep)
+  let mag = vec3_mag(v_cmd)
+  if mag > cfg.max_speed && mag > 0.001 {
+    return vec3_scale(v_cmd, cfg.max_speed / mag)
+  }
+  return v_cmd
+}
+
+// ── Guidance Step & Mission Planner ───────────────────────────────────────
+
+pub fn step_drone_guidance(
+st: DroneState,
+waypoint: Vec3,
+fence: GeofenceBox,
+obstacles: List<ObstacleSphere>,
+cfg: GuidanceConfig
+) : Option<DroneState> {
+  if cfg.dt <= 0.0 || cfg.max_speed <= 0.0 || cfg.safety_margin <= 0.0 {
+    return Option::None
+  }
+  if fence.min_x >= fence.max_x || fence.min_y >= fence.max_y || fence.min_z >= fence.max_z {
+    return Option::None
+  }
+  let rth_active = st.battery_pct <= cfg.rth_battery_pct
+  let active_target = if rth_active { cfg.home } else { waypoint }
+  let v_cmd = compute_avoidance_velocity(st.pos, active_target, obstacles, cfg)
+  let dv = vec3_sub(v_cmd, st.vel)
+  let dv_mag = vec3_mag(dv)
+  let max_dv = cfg.max_accel * cfg.dt
+  let v_next = if dv_mag > max_dv && dv_mag > 0.001 {
+    vec3_add(st.vel, vec3_scale(dv, max_dv / dv_mag))
+  } else {
+    v_cmd
+  }
+  let raw_pos = vec3_add(st.pos, vec3_scale(v_next, cfg.dt))
+  let next_pos = clamp_to_geofence(raw_pos, fence)
+  let clr = min_obstacle_clearance(next_pos, obstacles)
+  let next_mode = if rth_active {
+    if vec3_mag(vec3_sub(next_pos, cfg.home)) < 0.5 {
+      FlightMode::Landed
+    } else {
+      FlightMode::ReturnToHome
+    }
+  } else if clr < cfg.safety_margin {
+    FlightMode::AvoidObstacle
+  } else {
+    FlightMode::Cruise
+  }
+  let pitch_cmd = clamp_val(-v_next.x * 0.04, -0.35, 0.35)
+  let roll_cmd = clamp_val(v_next.y * 0.04, -0.35, 0.35)
+  let next_att = quat_from_euler(roll_cmd, pitch_cmd, 0.0)
+  let drain = 0.05 * cfg.dt * (1.0 + 0.1 * vec3_mag(v_next))
+  let next_batt = max(0.0, st.battery_pct - drain)
+  return Option::Some(DroneState {
+    pos: next_pos,
+    vel: v_next,
+    attitude: next_att,
+    battery_pct: next_batt,
+    mode: next_mode,
+  })
+}
+
+pub fn plan_waypoint_mission(
+init: DroneState,
+waypoints: List<Vec3>,
+fence: GeofenceBox,
+obstacles: List<ObstacleSphere>,
+cfg: GuidanceConfig,
+steps_per_wp: Int
+) : Option<List<DroneState>> {
+  if waypoints.len() == 0 || steps_per_wp <= 0 {
+    return Option::None
+  }
+  let trace : List<DroneState> = [init]
+  let curr = init
+  for w in 0..waypoints.len() {
+    let wp = waypoints[w]
+    for s in 0..steps_per_wp {
+      let next_opt = step_drone_guidance(curr, wp, fence, obstacles, cfg)
+      if next_opt.is_none() {
+        return Option::None
+      }
+      let next_st = match next_opt {
+        Option::Some(ns) => ns,
+        Option::None => curr,
+      }
+      let curr = next_st
+      let trace = push(trace, curr)
+    }
+  }
+  return Option::Some(trace)
+}

@@ -1,0 +1,52 @@
+use src::lib
+
+test adversarial_completely_blocked_goal {
+  let g = grid_new(4, 4)
+  let g = grid_set_blocked(g, 2, 3, true)
+  let g = grid_set_blocked(g, 3, 2, true)
+  let g = grid_set_blocked(g, 2, 2, true)
+
+  let s = grid_id(g, 0, 0)
+  let t = grid_id(g, 3, 3)
+
+  let r1 = astar_grid(g, s, t, true)
+  let r2 = jps_grid(g, s, t)
+  let r3 = ida_star_grid(g, s, t, false)
+  assert !r1.found
+  assert !r2.found
+  assert !r3.found
+}
+
+test adversarial_start_equals_goal_zero_cost {
+  let g = grid_new(3, 3)
+  let s = grid_id(g, 1, 1)
+  let r1 = astar_grid(g, s, s, true)
+  let r2 = jps_grid(g, s, s)
+  let r3 = ida_star_grid(g, s, s, false)
+  assert r1.found
+  assert r2.found
+  assert r3.found
+  assert r1.cost == 0
+  assert r2.cost == 0
+  assert r3.cost == 0
+}
+
+test adversarial_dstar_lite_blockade_then_reopen {
+  let g = grid_new(3, 3)
+  let s = grid_id(g, 0, 1)
+  let t = grid_id(g, 2, 1)
+  let ds = dstar_lite_init(g, s, t)
+  let ds = dstar_lite_compute_shortest_path(ds)
+  assert dstar_lite_extract_path(ds).found
+
+  let ds = dstar_lite_set_obstacle(ds, 1, 0, true)
+  let ds = dstar_lite_set_obstacle(ds, 1, 1, true)
+  let ds = dstar_lite_set_obstacle(ds, 1, 2, true)
+  let blocked_res = dstar_lite_extract_path(ds)
+  assert !blocked_res.found
+
+  let ds = dstar_lite_set_obstacle(ds, 1, 0, false)
+  let reopened = dstar_lite_extract_path(ds)
+  assert reopened.found
+  assert reopened.cost == 40
+}

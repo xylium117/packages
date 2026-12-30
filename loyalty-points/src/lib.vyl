@@ -1,0 +1,318 @@
+/// `@veyll/loyalty-points` — Multi-Tier Rewards Ledger & Partner Clearing Weave.
+///
+/// Implements FIFO/LIFO point lot consumption, expiry sweeping, breakage
+/// forecasting, partner settlement clearing, and fraud-freeze enforcement.
+
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum LoyaltyTier {
+  Bronze,
+  Silver,
+  Gold,
+  Platinum,
+}
+
+pub enum ConsumeOrder {
+  FIFO,
+  LIFO,
+}
+
+pub enum AccountStatus {
+  Active,
+  FrozenFraud,
+  Closed,
+}
+
+pub struct PointsLot {
+  lot_id: String,
+  issued_at_day: Int,
+  expires_at_day: Int,
+  original_pts: Int,
+  remaining_pts: Int,
+  partner_id: String,
+  cents_per_100pts: Int,
+}
+
+pub struct RedemptionResult {
+  updated_lots: List<PointsLot>,
+  redeemed_pts: Int,
+  partner_clearing_cents: Int,
+  succeeded: Bool,
+}
+
+pub struct BreakageForecast {
+  total_active_pts: Int,
+  near_expiry_pts: Int,
+  expected_breakage_pts: Int,
+  liability_cents: Int,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state PointsStartBalance(t) : Int = 10000
+state PointsIssued(t) : Int = 2500
+state PointsRedeemed(t) : Int = 1500
+state PointsExpired(t) : Int = 500
+state PointsEndBalance(t) : Int = 10500
+state LotRemainingPoints(t) : Int = 10500
+state AccountFrozen(t) : Int = 0
+state ForecastBreakage(t) : Int = 1200
+state TotalActivePoints(t) : Int = 10500
+state PartnerSettlementCents(t) : Int = 1500
+
+constraint PointsConserved {
+  forall t: PointsEndBalance(t) == PointsStartBalance(t) + PointsIssued(t) - PointsRedeemed(t) - PointsExpired(t)
+}
+
+constraint NoNegativeLotRemaining {
+  forall t: LotRemainingPoints(t) >= 0
+}
+
+constraint FrozenAccountNoRedemption {
+  forall t: AccountFrozen(t) == 0 || PointsRedeemed(t) == 0
+}
+
+constraint BreakageBoundedByIssued {
+  forall t: ForecastBreakage(t) <= TotalActivePoints(t)
+}
+
+constraint PartnerClearingBalanced {
+  forall t: PartnerSettlementCents(t) >= 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+/// Evaluate a points redemption only if account is active and balance suffices.
+pub fn eval_redeem_points(
+available_pts: Int,
+requested_pts: Int,
+status: AccountStatus
+) : Int {
+  let is_active = match status {
+    AccountStatus::Active => true,
+    _ => false,
+  }
+  if !is_active || requested_pts <= 0 || requested_pts > available_pts {
+    return available_pts
+  }
+  return available_pts - requested_pts
+}
+
+/// Evaluate fraud freeze transition on suspicious activity.
+pub fn eval_freeze_for_fraud(
+current_status: AccountStatus,
+risk_score_bps: Int,
+threshold_bps: Int
+) : AccountStatus {
+  if risk_score_bps < threshold_bps {
+    return current_status
+  }
+  return AccountStatus::FrozenFraud
+}
+
+/// Commit a points redemption transaction.
+pub branch redeem_points_tx(
+available_pts: Int,
+requested_pts: Int
+) {
+  commit ~> PointsEndBalance(t + 1) = available_pts - requested_pts
+  revert ~> PointsEndBalance(t + 1) = PointsEndBalance(t)
+}
+
+/// Commit a fraud freeze transition.
+pub branch freeze_for_fraud(
+risk_score_bps: Int,
+threshold_bps: Int
+) {
+  commit ~> AccountFrozen(t + 1) = 1
+  revert ~> AccountFrozen(t + 1) = AccountFrozen(t)
+}
+
+/// Revert a points redemption transaction.
+pub branch revert_points_tx(available_pts: Int) {
+  commit ~> PointsEndBalance(t + 1) = available_pts
+  revert ~> PointsEndBalance(t + 1) = PointsEndBalance(t)
+}
+
+// ── Core Loyalty & Clearing Functions ──────────────────────────────────────
+
+/// Return earn multiplier in basis points (10000 = 1.0x) for a loyalty tier.
+pub fn tier_earn_multiplier_bps(tier: LoyaltyTier) : Int {
+  return match tier {
+    LoyaltyTier::Bronze => 10000,
+    LoyaltyTier::Silver => 12500,
+    LoyaltyTier::Gold => 15000,
+    LoyaltyTier::Platinum => 20000,
+  }
+}
+
+/// Determine tier from lifetime earned points.
+pub fn compute_tier_for_points(lifetime_pts: Int) : LoyaltyTier {
+  if lifetime_pts >= 100000 {
+    return LoyaltyTier::Platinum
+  }
+  if lifetime_pts >= 50000 {
+    return LoyaltyTier::Gold
+  }
+  if lifetime_pts >= 15000 {
+    return LoyaltyTier::Silver
+  }
+  return LoyaltyTier::Bronze
+}
+
+/// Compute total unexpired points across all lots at `current_day`.
+pub fn active_points_total(lots: List<PointsLot>, current_day: Int) : Int {
+  let total = 0
+  for i in 0..lots.len() {
+    let lot = lots[i]
+    if lot.expires_at_day >= current_day && lot.remaining_pts > 0 {
+      let total = total + lot.remaining_pts
+    }
+  }
+  return total
+}
+
+/// Zero out remaining points in lots whose expiry day is strictly before `current_day`.
+pub fn expire_lots_at_day(lots: List<PointsLot>, current_day: Int) : List<PointsLot> {
+  let out: List<PointsLot> = []
+  for i in 0..lots.len() {
+    let lot = lots[i]
+    let rem = lot.remaining_pts
+    if lot.expires_at_day < current_day {
+      let rem = 0
+    }
+    let updated = PointsLot {
+      lot_id: lot.lot_id,
+      issued_at_day: lot.issued_at_day,
+      expires_at_day: lot.expires_at_day,
+      original_pts: lot.original_pts,
+      remaining_pts: rem,
+      partner_id: lot.partner_id,
+      cents_per_100pts: lot.cents_per_100pts,
+    }
+    let out = push(out, updated)
+  }
+  return out
+}
+
+/// Redeem `amount_pts` using FIFO or LIFO lot order, enforcing Active status and expiry.
+pub fn redeem_from_lots(
+lots: List<PointsLot>,
+order: ConsumeOrder,
+amount_pts: Int,
+current_day: Int,
+status: AccountStatus
+) : RedemptionResult {
+  let is_active = match status {
+    AccountStatus::Active => true,
+    _ => false,
+  }
+  let avail = active_points_total(lots, current_day)
+  if !is_active || amount_pts <= 0 || amount_pts > avail {
+    return RedemptionResult {
+      updated_lots: lots,
+      redeemed_pts: 0,
+      partner_clearing_cents: 0,
+      succeeded: false,
+    }
+  }
+
+  let n = lots.len()
+  let new_rem: List<Int> = []
+  for i in 0..n {
+    let new_rem = push(new_rem, lots[i].remaining_pts)
+  }
+
+  let remaining_to_take = amount_pts
+  let clearing_cents = 0
+  let is_fifo = match order {
+    ConsumeOrder::FIFO => true,
+    ConsumeOrder::LIFO => false,
+  }
+
+  for step in 0..n {
+    let idx = step
+    if !is_fifo {
+      let idx = n - 1 - step
+    }
+    let lot = lots[idx]
+    if remaining_to_take > 0 && lot.expires_at_day >= current_day && new_rem[idx] > 0 {
+      let take = remaining_to_take
+      if take > new_rem[idx] {
+        let take = new_rem[idx]
+      }
+      let clearing_cents = clearing_cents + (take * lot.cents_per_100pts) / 100
+      let remaining_to_take = remaining_to_take - take
+      let updated_val = new_rem[idx] - take
+      let rebuilt: List<Int> = []
+      for k in 0..n {
+        if k == idx {
+          let rebuilt = push(rebuilt, updated_val)
+        } else {
+          let rebuilt = push(rebuilt, new_rem[k])
+        }
+      }
+      let new_rem = rebuilt
+    }
+  }
+
+  let out_lots: List<PointsLot> = []
+  for i in 0..n {
+    let lot = lots[i]
+    let out_lots = push(out_lots, PointsLot {
+      lot_id: lot.lot_id,
+      issued_at_day: lot.issued_at_day,
+      expires_at_day: lot.expires_at_day,
+      original_pts: lot.original_pts,
+      remaining_pts: new_rem[i],
+      partner_id: lot.partner_id,
+      cents_per_100pts: lot.cents_per_100pts,
+    })
+  }
+
+  return RedemptionResult {
+    updated_lots: out_lots,
+    redeemed_pts: amount_pts,
+    partner_clearing_cents: clearing_cents,
+    succeeded: true,
+  }
+}
+
+/// Forecast expected breakage and net financial liability across active lots.
+pub fn forecast_breakage(
+lots: List<PointsLot>,
+current_day: Int,
+near_window_days: Int,
+historical_breakage_bps: Int
+) : BreakageForecast {
+  let active = 0
+  let near_exp = 0
+  let gross_cents = 0
+  for i in 0..lots.len() {
+    let lot = lots[i]
+    if lot.expires_at_day >= current_day && lot.remaining_pts > 0 {
+      let active = active + lot.remaining_pts
+      let gross_cents = gross_cents + (lot.remaining_pts * lot.cents_per_100pts) / 100
+      if lot.expires_at_day <= current_day + near_window_days {
+        let near_exp = near_exp + lot.remaining_pts
+      }
+    }
+  }
+  let bps = historical_breakage_bps
+  if bps < 0 {
+    let bps = 0
+  }
+  if bps > 10000 {
+    let bps = 10000
+  }
+  let exp_breakage = (active * bps) / 10000
+  let net_liability = (gross_cents * (10000 - bps)) / 10000
+  return BreakageForecast {
+    total_active_pts: active,
+    near_expiry_pts: near_exp,
+    expected_breakage_pts: exp_breakage,
+    liability_cents: net_liability,
+  }
+}

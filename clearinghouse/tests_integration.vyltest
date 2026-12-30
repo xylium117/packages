@@ -1,0 +1,48 @@
+use src::lib
+
+test clearinghouse_multilateral_netting_zero_sum_conservation {
+  let ccp = ccp_new("CCP-1", 10000, 1000)
+  let ccp = ccp_register_member(ccp, "M1", 100000, 50, 10000, 10000)
+  let ccp = ccp_register_member(ccp, "M2", 100000, 50, 10000, 10000)
+  let ccp = ccp_register_member(ccp, "M3", 100000, 50, 10000, 10000)
+
+  let ccp = ccp_novate_trade(ccp, BilateralTrade { trade_id: "1", buyer_id: "M1", seller_id: "M2", asset: "EQ", qty: 10, notional_cents: 10000, novated: false })
+  let ccp = ccp_novate_trade(ccp, BilateralTrade { trade_id: "2", buyer_id: "M2", seller_id: "M3", asset: "EQ", qty: 10, notional_cents: 10000, novated: false })
+
+  let nets = ccp_compute_multilateral_net(ccp)
+  assert nets[0].net_cash_cents == -10000
+  assert nets[1].net_cash_cents == 0
+  assert nets[2].net_cash_cents == 10000
+  assert nets[0].net_sec_qty + nets[1].net_sec_qty + nets[2].net_sec_qty == 0
+}
+
+test clearinghouse_default_waterfall_tranche_ordering {
+  let ccp = ccp_new("CCP-WF", 25000, 500)
+  let ccp = ccp_register_member(ccp, "DEF", 0, 0, 10000, 15000)
+  let ccp = ccp_register_member(ccp, "SURV", 100000, 0, 10000, 40000)
+
+  let wf = ccp_run_default_waterfall(ccp, "DEF", 60000)
+  assert wf.defaulter_im_used == 10000
+  assert wf.defaulter_df_used == 15000
+  assert wf.ccp_sitg_used == 25000
+  assert wf.mutualized_df_used == 10000
+  assert wf.uncovered_loss_cents == 0
+}
+
+test clearinghouse_atomic_dvp_and_intraday_margin_call {
+  let ccp = ccp_new("CCP-DVP", 10000, 2000)
+  let ccp = ccp_register_member(ccp, "B", 50000, 0, 1000, 5000)
+  let ccp = ccp_register_member(ccp, "S", 0, 20, 1000, 5000)
+
+  let ccp = ccp_novate_trade(ccp, BilateralTrade { trade_id: "T1", buyer_id: "B", seller_id: "S", asset: "BOND", qty: 10, notional_cents: 20000, novated: false })
+  let ccp = ccp_issue_intraday_margin_calls(ccp, 2000)
+  let b_mc = match ccp.members[0].status { MemberStatus::MarginCall => true, _ => false }
+  assert b_mc
+
+  let ccp = ccp_execute_atomic_dvp(ccp, DvpInstruction { instr_id: "D1", payer_id: "B", receiver_id: "S", cash_cents: 20000, sec_qty: 10, settled: false })
+  assert ccp.settled_count == 1
+  assert ccp.members[0].cash_cents == 30000
+  assert ccp.members[0].securities_qty == 10
+  assert ccp.members[1].cash_cents == 20000
+  assert ccp.members[1].securities_qty == 10
+}

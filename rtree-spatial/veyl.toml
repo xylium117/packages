@@ -1,0 +1,16 @@
+[package]
+name = "@core/rtree-spatial"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic 2D/3D R*-tree spatial index with STR bulk loading, kNN, bounding-box queries, dynamic updates, and Hilbert curve ordering."
+license = "MIT OR Apache-2.0"
+keywords = ["rtree", "rstar-tree", "spatial", "str-bulk-load", "knn", "hilbert", "aabb"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: SpatialTick(t) >= 0"
+NonNegativeEntries = "forall t: SpatialCount(t) >= 0"
+BBoxConsistent = "forall t: BBoxInvariantOk(t) == 1"

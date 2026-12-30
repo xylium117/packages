@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/collateral-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Over-collateralization ratios, dynamic haircut curves, wrong-way risk caps, rehypothecation limits, LTV liquidation triggers, and substitution legality."
+license = "MIT OR Apache-2.0"
+keywords = ["collateral", "haircut", "ltv", "liquidation", "rehypothecation", "risk"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+OverCollateralized = "forall t: EffectiveCollateral(t) * 10000 >= DebtNotional(t) * MinOcRatioBps(t)"
+HaircutBounded = "forall t: HaircutBps(t) >= 0 && HaircutBps(t) <= 10000"
+EffectiveCollateralConserved = "forall t: EffectiveCollateral(t) <= CollateralMarketValue(t)"
+WrongWayRiskCapped = "forall t: WrongWayExposure(t) >= 0 && WrongWayExposure(t) <= WrongWayCap(t)"
+RehypothecationCapped = "forall t: RehypothecatedAmount(t) >= 0 && RehypothecatedAmount(t) <= RehypothecationLimit(t)"
+LtvBelowLiquidation = "forall t: CurrentLtvBps(t) >= 0 && CurrentLtvBps(t) < LiquidationLtvBps(t)"
+NonNegativeDebt = "forall t: DebtNotional(t) >= 0 && CollateralMarketValue(t) >= 0"
+SubstitutionNonDegrading = "forall t: SubstitutionDelta(t) >= 0"

@@ -1,0 +1,29 @@
+/// End-to-end demonstration of `@veyll/symplectic` integrators.
+
+use src::lib
+
+fn run_symplectic_demo() : Bool {
+  let osc_opt = integrate_trajectory(HamiltonianSystem::HarmonicOscillator, IntegratorKind::Yoshida6, [1.0], [0.0], 1.0, 0.05, 200)
+  let kep_opt = integrate_trajectory(HamiltonianSystem::Kepler2D, IntegratorKind::VelocityVerlet, [1.0, 0.0], [0.0, 0.8], 1.0, 0.01, 300)
+  let pend_opt = integrate_trajectory(HamiltonianSystem::NonlinearPendulum, IntegratorKind::ImplicitMidpoint, [0.5], [0.0], 1.0, 0.05, 100)
+  if osc_opt.is_none() || kep_opt.is_none() || pend_opt.is_none() {
+    return false
+  }
+  let osc_ok = match osc_opt {
+    Option::Some(r) => r.max_energy_drift < 0.00001,
+    Option::None => false,
+  }
+  let kep_ok = match kep_opt {
+    Option::Some(r) => r.max_ang_mom_drift < 0.000001,
+    Option::None => false,
+  }
+  let pend_ok = match pend_opt {
+    Option::Some(r) => r.max_energy_drift < 0.001,
+    Option::None => false,
+  }
+  return osc_ok && kep_ok && pend_ok
+}
+
+test demo_symplectic_integrators {
+  assert run_symplectic_demo()
+}

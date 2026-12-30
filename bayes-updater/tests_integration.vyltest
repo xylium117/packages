@@ -1,0 +1,15 @@
+use src::lib
+
+test integration_normal_conjugate_vs_vi {
+  let prior = NormalPosterior { mean: 0.0, variance: 2.0 }
+  let obs = [3.0, 3.2, 2.8, 3.0]
+  let exact = update_normal_normal(prior, 3.0, 0.5, 4)
+  let vi = vi_fit_gaussian_mean_field(prior, obs, 0.5, 120, 0.02)
+  let diff = if exact.mean > vi.mu_q { exact.mean - vi.mu_q } else { vi.mu_q - exact.mean }
+  assert diff < 0.15
+  assert exact.variance < prior.variance
+
+  record_bayes_update(2, 1000000, 1000000, 40, 200)
+  assert UpdateStep(1) == 2
+  assert EffectiveSampleSize(1) >= MinEssThreshold(1)
+}

@@ -1,0 +1,17 @@
+[package]
+name = "@core/merkle-tree"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Balanced, append-only, and MMR (Merkle Mountain Range) trees with batched proofs, consistency proofs, caching, and canonical binary codecs."
+license = "MIT OR Apache-2.0"
+keywords = ["merkle", "mmr", "consistency-proof", "batch-proof", "blake3", "codec", "cryptographic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: MerkleTick(t) >= 0"
+NonNegativeLeaves = "forall t: LeafCount(t) >= 0"
+PeakCountBounded = "forall t: MmrPeakCount(t) >= 0"
+RootValid = "forall t: MerkleRootValid(t) == 1"

@@ -1,0 +1,248 @@
+/// `@veyll/window-agg-laws` — Formal Stream Windowing, Watermark & Completeness Laws.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal` and `std::time`.
+/// Covers:
+/// - Tumbling, Hopping, Sliding, and Session window structural axioms
+/// - Watermark monotonicity (`W(t+1) >= W(t)`)
+/// - Late-data classification: OnTime, AllowedLateUpdate, SideOutput, Dropped
+/// - Exact pane completeness and main + side-output event conservation
+/// - Finalized pane immutability
+
+use std::temporal
+use std::time
+
+// ── Domain Enums & Structures ─────────────────────────────────────────────
+
+pub enum WindowKind {
+  Tumbling,
+  Hopping,
+  Sliding,
+  Session,
+}
+
+pub enum LatenessDisposition {
+  OnTime,
+  AllowedLateUpdate,
+  SideOutput,
+  Dropped,
+}
+
+pub struct WindowSpec {
+  kind: WindowKind,
+  size_ticks: Int,
+  slide_ticks: Int,
+  gap_ticks: Int,
+  allowed_lateness: Int,
+}
+
+pub struct StreamEvent {
+  event_time: Int,
+  arrival_watermark: Int,
+  pane_closed: Bool,
+}
+
+pub struct PaneAccounting {
+  expected_on_time: Int,
+  emitted_main: Int,
+  routed_side_output: Int,
+  dropped_beyond_lateness: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state WatermarkTick(t) : Int = 10
+state PrevWatermarkTick(t) : Int = 10
+state WindowStartTick(t) : Int = 0
+state WindowEndTick(t) : Int = 10
+state AllowedLatenessTicks(t) : Int = 5
+state DroppedLateEvents(t) : Int = 0
+state LateEventBudget(t) : Int = 10
+state MainOutputCount(t) : Int = 100
+state SideOutputCount(t) : Int = 0
+state TotalIngestedCount(t) : Int = 100
+state EmittedPaneEvents(t) : Int = 10
+state ExpectedPaneEvents(t) : Int = 10
+state SessionGapTicks(t) : Int = 5
+state HopSlideTicks(t) : Int = 5
+state TumblingOverlapCount(t) : Int = 0
+state MutatedClosedPane(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Event-time watermark never regresses.
+constraint WatermarkMonotonic {
+  forall t: WatermarkTick(t) >= PrevWatermarkTick(t)
+}
+
+/// Every active window has a strictly non-empty half-open interval `[start, end)`.
+constraint WindowBoundsOrdered {
+  forall t: WindowStartTick(t) < WindowEndTick(t)
+}
+
+/// Allowed lateness grace period is non-negative.
+constraint AllowedLatenessNonNegative {
+  forall t: AllowedLatenessTicks(t) >= 0
+}
+
+/// Dropped late-event count never exceeds the configured late-data budget.
+constraint LateDropBounded {
+  forall t: DroppedLateEvents(t) <= LateEventBudget(t)
+}
+
+/// Every ingested event is accounted for in either main output or side output.
+constraint SideOutputConserved {
+  forall t: MainOutputCount(t) + SideOutputCount(t) == TotalIngestedCount(t)
+}
+
+/// Finalized pane emission count matches expected pane cardinality exactly.
+constraint PaneCompletenessExact {
+  forall t: EmittedPaneEvents(t) == ExpectedPaneEvents(t)
+}
+
+/// Session inactivity gap is strictly positive.
+constraint SessionGapPositive {
+  forall t: SessionGapTicks(t) >= 1
+}
+
+/// Hopping/sliding window slide step is strictly positive.
+constraint HopSlidePositive {
+  forall t: HopSlideTicks(t) >= 1
+}
+
+/// Tumbling windows are pairwise disjoint (zero overlaps).
+constraint TumblingDisjoint {
+  forall t: TumblingOverlapCount(t) == 0
+}
+
+/// Finalized (closed) panes are immutable after watermark + allowed_lateness passes.
+constraint FinalizedPaneImmutable {
+  forall t: MutatedClosedPane(t) == 0
+}
+
+// ── Pure Windowing & Watermark Evaluators ──────────────────────────────────
+
+/// Validate structural parameters of a `WindowSpec` for its `WindowKind`.
+pub fn window_spec_valid(spec: WindowSpec) : Bool {
+  if spec.allowed_lateness < 0 {
+    return false
+  }
+  return match spec.kind {
+    WindowKind::Tumbling => spec.size_ticks > 0 && spec.slide_ticks == spec.size_ticks,
+    WindowKind::Hopping => spec.size_ticks > 0 && spec.slide_ticks > 0 && spec.slide_ticks <= spec.size_ticks,
+    WindowKind::Sliding => spec.size_ticks > 0 && spec.slide_ticks > 0,
+    WindowKind::Session => spec.gap_ticks > 0,
+  }
+}
+
+/// Verify tumbling windows have exact length `size_ticks`, are ordered, and are pairwise disjoint.
+pub fn tumbling_windows_disjoint(ranges: List<TimeRange>, size_ticks: Int) : Bool {
+  let n = ranges.len()
+  if n == 0 || size_ticks <= 0 {
+    return false
+  }
+  for i in 0..n {
+    let r = ranges[i]
+    if time_range_len(r) != size_ticks {
+      return false
+    }
+    if i > 0 {
+      if time_range_overlaps(ranges[i - 1], r) || r.start < ranges[i - 1].end {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify hopping windows have uniform `size_ticks` and consecutive start offset `slide_ticks`.
+pub fn hopping_windows_valid(ranges: List<TimeRange>, size_ticks: Int, slide_ticks: Int) : Bool {
+  let n = ranges.len()
+  if n == 0 || size_ticks <= 0 || slide_ticks <= 0 || slide_ticks > size_ticks {
+    return false
+  }
+  for i in 0..n {
+    let r = ranges[i]
+    if time_range_len(r) != size_ticks {
+      return false
+    }
+    if i > 0 {
+      if r.start - ranges[i - 1].start != slide_ticks {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify session windows: consecutive events within `gap_ticks` share a session, gaps > `gap_ticks` split.
+pub fn session_windows_valid(sessions: List<TimeRange>, gap_ticks: Int) : Bool {
+  let n = sessions.len()
+  if n == 0 || gap_ticks <= 0 {
+    return false
+  }
+  for i in 0..n {
+    let s = sessions[i]
+    if time_range_len(s) <= 0 {
+      return false
+    }
+    if i > 0 {
+      if s.start - sessions[i - 1].end < gap_ticks {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify watermark sequence is monotonically non-decreasing (`std::temporal::monotonic_inc`).
+pub fn watermark_trace_monotonic(watermarks: List<Int>) : Bool {
+  let n = watermarks.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    if watermarks[i] < 0 {
+      return false
+    }
+  }
+  return monotonic_inc(watermarks)
+}
+
+/// Classify a stream event against `window_end` and `allowed_lateness`.
+pub fn classify_event_lateness(
+ev: StreamEvent,
+window_end: Int,
+allowed_lateness: Int
+) : LatenessDisposition {
+  if ev.arrival_watermark < window_end {
+    return LatenessDisposition::OnTime
+  }
+  if ev.arrival_watermark < window_end + allowed_lateness && !ev.pane_closed {
+    return LatenessDisposition::AllowedLateUpdate
+  }
+  if ev.pane_closed && ev.arrival_watermark < window_end + allowed_lateness {
+    return LatenessDisposition::SideOutput
+  }
+  return LatenessDisposition::Dropped
+}
+
+/// Verify exact pane completeness and event conservation across main, side-output, and dropped buckets.
+pub fn pane_completeness_conserved(p: PaneAccounting) : Bool {
+  if p.expected_on_time < 0 || p.emitted_main < 0 || p.routed_side_output < 0 || p.dropped_beyond_lateness < 0 {
+    return false
+  }
+  let total_accounted = p.emitted_main + p.routed_side_output + p.dropped_beyond_lateness
+  return total_accounted == p.expected_on_time
+}
+
+/// Count how many windows in `ranges` contain `event_time` using `std::time::time_range_contains`.
+pub fn pane_ranges_cover_event(ranges: List<TimeRange>, event_time: Int) : Int {
+  let n = ranges.len()
+  let count = 0
+  for i in 0..n {
+    if time_range_contains(ranges[i], event_time) {
+      let count = count + 1
+    }
+  }
+  return count
+}

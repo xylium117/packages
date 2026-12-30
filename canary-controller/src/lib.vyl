@@ -1,0 +1,368 @@
+/// `@veyll/canary-controller` — Automated SLO-Gated Progressive Delivery (Weave).
+///
+/// Supports Canary, Blue/Green, and Shadow rollout strategies with SLO latency/error
+/// gating, two-proportion statistical regression detection, and automatic rollback.
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ───────────────────────────────────────────
+
+state CanaryTrafficPct(t) : Int = 0
+state RolloutPhaseCode(t) : Int = 0
+state SloBreachCount(t) : Int = 0
+state RollbackCount(t) : Int = 0
+
+constraint ValidCanaryTraffic {
+  forall t: CanaryTrafficPct(t) >= 0 && CanaryTrafficPct(t) <= 100
+}
+
+constraint ValidRolloutPhase {
+  forall t: RolloutPhaseCode(t) >= 0 && RolloutPhaseCode(t) <= 3
+}
+
+constraint NonNegativeSloBreaches {
+  forall t: SloBreachCount(t) >= 0
+}
+
+constraint NonNegativeRollbacks {
+  forall t: RollbackCount(t) >= 0
+}
+
+branch advance_canary_step(next_pct: Int) {
+  commit ~> CanaryTrafficPct(t + 1) = next_pct
+  commit ~> RolloutPhaseCode(t + 1) = 1
+  revert ~> CanaryTrafficPct(t + 1) = CanaryTrafficPct(t)
+  revert ~> RolloutPhaseCode(t + 1) = RolloutPhaseCode(t)
+}
+
+branch promote_rollout() {
+  commit ~> CanaryTrafficPct(t + 1) = 100
+  commit ~> RolloutPhaseCode(t + 1) = 2
+  revert ~> CanaryTrafficPct(t + 1) = CanaryTrafficPct(t)
+  revert ~> RolloutPhaseCode(t + 1) = RolloutPhaseCode(t)
+}
+
+branch trigger_slo_rollback(breaches: Int) {
+  commit ~> CanaryTrafficPct(t + 1) = 0
+  commit ~> RolloutPhaseCode(t + 1) = 3
+  commit ~> SloBreachCount(t + 1) = SloBreachCount(t) + breaches
+  commit ~> RollbackCount(t + 1) = RollbackCount(t) + 1
+  revert ~> CanaryTrafficPct(t + 1) = CanaryTrafficPct(t)
+  revert ~> RolloutPhaseCode(t + 1) = RolloutPhaseCode(t)
+  revert ~> SloBreachCount(t + 1) = SloBreachCount(t)
+  revert ~> RollbackCount(t + 1) = RollbackCount(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum DeliveryStrategy {
+  Canary,
+  BlueGreen,
+  Shadow,
+}
+
+pub enum RolloutStatus {
+  Initializing,
+  Progressing,
+  Paused,
+  Promoted,
+  RolledBack,
+}
+
+pub struct SloGate {
+  max_error_rate: Float,
+  max_p99_latency_ms: Float,
+  min_sample_size: Int,
+  z_threshold: Float,
+  consecutive_breaches_limit: Int,
+}
+
+pub struct CohortMetrics {
+  requests: Int,
+  errors: Int,
+  p99_latency_ms: Float,
+}
+
+pub struct RolloutEvaluation {
+  should_rollback: Bool,
+  should_advance: Bool,
+  error_z_score: Float,
+  canary_error_rate: Float,
+  baseline_error_rate: Float,
+  reason: String,
+}
+
+pub struct CanaryController {
+  service_name: String,
+  baseline_version: String,
+  candidate_version: String,
+  strategy: DeliveryStrategy,
+  status: RolloutStatus,
+  steps_pct: List<Int>,
+  current_step_idx: Int,
+  traffic_pct: Int,
+  shadow_pct: Int,
+  slo_gate: SloGate,
+  consecutive_breaches: Int,
+  history: List<String>,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 { return "0" }
+  let neg = n < 0
+  let v = abs(n)
+  let digits = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4",
+      5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9",
+    }
+    let digits = ch + digits
+    let v = v / 10
+  }
+  if neg { return "-" + digits }
+  return digits
+}
+
+/// Compute one-sided two-proportion z-score comparing candidate error rate against baseline.
+pub fn compute_error_z_score(baseline: CohortMetrics, candidate: CohortMetrics) : Float {
+  if baseline.requests <= 0 || candidate.requests <= 0 {
+    return 0.0
+  }
+  let n1 = int_to_float(baseline.requests)
+  let n2 = int_to_float(candidate.requests)
+  let p1 = int_to_float(baseline.errors) / n1
+  let p2 = int_to_float(candidate.errors) / n2
+  let p_pool = int_to_float(baseline.errors + candidate.errors) / (n1 + n2)
+  let se_sq = p_pool * (1.0 - p_pool) * (1.0 / n1 + 1.0 / n2)
+  if se_sq <= 0.000000001 {
+    if p2 > p1 { return 10.0 }
+    return 0.0
+  }
+  return (p2 - p1) / sqrt_f(se_sq)
+}
+
+// ── Core Controller Operations ─────────────────────────────────────────────
+
+pub fn controller_new(
+service_name: String,
+baseline_version: String,
+candidate_version: String,
+strategy: DeliveryStrategy,
+steps_pct: List<Int>,
+slo_gate: SloGate
+) : CanaryController {
+  let initial_pct = match strategy {
+    DeliveryStrategy::Canary => if steps_pct.len() > 0 { clamp_int(steps_pct[0], 0, 100) } else { 10 },
+    DeliveryStrategy::BlueGreen => 0,
+    DeliveryStrategy::Shadow => 0,
+  }
+  let initial_shadow = match strategy {
+    DeliveryStrategy::Shadow => 100,
+    _ => 0,
+  }
+  return CanaryController {
+    service_name: service_name,
+    baseline_version: baseline_version,
+    candidate_version: candidate_version,
+    strategy: strategy,
+    status: RolloutStatus::Progressing,
+    steps_pct: steps_pct,
+    current_step_idx: 0,
+    traffic_pct: initial_pct,
+    shadow_pct: initial_shadow,
+    slo_gate: slo_gate,
+    consecutive_breaches: 0,
+    history: ["started:" + candidate_version],
+  }
+}
+
+/// Evaluate candidate metrics against baseline and SLO gates.
+pub fn evaluate_canary_gate(
+ctrl: CanaryController,
+baseline: CohortMetrics,
+candidate: CohortMetrics
+) : RolloutEvaluation {
+  let b_rate = if baseline.requests > 0 {
+    int_to_float(baseline.errors) / int_to_float(baseline.requests)
+  } else { 0.0 }
+  let c_rate = if candidate.requests > 0 {
+    int_to_float(candidate.errors) / int_to_float(candidate.requests)
+  } else { 0.0 }
+
+  if candidate.requests < ctrl.slo_gate.min_sample_size {
+    return RolloutEvaluation {
+      should_rollback: false,
+      should_advance: false,
+      error_z_score: 0.0,
+      canary_error_rate: c_rate,
+      baseline_error_rate: b_rate,
+      reason: "insufficient_samples",
+    }
+  }
+
+  let z = compute_error_z_score(baseline, candidate)
+  let err_breach = c_rate > ctrl.slo_gate.max_error_rate
+  let lat_breach = candidate.p99_latency_ms > ctrl.slo_gate.max_p99_latency_ms
+  let stat_breach = z > ctrl.slo_gate.z_threshold && c_rate > b_rate
+
+  if err_breach || lat_breach || stat_breach {
+    let reason = if stat_breach {
+      "statistical_error_regression"
+    } else if err_breach {
+      "slo_error_rate_breach"
+    } else {
+      "slo_p99_latency_breach"
+    }
+    return RolloutEvaluation {
+      should_rollback: true,
+      should_advance: false,
+      error_z_score: z,
+      canary_error_rate: c_rate,
+      baseline_error_rate: b_rate,
+      reason: reason,
+    }
+  }
+
+  return RolloutEvaluation {
+    should_rollback: false,
+    should_advance: true,
+    error_z_score: z,
+    canary_error_rate: c_rate,
+    baseline_error_rate: b_rate,
+    reason: "healthy",
+  }
+}
+
+/// Step the progressive delivery state machine based on observed cohort metrics.
+pub fn step_rollout(
+ctrl: CanaryController,
+baseline: CohortMetrics,
+candidate: CohortMetrics
+) : (CanaryController, RolloutEvaluation) {
+  let is_terminal = match ctrl.status {
+    RolloutStatus::Promoted => true,
+    RolloutStatus::RolledBack => true,
+    _ => false,
+  }
+  let eval = evaluate_canary_gate(ctrl, baseline, candidate)
+  if is_terminal {
+    return (ctrl, eval)
+  }
+
+  if eval.should_rollback {
+    let next_breaches = ctrl.consecutive_breaches + 1
+    if next_breaches >= max(1, ctrl.slo_gate.consecutive_breaches_limit) {
+      let next_ctrl = CanaryController {
+        service_name: ctrl.service_name,
+        baseline_version: ctrl.baseline_version,
+        candidate_version: ctrl.candidate_version,
+        strategy: ctrl.strategy,
+        status: RolloutStatus::RolledBack,
+        steps_pct: ctrl.steps_pct,
+        current_step_idx: ctrl.current_step_idx,
+        traffic_pct: 0,
+        shadow_pct: 0,
+        slo_gate: ctrl.slo_gate,
+        consecutive_breaches: next_breaches,
+        history: push(ctrl.history, "rollback:" + eval.reason),
+      }
+      return (next_ctrl, eval)
+    }
+    let paused_ctrl = CanaryController {
+      service_name: ctrl.service_name,
+      baseline_version: ctrl.baseline_version,
+      candidate_version: ctrl.candidate_version,
+      strategy: ctrl.strategy,
+      status: RolloutStatus::Paused,
+      steps_pct: ctrl.steps_pct,
+      current_step_idx: ctrl.current_step_idx,
+      traffic_pct: ctrl.traffic_pct,
+      shadow_pct: ctrl.shadow_pct,
+      slo_gate: ctrl.slo_gate,
+      consecutive_breaches: next_breaches,
+      history: push(ctrl.history, "breach_warning:" + eval.reason),
+    }
+    return (paused_ctrl, eval)
+  }
+
+  if !eval.should_advance {
+    return (ctrl, eval)
+  }
+
+  let is_bg_or_shadow = match ctrl.strategy {
+    DeliveryStrategy::BlueGreen => true,
+    DeliveryStrategy::Shadow => true,
+    DeliveryStrategy::Canary => false,
+  }
+  if is_bg_or_shadow {
+    let promoted = CanaryController {
+      service_name: ctrl.service_name,
+      baseline_version: ctrl.baseline_version,
+      candidate_version: ctrl.candidate_version,
+      strategy: ctrl.strategy,
+      status: RolloutStatus::Promoted,
+      steps_pct: ctrl.steps_pct,
+      current_step_idx: ctrl.current_step_idx,
+      traffic_pct: 100,
+      shadow_pct: 0,
+      slo_gate: ctrl.slo_gate,
+      consecutive_breaches: 0,
+      history: push(ctrl.history, "promoted:100"),
+    }
+    return (promoted, eval)
+  }
+
+  let next_idx = ctrl.current_step_idx + 1
+  if next_idx >= ctrl.steps_pct.len() {
+    let promoted = CanaryController {
+      service_name: ctrl.service_name,
+      baseline_version: ctrl.baseline_version,
+      candidate_version: ctrl.candidate_version,
+      strategy: ctrl.strategy,
+      status: RolloutStatus::Promoted,
+      steps_pct: ctrl.steps_pct,
+      current_step_idx: next_idx,
+      traffic_pct: 100,
+      shadow_pct: 0,
+      slo_gate: ctrl.slo_gate,
+      consecutive_breaches: 0,
+      history: push(ctrl.history, "promoted:100"),
+    }
+    return (promoted, eval)
+  }
+
+  let next_pct = clamp_int(ctrl.steps_pct[next_idx], 0, 100)
+  let next_ctrl = CanaryController {
+    service_name: ctrl.service_name,
+    baseline_version: ctrl.baseline_version,
+    candidate_version: ctrl.candidate_version,
+    strategy: ctrl.strategy,
+    status: RolloutStatus::Progressing,
+    steps_pct: ctrl.steps_pct,
+    current_step_idx: next_idx,
+    traffic_pct: next_pct,
+    shadow_pct: ctrl.shadow_pct,
+    slo_gate: ctrl.slo_gate,
+    consecutive_breaches: 0,
+    history: push(ctrl.history, "advance:" + fmt_int(next_pct)),
+  }
+  return (next_ctrl, eval)
+}
+
+pub fn controller_invariants_hold(ctrl: CanaryController) : Bool {
+  if ctrl.traffic_pct < 0 || ctrl.traffic_pct > 100 {
+    return false
+  }
+  if ctrl.shadow_pct < 0 || ctrl.shadow_pct > 100 {
+    return false
+  }
+  if ctrl.consecutive_breaches < 0 {
+    return false
+  }
+  return true
+}

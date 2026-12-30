@@ -1,0 +1,49 @@
+/// Property-based, failover & partition-heal tests (● VERIFIED) for `@veyll/three-phase-commit`.
+
+use src::lib
+
+test property_3pc_normal_precommit_quorum_and_commit {
+  let c0 = tpc3_new("tx-300", "coord-1", ["p1", "p2", "p3"], 20)
+  let c1 = tpc3_send_can_commit(c0)
+  let c2 = tpc3_vote_can_commit(c1, "p1", true)
+  let c3 = tpc3_vote_can_commit(c2, "p2", true)
+  let c4 = tpc3_vote_can_commit(c3, "p3", true)
+  let c5 = tpc3_advance_to_pre_commit(c4)
+  assert match c5.phase { Tpc3Phase::WaitingPreCommit => true, _ => false }
+
+  // Majority (2 of 3) acks PreCommit -> commits
+  let c6 = tpc3_ack_pre_commit(c5, "p1")
+  let c7 = tpc3_ack_pre_commit(c6, "p2")
+  let c8 = tpc3_check_timeout_or_commit(c7, 10)
+  assert match c8.phase { Tpc3Phase::Committed => true, _ => false }
+}
+
+test property_3pc_coordinator_failover_and_partition_heal {
+  let c0 = tpc3_send_can_commit(tpc3_new("tx-301", "coord-1", ["p1", "p2", "p3"], 10))
+  let c1 = tpc3_vote_can_commit(c0, "p1", true)
+  let c2 = tpc3_vote_can_commit(c1, "p2", true)
+  let c3 = tpc3_vote_can_commit(c2, "p3", true)
+  let c4 = tpc3_advance_to_pre_commit(c3)
+  // Partition p3 before pre-commit ack
+  let c5 = tpc3_partition_node(c4, "p3")
+  let c6 = tpc3_ack_pre_commit(c5, "p1")
+
+  // Coordinator fails over to coord-2 at tick 15; sees p1 PreCommitted -> commits
+  let c7 = tpc3_coordinator_failover(c6, "coord-2", 15, 20)
+  assert match c7.phase { Tpc3Phase::Committed => true, _ => false }
+  assert c7.coord_epoch == 2
+
+  // Heal p3 -> p3 reconciles to Committed
+  let c8 = tpc3_heal_partition_and_reconcile(c7, "p3")
+  assert !c8.participants[2].partitioned
+  assert match c8.participants[2].pstate { Tpc3PartState::Committed => true, _ => false }
+}
+
+test witness_reversible_3pc_strand {
+  advance_3pc_phase(2, 1)
+  advance_3pc_phase(3, 1)
+  failover_coordinator(1)
+  assert ThreePhaseStep(3) == 3
+  assert PreCommitAcks(3) == 2
+  assert CoordinatorEpoch(3) == 2
+}

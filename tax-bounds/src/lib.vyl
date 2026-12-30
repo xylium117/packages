@@ -1,0 +1,254 @@
+/// `@veyll/tax-bounds` — Formal Multi-Bracket Tax, VAT/GST & Loss-Carryforward Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`
+/// and `std::collections`.
+
+use std::decimal
+use std::collections
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum TaxJurisdiction {
+  US_Federal,
+  EU_VAT,
+  UK_HMRC,
+  SG_IRAS,
+}
+
+pub struct TaxBracket {
+  lower_bound: Decimal,
+  upper_bound: Decimal,
+  rate_bps: Int,
+  is_top_bracket: Bool,
+}
+
+pub struct WithholdingRecord {
+  tax_liability: Decimal,
+  withheld_amount: Decimal,
+  estimated_payments: Decimal,
+  net_balance_due: Decimal,
+}
+
+pub struct VatInvoice {
+  net_amount: Decimal,
+  vat_rate_bps: Int,
+  is_reverse_charge: Bool,
+  supplier_charged_vat: Decimal,
+  recipient_output_vat: Decimal,
+  recipient_input_credit: Decimal,
+}
+
+pub struct LossCarryforward {
+  gross_taxable_before_loss: Decimal,
+  available_loss_pool: Decimal,
+  max_offset_pct_bps: Int,
+  applied_loss: Decimal,
+  remaining_loss_pool: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state TaxLiability(t) : Int = 25000
+state GrossIncome(t) : Int = 100000
+state TopMarginalBps(t) : Int = 3700
+state BaseMarginalBps(t) : Int = 1000
+state WithheldTax(t) : Int = 22000
+state NetBalanceDue(t) : Int = 3000
+state OutputVat(t) : Int = 2000
+state InputVatCredit(t) : Int = 2000
+state NetVatPayable(t) : Int = 0
+state AppliedLossOffset(t) : Int = 0
+state MaxLossOffsetCap(t) : Int = 80000
+state TaxableIncome(t) : Int = 100000
+state EffectiveTaxBps(t) : Int = 2500
+state TaxRoundingDelta(t) : Int = 0
+state MaxRoundingCents(t) : Int = 100
+state ActiveJurisdictionCount(t) : Int = 1
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Computed tax liability cannot be negative.
+constraint TaxNonNegative {
+  forall t: TaxLiability(t) >= 0
+}
+
+/// Tax liability cannot exceed gross income.
+constraint TaxBoundedByGrossIncome {
+  forall t: TaxLiability(t) <= GrossIncome(t)
+}
+
+/// Progressive tax brackets require top marginal rate >= base marginal rate.
+constraint MarginalRateMonotonic {
+  forall t: TopMarginalBps(t) >= BaseMarginalBps(t)
+}
+
+/// Tax liability reconciles exactly to withheld tax plus net balance due (or refund).
+constraint WithholdingReconciled {
+  forall t: TaxLiability(t) == WithheldTax(t) + NetBalanceDue(t)
+}
+
+/// VAT/GST net payable equals output VAT minus recoverable input VAT credit.
+constraint VatReverseChargeZeroNet {
+  forall t: OutputVat(t) - InputVatCredit(t) == NetVatPayable(t)
+}
+
+/// Applied carryforward loss offset cannot exceed statutory cap (e.g., 80% under TCJA).
+constraint CarryforwardLossCapped {
+  forall t: AppliedLossOffset(t) <= MaxLossOffsetCap(t)
+}
+
+/// Taxable income floor is zero.
+constraint TaxableIncomeNonNegative {
+  forall t: TaxableIncome(t) >= 0
+}
+
+/// Effective average tax rate cannot exceed the top marginal bracket rate.
+constraint EffectiveRateBounded {
+  forall t: EffectiveTaxBps(t) <= TopMarginalBps(t)
+}
+
+/// Jurisdictional rounding variance must stay within statutory cent tolerance.
+constraint RoundingVarianceBounded {
+  forall t: TaxRoundingDelta(t) <= MaxRoundingCents(t)
+}
+
+/// At least one active tax jurisdiction rule must be bound.
+constraint JurisdictionRuleActive {
+  forall t: ActiveJurisdictionCount(t) >= 1
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+/// Return statutory rounding mode by tax jurisdiction.
+pub fn jurisdiction_rounding_mode(jur: TaxJurisdiction) : RoundingMode {
+  return match jur {
+    TaxJurisdiction::US_Federal => RoundingMode::HalfEven,
+    TaxJurisdiction::EU_VAT => RoundingMode::HalfEven,
+    TaxJurisdiction::UK_HMRC => RoundingMode::Floor,
+    TaxJurisdiction::SG_IRAS => RoundingMode::Floor,
+  }
+}
+
+/// Verify progressive bracket table is contiguous, non-overlapping, and monotonically increasing in rate.
+pub fn brackets_well_formed(brackets: List<TaxBracket>) : Bool {
+  let n = brackets.len()
+  if n == 0 {
+    return false
+  }
+  let prev_upper = decimal_zero()
+  let prev_rate = -1
+  for i in 0..n {
+    let b = brackets[i]
+    if b.rate_bps < 0 || b.rate_bps > 10000 {
+      return false
+    }
+    if b.rate_bps < prev_rate {
+      return false
+    }
+    if !dec_eq(b.lower_bound, prev_upper) {
+      return false
+    }
+    if !b.is_top_bracket && dec_le(b.upper_bound, b.lower_bound) {
+      return false
+    }
+    let prev_upper = b.upper_bound
+    let prev_rate = b.rate_bps
+  }
+  return brackets[n - 1].is_top_bracket
+}
+
+/// Compute progressive multi-bracket tax liability for `taxable_income`.
+pub fn progressive_tax_compute(
+taxable_income: Decimal,
+brackets: List<TaxBracket>,
+mode: RoundingMode
+) : Option<Decimal> {
+  if dec_is_negative(taxable_income) || !brackets_well_formed(brackets) {
+    return Option::None
+  }
+  let total_tax = decimal_zero()
+  let n = brackets.len()
+  for i in 0..n {
+    let b = brackets[i]
+    if dec_gt(taxable_income, b.lower_bound) {
+      let slice_top = if b.is_top_bracket { taxable_income } else { dec_min(taxable_income, b.upper_bound) }
+      let slice_amt = dec_sub(slice_top, b.lower_bound)
+      let slice_tax = match dec_percent_bps(slice_amt, b.rate_bps, mode) {
+        Option::Some(v) => v,
+        Option::None => decimal_zero(),
+      }
+      let total_tax = dec_add(total_tax, slice_tax)
+    }
+  }
+  return Option::Some(total_tax)
+}
+
+/// Verify effective tax rate does not exceed the top marginal rate.
+pub fn effective_rate_bounded(taxable_income: Decimal, tax_due: Decimal, top_marginal_bps: Int) : Bool {
+  if dec_is_negative(taxable_income) || dec_is_negative(tax_due) {
+    return false
+  }
+  if dec_is_zero(taxable_income) {
+    return dec_is_zero(tax_due)
+  }
+  return match dec_percent_bps(taxable_income, top_marginal_bps, RoundingMode::Ceil) {
+    Option::Some(max_tax) => dec_le(tax_due, max_tax),
+    Option::None => false,
+  }
+}
+
+/// Verify withholding + estimated payments + net balance due == tax_liability.
+pub fn withholding_reconciled(rec: WithholdingRecord) : Bool {
+  if dec_is_negative(rec.tax_liability) || dec_is_negative(rec.withheld_amount) || dec_is_negative(rec.estimated_payments) {
+    return false
+  }
+  let paid = dec_add(rec.withheld_amount, rec.estimated_payments)
+  let expected_due = dec_sub(rec.tax_liability, paid)
+  return dec_eq(rec.net_balance_due, expected_due)
+}
+
+/// Verify VAT/GST invoice accounting including B2B reverse-charge rules.
+pub fn vat_invoice_valid(inv: VatInvoice) : Bool {
+  if dec_is_negative(inv.net_amount) || inv.vat_rate_bps < 0 || inv.vat_rate_bps > 5000 {
+    return false
+  }
+  let expected_vat = match dec_percent_bps(inv.net_amount, inv.vat_rate_bps, RoundingMode::HalfEven) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  if inv.is_reverse_charge {
+    return dec_is_zero(inv.supplier_charged_vat)
+    && dec_eq(inv.recipient_output_vat, expected_vat)
+    && dec_eq(inv.recipient_input_credit, expected_vat)
+  } else {
+    return dec_eq(inv.supplier_charged_vat, expected_vat)
+    && dec_is_zero(inv.recipient_output_vat)
+  }
+}
+
+/// Verify carryforward loss offset respects statutory percentage cap and pool conservation.
+pub fn carryforward_loss_valid(loss: LossCarryforward) : Bool {
+  if dec_is_negative(loss.gross_taxable_before_loss) || dec_is_negative(loss.available_loss_pool) {
+    return false
+  }
+  if dec_is_negative(loss.applied_loss) || dec_is_negative(loss.remaining_loss_pool) {
+    return false
+  }
+  if loss.max_offset_pct_bps < 0 || loss.max_offset_pct_bps > 10000 {
+    return false
+  }
+  let max_by_pct = match dec_percent_bps(loss.gross_taxable_before_loss, loss.max_offset_pct_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let max_allowed = dec_min(max_by_pct, loss.available_loss_pool)
+  if dec_gt(loss.applied_loss, max_allowed) {
+    return false
+  }
+  return dec_eq(dec_add(loss.applied_loss, loss.remaining_loss_pool), loss.available_loss_pool)
+}
+
+/// Verify required tax jurisdiction codes are present in the active `StringSet` registry.
+pub fn jurisdiction_registry_valid(active: StringSet, required: StringSet) : Bool {
+  return strset_len(active) >= 1 && strset_is_subset(required, active)
+}

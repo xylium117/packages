@@ -1,0 +1,46 @@
+/// Integration tests for `@veyll/tsdb-engine`.
+
+use src::lib
+
+fn build_regular_series() : TsdbEngine {
+  let db = tsdb_new("mem.used", 500, 20)
+  for i in 0..6 {
+    let ts = (i + 1) * 10
+    let val = int_to_float(i + 1) * 10.0
+    let db = match tsdb_ingest(db, ts, val) {
+      Result::Ok(d) => d,
+      Result::Err(_) => db,
+    }
+  }
+  let sealed = match tsdb_seal_block(db) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db,
+  }
+  return sealed
+}
+
+test gorilla_compression_and_lossless_decompress {
+  let db = build_regular_series()
+  assert db.blocks.len() == 1
+  let pts = tsdb_decompress_block(db.blocks[0])
+  assert pts.len() == 6
+  assert pts[0].ts == 10
+  assert pts[5].ts == 60
+  assert pts[5].val == 60.0
+}
+
+test tumbling_downsample_and_retention {
+  let db = build_regular_series()
+  let buckets = match tsdb_downsample_tumbling(db, 10, 60, 20) {
+    Result::Ok(b) => b,
+    Result::Err(_) => [],
+  }
+  assert buckets.len() == 3
+  assert buckets[0].count == 2
+  assert buckets[0].avg_val == 15.0
+
+  let after_ret = tsdb_apply_retention(db, 600)
+  assert after_ret.blocks.len() == 0
+  assert after_ret.total_evicted == 6
+  assert tsdb_invariants_hold(after_ret)
+}

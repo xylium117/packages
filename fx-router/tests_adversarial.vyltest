@@ -1,0 +1,35 @@
+/// Adversarial and boundary pruning tests for `@veyll/fx-router`.
+
+use src::lib
+
+test adversarial_expired_quotes_excluded {
+  let quotes: List<FxVenueQuote> = [
+    FxVenueQuote { venue_id: "STALE", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 990000, fee_bps: 0, available_src: 100000, expiry_ms: 1000 },
+  ]
+  let order = FxOrder {
+    order_id: "ORD-EXP",
+    src_ccy: "USD",
+    dst_ccy: "EUR",
+    amount_src: 50000,
+    benchmark_rate_ppm: 920000,
+    max_slippage_bps: 20,
+    now_ms: 1001,
+  }
+  let legs = split_order_across_venues(order, quotes)
+  assert legs.len() == 0
+}
+
+test adversarial_excessive_slippage_rejected {
+  let q = FxVenueQuote { venue_id: "BAD", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 850000, fee_bps: 10, available_src: 100000, expiry_ms: 5000 }
+  let out = eval_fx_leg(q, 10000, 1000, 920000, 50)
+  assert out == 0
+  revert_fx_leg()
+}
+
+test adversarial_zero_liquidity_and_full_fee_rejected {
+  let q1 = FxVenueQuote { venue_id: "EMPTY", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 920000, fee_bps: 5, available_src: 0, expiry_ms: 5000 }
+  let q2 = FxVenueQuote { venue_id: "FEE100", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 920000, fee_bps: 10000, available_src: 50000, expiry_ms: 5000 }
+  assert !is_quote_valid(q1, 1000)
+  assert !is_quote_valid(q2, 1000)
+  assert compute_leg_output(10000, 920000, 10000) == 0
+}

@@ -1,0 +1,22 @@
+use src::lib
+
+test adversarial_zero_likelihood_and_ess_resampling {
+  let prior = [0.5, 0.5]
+  let zero_lik = [0.0, 0.0]
+  let post = discrete_bayes_update(prior, zero_lik)
+  assert post[0] == 0.5
+  assert post[1] == 0.5
+
+  let pf_degen = ParticleFilter {
+    states: [1.0, 2.0, 3.0, 4.0],
+    weights: [0.97, 0.01, 0.01, 0.01],
+    ess: 1.06,
+  }
+  let resampled = systematic_resample(pf_degen, 0.5)
+  assert resampled.ess == 4.0
+  assert resampled.states[0] == 1.0
+
+  record_bayes_update(1, 1000000, 1000000, 10, 1000)
+  assert EffectiveSampleSize(1) >= MinEssThreshold(1)
+  assert ParityGapBps(1) <= MaxParityGapBps(1)
+}

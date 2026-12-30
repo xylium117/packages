@@ -1,0 +1,45 @@
+use src::lib
+
+test demo_sensor_fusion_drift_and_replay {
+  let init_st = TwinState {
+    tick: 0,
+    est_value: 70.0,
+    est_var: 1.0,
+    cusum_pos: 0.0,
+    cusum_neg: 0.0,
+    baseline_mean: 70.0,
+    health_score: 1.0,
+  }
+  let f1 = [
+  SensorReading { sensor_id: "temp_a", value: 70.2, noise_var: 0.1, healthy: true },
+  SensorReading { sensor_id: "temp_b", value: 69.8, noise_var: 0.2, healthy: true },
+  ]
+  let f2 = [
+  SensorReading { sensor_id: "temp_a", value: 73.5, noise_var: 0.1, healthy: true },
+  SensorReading { sensor_id: "temp_b", value: 73.0, noise_var: 0.2, healthy: true },
+  ]
+  let f3 = [
+  SensorReading { sensor_id: "temp_a", value: 75.0, noise_var: 0.1, healthy: true },
+  SensorReading { sensor_id: "temp_b", value: 999.0, noise_var: 0.1, healthy: false },
+  ]
+
+  let trace = replay_twin_from_readings(init_st, [f1, f2, f3], 0.05, 0.5, 3)
+  assert trace.len() == 3
+  assert trace[2].est_val > 72.0
+  assert trace[2].est_val < 76.0
+
+  let summary = export_trace_summary(trace)
+  match map_get(summary, "count") {
+    Option::Some(cnt) => {
+      assert cnt == 3.0
+    }
+    Option::None => {
+      assert false
+    }
+  }
+
+  record_twin_tick(3, 2, 450, 9600, 12)
+  assert TwinTick(1) == 3
+  assert DriftScoreMilli(1) <= MaxDriftMilli(1)
+  assert SlaLatencyMs(1) <= SlaLatencyCapMs(1)
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/basel-iii-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Basel III CET1/Tier 1/Total capital ratios, LCR/NSFR liquidity coverage rules, leverage ratio ceilings, RWA monotonicity, and stress-test bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["basel-iii", "capital", "cet1", "lcr", "nsfr", "leverage", "rwa", "stress-test"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+Cet1RatioMinimum = "forall t: Cet1Bps(t) >= 450"
+Tier1RatioMinimum = "forall t: Tier1Bps(t) >= 600"
+TotalCapitalRatioMinimum = "forall t: TotalCapitalBps(t) >= 800"
+CapitalBufferSatisfied = "forall t: Cet1Bps(t) >= 450 + CapitalConservationBufferBps(t) + GsibSurchargeBps(t)"
+LcrCoverageMinimum = "forall t: LcrBps(t) >= 10000"
+NsfrFundingMinimum = "forall t: NsfrBps(t) >= 10000"
+LeverageRatioMinimum = "forall t: LeverageBps(t) >= 300"
+RwaMonotonicity = "forall t: RwaAfterShock(t) >= RwaBaseline(t)"
+StressTestCet1Floor = "forall t: StressedCet1Bps(t) >= 450"
+TierHierarchyOrdered = "forall t: Cet1Amount(t) <= Tier1Amount(t) && Tier1Amount(t) <= TotalCapitalAmount(t)"

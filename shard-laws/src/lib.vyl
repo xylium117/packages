@@ -1,0 +1,132 @@
+/// `@veyll/shard-laws` — Formal Sharding, Live Split/Merge & Anti-Affinity Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::collections` and `std::graph`.
+
+use std::collections
+use std::graph
+
+// ── Domain Structures ──────────────────────────────────────────────────────
+
+pub struct KeyRange {
+  start_key: Int,
+  end_key: Int,
+  owner_shard: Int,
+  epoch: Int,
+}
+
+pub struct ShardPlacement {
+  shard_id: Int,
+  replica_racks: List<Int>,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CoverageGaps(t) : Int = 0
+state RangeOverlaps(t) : Int = 0
+state DualOwnershipCount(t) : Int = 0
+state RoutingEpoch(t) : Int = 1
+state PrevRoutingEpoch(t) : Int = 1
+state AffinityViolations(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Key-space partitioning has zero coverage gaps.
+constraint CompleteKeyCoverage {
+  forall t: CoverageGaps(t) == 0
+}
+
+/// Shard key ranges are pairwise disjoint.
+constraint DisjointShardRanges {
+  forall t: RangeOverlaps(t) == 0
+}
+
+/// Zero dual-ownership during live splits or merges.
+constraint ZeroDualOwnership {
+  forall t: DualOwnershipCount(t) == 0
+}
+
+/// Routing-table epochs are monotonically non-decreasing.
+constraint RoutingEpochMonotonic {
+  forall t: RoutingEpoch(t) >= PrevRoutingEpoch(t)
+}
+
+/// Replicas of the same shard must be placed on distinct failure-domain racks.
+constraint ReplicaAntiAffinity {
+  forall t: AffinityViolations(t) == 0
+}
+
+// ── Pure Domain Calculators & Sharding Validators ─────────────────────────
+
+/// Verify that `ranges` (in key order) form a disjoint, complete partition of `[space_start, space_end)`.
+pub fn ranges_disjoint_and_complete(ranges: List<KeyRange>, space_start: Int, space_end: Int) : Bool {
+  let n = ranges.len()
+  if n == 0 || space_start >= space_end {
+    return false
+  }
+  if ranges[0].start_key != space_start {
+    return false
+  }
+  let cursor = space_start
+  for i in 0..n {
+    let r = ranges[i]
+    if r.start_key != cursor || r.end_key <= r.start_key {
+      return false
+    }
+    let cursor = r.end_key
+  }
+  return cursor == space_end
+}
+
+/// Verify a live range split at `split_key` preserves disjointness, coverage, epoch monotonicity, and zero dual-ownership.
+pub fn split_preserves_zero_dual_ownership(
+parent: KeyRange,
+left: KeyRange,
+right: KeyRange,
+split_key: Int
+) : Bool {
+  if split_key <= parent.start_key || split_key >= parent.end_key {
+    return false
+  }
+  let bounds_ok = left.start_key == parent.start_key
+  && left.end_key == split_key
+  && right.start_key == split_key
+  && right.end_key == parent.end_key
+  let owners_distinct = left.owner_shard != right.owner_shard
+  let epochs_ok = left.epoch > parent.epoch && right.epoch > parent.epoch
+  return bounds_ok && owners_distinct && epochs_ok
+}
+
+/// Verify a live range merge preserves disjointness, coverage, and epoch monotonicity.
+pub fn merge_preserves_zero_dual_ownership(
+left: KeyRange,
+right: KeyRange,
+merged: KeyRange
+) : Bool {
+  if left.end_key != right.start_key {
+    return false
+  }
+  let bounds_ok = merged.start_key == left.start_key && merged.end_key == right.end_key
+  let epochs_ok = merged.epoch > left.epoch && merged.epoch > right.epoch
+  return bounds_ok && epochs_ok
+}
+
+/// Verify routing-table epoch trace is monotonically non-decreasing.
+pub fn routing_table_monotonic(epochs: List<Int>) : Bool {
+  let n = epochs.len()
+  for i in 1..n {
+    if epochs[i] < epochs[i - 1] {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify replica-placement anti-affinity: every replica of a shard resides on a distinct rack.
+pub fn anti_affinity_valid(p: ShardPlacement) : Bool {
+  let seen = set_new()
+  let n = p.replica_racks.len()
+  for i in 0..n {
+    let seen = set_insert(seen, p.replica_racks[i])
+  }
+  return set_len(seen) == n
+}

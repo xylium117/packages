@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/uniqueness"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Global idempotency keys, sliding nonce anti-replay, single-spend nullifiers, deterministic uniqueness across partitions, and collision-free namespace rules."
+license = "MIT OR Apache-2.0"
+keywords = ["idempotency", "nonce", "anti-replay", "nullifier", "uniqueness", "blake3"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+IdempotencySingleEffect = "forall t: DuplicateEffectCount(t) == 0"
+IdempotencyPayloadConsistent = "forall t: PayloadMismatchCount(t) == 0"
+SlidingNonceAntiReplay = "forall t: ReplayedNonceCount(t) == 0"
+NonceWindowBounds = "forall t: OutOfWindowNonceCount(t) == 0"
+SingleSpendNullifier = "forall t: DoubleSpendCount(t) == 0"
+PartitionUniqueness = "forall t: CrossPartitionDupCount(t) == 0"
+NamespaceCollisionFree = "forall t: NamespaceCollisionCount(t) == 0"

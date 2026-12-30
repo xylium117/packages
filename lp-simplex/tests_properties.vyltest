@@ -1,0 +1,53 @@
+use src::lib
+
+fn is_optimal(s: LpStatus) : Bool {
+  return match s {
+    LpStatus::Optimal => true,
+    LpStatus::Infeasible => false,
+    LpStatus::Unbounded => false,
+  }
+}
+
+fn check_non_negative(v: List<Float>) : Bool {
+  for i in 0..v.len() {
+    if v[i] < -0.0000000010 {
+      return false
+    }
+  }
+  return true
+}
+
+test property_strong_duality_and_feasibility {
+  let a = [
+    [1.0, 1.0, 1.0, 0.0],
+    [2.0, 1.0, 0.0, 1.0],
+  ]
+  let b = [4.0, 5.0]
+  let c = [-3.0, -2.0, 0.0, 0.0]
+  let sol = solve_standard_lp(a, b, c)
+  assert is_optimal(sol.status)
+  assert check_non_negative(sol.primal_x)
+  assert sol.primal_residual < 0.00000010
+  assert sol.dual_violation < 0.00000010
+  assert sol.duality_gap < 0.00000010
+  assert abs(sol.objective - (-9.0)) < 0.00000010
+}
+
+test property_inequality_lp_negative_rhs {
+  let a = [
+    [-1.0, -1.0],
+    [1.0, 0.0],
+  ]
+  let b = [-4.0, 3.0]
+  let c = [2.0, 3.0]
+  let sol = solve_inequality_lp(a, b, c)
+  assert is_optimal(sol.status)
+  assert sol.duality_gap < 0.00000010
+  assert abs(sol.objective - 9.0) < 0.00000010
+}
+
+test witness_reversible_simplex_pivot_branch {
+  pivot_step(2, 2)
+  assert SimplexPivots(1) == 2
+  assert SimplexPhase(1) == 2
+}

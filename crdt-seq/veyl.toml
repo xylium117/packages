@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/crdt-seq"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Collaborative text/list CRDTs (RGA, YATA, LSEQ, Fugue) with rich-text formatting marks, undo/redo, and cursor-position mapping."
+license = "MIT OR Apache-2.0"
+keywords = ["crdt", "rga", "yata", "lseq", "fugue", "collaborative-text", "rich-text", "undo-redo"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeVisibleLen = "forall t: VisibleLen(t) >= 0"
+NonNegativeSeqNodes = "forall t: TotalNodes(t) >= VisibleLen(t)"
+NonNegativeUndoDepth = "forall t: UndoDepth(t) >= 0"
+PositiveSeqLamport = "forall t: SeqLamport(t) >= 1"

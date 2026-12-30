@@ -1,0 +1,51 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/card-issuer`.
+
+use src::lib
+
+test pruned_hold_overflow_velocity_and_chargeback_bounds {
+  // Hold > balance (1000000) violates HoldsWithinBalance -> pruned
+  authorize_hold(1200000)
+  assert CardHoldsTotal(1) == 0
+
+  // Hold > velocity limit (500000) violates VelocityWithinLimit -> pruned
+  authorize_hold(600000)
+  assert CardVelocityWindowAmt(2) == 0
+
+  // Chargeback > settled (0) violates ChargebackBounded -> pruned
+  file_chargeback(500)
+  assert CardChargebackTotal(3) == 0
+}
+
+test adversarial_blocked_mcc_overcapture_and_double_chargeback {
+  let e0 = issuer_new(3600)
+  let e1 = match issue_card(e0, 1, 50000, 30000, [7995]) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  // Blocked MCC 7995 results in Declined tx with 0 hold
+  let e2 = match authorize_tx(e1, 1, 1, 99, 7995, 5000, 10) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  assert e2.cards[0].active_holds == 0
+  // Velocity exceeded rejected
+  assert authorize_tx(e2, 2, 1, 99, 5411, 35000, 10).is_none()
+
+  let e3 = match authorize_tx(e2, 3, 1, 99, 5411, 10000, 10) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  // Over-capture > auth_amount rejected
+  assert capture_tx(e3, 3, 15000).is_none()
+  let e4 = match capture_tx(e3, 3, 10000) {
+    Option::Some(e) => e,
+    Option::None => e3
+  }
+  let e5 = run_settlement_batch(e4, 1, 100)
+  let e6 = match process_chargeback(e5, 3) {
+    Option::Some(e) => e,
+    Option::None => e5
+  }
+  // Double chargeback rejected
+  assert process_chargeback(e6, 3).is_none()
+}

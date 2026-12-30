@@ -1,0 +1,28 @@
+use src::lib
+
+test demo_fir_biquad_fft_and_unwrap {
+  let fir = design_fir_lowpass(11, 0.2, WindowType::Hann)
+  assert fir.len() == 11
+
+  let dc_plus_osc = [1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0]
+  let filtered = apply_fir(dc_plus_osc, fir)
+  assert filtered.len() == 8
+
+  let bq = design_biquad_lowpass(1000.0, 100.0, 0.707)
+  let bq_out = apply_biquad(dc_plus_osc, bq)
+  assert bq_out.len() == 8
+
+  let win = make_window(8, WindowType::Hann)
+  let windowed = apply_window(dc_plus_osc, win)
+  let metrics = compute_spectral_metrics(windowed)
+  assert metrics.parseval_rel_err < 0.001
+  assert metrics.total_energy_time > 0.0
+
+  let unwrapped = unwrap_phase([0.0, 2.5, -2.5, -1.0])
+  assert unwrapped.len() == 4
+  assert unwrapped[2] > unwrapped[1]
+
+  record_dsp_frame(1, 8, 10)
+  assert DspFrameCount(1) == 1
+  assert ParsevalErrMicro(1) <= ParsevalTolMicro(1)
+}

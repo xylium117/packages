@@ -1,0 +1,28 @@
+/// End-to-end demonstration of `@veyll/pid-controller`.
+
+use src::lib
+
+fn run_pid_demo() : Bool {
+  let cfg = PidConfig {
+    kp: 2.5,
+    ki: 2.0,
+    kd: 0.1,
+    dt: 0.05,
+    deriv_alpha: 0.7,
+    out_min: -25.0,
+    out_max: 25.0,
+    aw_kb: 0.5,
+  }
+  let traj_opt = simulate_closed_loop_pid(cfg, 0.95, 0.05, 10.0, 0.0, 250)
+  return match traj_opt {
+    Option::Some(traj) => {
+      let final_x = traj[traj.len() - 1]
+      final_x > 9.5 && final_x < 10.5
+    },
+    Option::None => false,
+  }
+}
+
+test demo_pid_closed_loop {
+  assert run_pid_demo()
+}

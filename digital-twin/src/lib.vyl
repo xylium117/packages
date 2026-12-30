@@ -1,0 +1,245 @@
+/// `@veyll/digital-twin` — Replayable IoT/Industrial Digital Twin Engine (Weave).
+
+use std::math
+use std::collections
+
+state TwinTick(t) : Int = 0
+state ActiveSensors(t) : Int = 0
+state DriftScoreMilli(t) : Int = 0
+state MaxDriftMilli(t) : Int = 2000
+state HealthScoreBps(t) : Int = 10000
+state SlaLatencyMs(t) : Int = 10
+state SlaLatencyCapMs(t) : Int = 250
+
+constraint TwinTickNonNeg {
+  forall t: TwinTick(t) >= 0
+}
+
+constraint SensorsNonNeg {
+  forall t: ActiveSensors(t) >= 0
+}
+
+constraint DriftWithinCap {
+  forall t: DriftScoreMilli(t) >= 0 && DriftScoreMilli(t) <= MaxDriftMilli(t)
+}
+
+constraint HealthBounded {
+  forall t: HealthScoreBps(t) >= 0 && HealthScoreBps(t) <= 10000
+}
+
+constraint LatencyWithinSla {
+  forall t: SlaLatencyMs(t) >= 0 && SlaLatencyMs(t) <= SlaLatencyCapMs(t)
+}
+
+branch record_twin_tick(
+dt_ticks: Int,
+sensors: Int,
+drift_milli: Int,
+health_bps: Int,
+lat_ms: Int
+) {
+  commit ~> TwinTick(t + 1) = TwinTick(t) + dt_ticks
+  commit ~> ActiveSensors(t + 1) = sensors
+  commit ~> DriftScoreMilli(t + 1) = drift_milli
+  commit ~> HealthScoreBps(t + 1) = health_bps
+  commit ~> SlaLatencyMs(t + 1) = lat_ms
+  revert ~> TwinTick(t + 1) = TwinTick(t)
+  revert ~> ActiveSensors(t + 1) = ActiveSensors(t)
+  revert ~> DriftScoreMilli(t + 1) = DriftScoreMilli(t)
+  revert ~> HealthScoreBps(t + 1) = HealthScoreBps(t)
+  revert ~> SlaLatencyMs(t + 1) = SlaLatencyMs(t)
+}
+
+pub enum AlertSeverity {
+  Nominal,
+  Advisory,
+  Critical,
+}
+
+pub struct SensorReading {
+  sensor_id: String,
+  value: Float,
+  noise_var: Float,
+  healthy: Bool,
+}
+
+pub struct FusedMeasurement {
+  value: Float,
+  variance: Float,
+  used_count: Int,
+}
+
+pub struct TwinState {
+  tick: Int,
+  est_value: Float,
+  est_var: Float,
+  cusum_pos: Float,
+  cusum_neg: Float,
+  baseline_mean: Float,
+  health_score: Float,
+}
+
+pub struct TraceEntry {
+  tick: Int,
+  fused_val: Float,
+  est_val: Float,
+  drift_score: Float,
+  health_score: Float,
+}
+
+pub struct MaintenanceForecast {
+  rul_ticks: Int,
+  severity: AlertSeverity,
+  drift_detected: Bool,
+}
+
+fn max_f(a: Float, b: Float) : Float {
+  if a > b { a } else { b }
+}
+
+fn min_f(a: Float, b: Float) : Float {
+  if a < b { a } else { b }
+}
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 { -x } else { x }
+}
+
+pub fn fuse_sensors(readings: List<SensorReading>) : FusedMeasurement {
+  let inv_var_sum = 0.0
+  let weighted_sum = 0.0
+  let count = 0
+  let i = 0
+  while i < readings.len() {
+    let r = readings[i]
+    if r.healthy && r.noise_var > 0.000001 {
+      let w = 1.0 / r.noise_var
+      let inv_var_sum = inv_var_sum + w
+      let weighted_sum = weighted_sum + w * r.value
+      let count = count + 1
+    }
+    let i = i + 1
+  }
+  if count == 0 || inv_var_sum <= 0.000001 {
+    return FusedMeasurement { value: 0.0, variance: 1000.0, used_count: 0 }
+  }
+  FusedMeasurement {
+    value: weighted_sum / inv_var_sum,
+    variance: 1.0 / inv_var_sum,
+    used_count: count,
+  }
+}
+
+pub fn twin_step(
+st: TwinState,
+readings: List<SensorReading>,
+process_noise_q: Float,
+cusum_slack_k: Float
+) : TwinState {
+  let fused = fuse_sensors(readings)
+  let p_pred = st.est_var + max_f(0.0, process_noise_q)
+  let x_pred = st.est_value
+
+  let x_upd = x_pred
+  let p_upd = p_pred
+  if fused.used_count > 0 {
+    let k_gain = p_pred / max_f(0.000001, p_pred + fused.variance)
+    let x_upd = x_pred + k_gain * (fused.value - x_pred)
+    let p_upd = (1.0 - k_gain) * p_pred
+  }
+
+  let resid = x_upd - st.baseline_mean
+  let next_pos = max_f(0.0, st.cusum_pos + resid - cusum_slack_k)
+  let next_neg = max_f(0.0, st.cusum_neg - resid - cusum_slack_k)
+  let drift = max_f(next_pos, next_neg)
+
+  let penalty = min_f(1.0, drift * 0.05)
+  let next_health = max_f(0.0, min_f(1.0, st.health_score * 0.995 + (1.0 - penalty) * 0.005 - penalty * 0.05))
+
+  TwinState {
+    tick: st.tick + 1,
+    est_value: x_upd,
+    est_var: max_f(0.000001, p_upd),
+    cusum_pos: next_pos,
+    cusum_neg: next_neg,
+    baseline_mean: st.baseline_mean,
+    health_score: next_health,
+  }
+}
+
+pub fn append_trace(
+trace: List<TraceEntry>,
+st: TwinState,
+fused_val: Float
+) : List<TraceEntry> {
+  let entry = TraceEntry {
+    tick: st.tick,
+    fused_val: fused_val,
+    est_val: st.est_value,
+    drift_score: max_f(st.cusum_pos, st.cusum_neg),
+    health_score: st.health_score,
+  }
+  push(trace, entry)
+}
+
+pub fn replay_twin_from_readings(
+init_st: TwinState,
+frames: List<List<SensorReading>>,
+process_noise_q: Float,
+cusum_slack_k: Float,
+stop_tick: Int
+) : List<TraceEntry> {
+  let st = init_st
+  let trace : List<TraceEntry> = []
+  let i = 0
+  while i < frames.len() && st.tick < stop_tick {
+    let fused = fuse_sensors(frames[i])
+    let st = twin_step(st, frames[i], process_noise_q, cusum_slack_k)
+    let trace = append_trace(trace, st, fused.value)
+    let i = i + 1
+  }
+  trace
+}
+
+pub fn forecast_maintenance(
+st: TwinState,
+drift_threshold: Float,
+degradation_rate_per_tick: Float
+) : MaintenanceForecast {
+  let drift = max_f(st.cusum_pos, st.cusum_neg)
+  let drift_detected = drift >= drift_threshold
+  let margin = max_f(0.0, st.health_score - 0.3)
+  let rate = max_f(0.0001, degradation_rate_per_tick)
+  let rul = 0
+  let acc = margin
+  while acc > 0.0 && rul < 10000 {
+    let acc = acc - rate
+    let rul = rul + 1
+  }
+  let sev = if st.health_score < 0.4 || drift >= drift_threshold * 1.5 {
+    AlertSeverity::Critical
+  } else if drift_detected || st.health_score < 0.75 {
+    AlertSeverity::Advisory
+  } else {
+    AlertSeverity::Nominal
+  }
+  MaintenanceForecast {
+    rul_ticks: rul,
+    severity: sev,
+    drift_detected: drift_detected,
+  }
+}
+
+pub fn export_trace_summary(trace: List<TraceEntry>) : Map<String, Float> {
+  let m = map_new()
+  if trace.len() == 0 {
+    let m = map_set(m, "count", 0.0)
+    return m
+  }
+  let last = trace[trace.len() - 1]
+  let m = map_set(m, "count", int_to_float(trace.len()))
+  let m = map_set(m, "last_est", last.est_val)
+  let m = map_set(m, "last_drift", last.drift_score)
+  let m = map_set(m, "last_health", last.health_score)
+  m
+}

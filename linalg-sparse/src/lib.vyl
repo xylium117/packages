@@ -1,0 +1,649 @@
+/// `@veyll/linalg-sparse` — CSR/CSC Sparse Matrix & Iterative Krylov Solver Engine (Strand).
+
+use std::collections
+use std::math
+use std::linalg
+
+state SolverIters(t) : Int = 0
+state ActiveRows(t) : Int = 0
+state LastConverged(t) : Int = 1
+
+constraint SolverItersNonNeg {
+  forall t: SolverIters(t) >= 0
+}
+
+constraint ActiveRowsNonNeg {
+  forall t: ActiveRows(t) >= 0
+}
+
+constraint ConvergenceFlagValid {
+  forall t: LastConverged(t) >= 0
+}
+
+branch record_solver_step(next_iters: Int, next_rows: Int, next_conv: Int) {
+  commit ~> SolverIters(t + 1) = SolverIters(t) + next_iters
+  commit ~> ActiveRows(t + 1) = next_rows
+  commit ~> LastConverged(t + 1) = next_conv
+  revert ~> SolverIters(t + 1) = SolverIters(t)
+  revert ~> ActiveRows(t + 1) = ActiveRows(t)
+  revert ~> LastConverged(t + 1) = LastConverged(t)
+}
+
+pub struct CsrMatrix {
+  rows: Int,
+  cols: Int,
+  row_ptr: List<Int>,
+  col_idx: List<Int>,
+  values: List<Float>,
+}
+
+pub struct CscMatrix {
+  rows: Int,
+  cols: Int,
+  col_ptr: List<Int>,
+  row_idx: List<Int>,
+  values: List<Float>,
+}
+
+pub struct Triplet {
+  row: Int,
+  col: Int,
+  val: Float,
+}
+
+pub struct Ilu0Factor {
+  n: Int,
+  row_ptr: List<Int>,
+  col_idx: List<Int>,
+  values: List<Float>,
+  diag_idx: List<Int>,
+}
+
+pub struct SolverReport {
+  x: List<Float>,
+  residual_norm: Float,
+  iterations: Int,
+  converged: Bool,
+}
+
+pub fn zeros_vec(n: Int) : List<Float> {
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, 0.0)
+  }
+  return out
+}
+
+pub fn zeros_int(n: Int) : List<Int> {
+  let out : List<Int> = []
+  for i in 0..n {
+    let out = list_push(out, 0)
+  }
+  return out
+}
+
+pub fn vec_dot(a: List<Float>, b: List<Float>) : Float {
+  let n = min(a.len(), b.len())
+  let s = 0.0
+  for i in 0..n {
+    let s = s + a[i] * b[i]
+  }
+  return s
+}
+
+pub fn vec_norm2(a: List<Float>) : Float {
+  return sqrt(vec_dot(a, a))
+}
+
+pub fn vec_axpy(alpha: Float, x: List<Float>, y: List<Float>) : List<Float> {
+  let n = min(x.len(), y.len())
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, alpha * x[i] + y[i])
+  }
+  return out
+}
+
+pub fn csr_from_triplets(rows: Int, cols: Int, triplets: List<Triplet>) : CsrMatrix {
+  let counts = zeros_int(rows + 1)
+  let nt = triplets.len()
+  for k in 0..nt {
+    let t = triplets[k]
+    if t.row >= 0 {
+      if t.row < rows {
+        if t.col >= 0 {
+          if t.col < cols {
+            let counts = list_set(counts, t.row + 1, counts[t.row + 1] + 1)
+          }
+        }
+      }
+    }
+  }
+
+  for r in 0..rows {
+    let counts = list_set(counts, r + 1, counts[r + 1] + counts[r])
+  }
+
+  let total = counts[rows]
+  let raw_cols = zeros_int(total)
+  let raw_vals = zeros_vec(total)
+  let write_pos = zeros_int(rows)
+  for r in 0..rows {
+    let write_pos = list_set(write_pos, r, counts[r])
+  }
+
+  for k in 0..nt {
+    let t = triplets[k]
+    if t.row >= 0 {
+      if t.row < rows {
+        if t.col >= 0 {
+          if t.col < cols {
+            let pos = write_pos[t.row]
+            let raw_cols = list_set(raw_cols, pos, t.col)
+            let raw_vals = list_set(raw_vals, pos, t.val)
+            let write_pos = list_set(write_pos, t.row, pos + 1)
+          }
+        }
+      }
+    }
+  }
+
+  let final_row_ptr = zeros_int(rows + 1)
+  let final_cols : List<Int> = []
+  let final_vals : List<Float> = []
+
+  for r in 0..rows {
+    let start = counts[r]
+    let end = counts[r + 1]
+    let i = start + 1
+    while i < end {
+      let key_c = raw_cols[i]
+      let key_v = raw_vals[i]
+      let j = i - 1
+      let moving = true
+      while moving {
+        if j >= start {
+          if raw_cols[j] > key_c {
+            let raw_cols = list_set(raw_cols, j + 1, raw_cols[j])
+            let raw_vals = list_set(raw_vals, j + 1, raw_vals[j])
+            let j = j - 1
+          } else {
+            let moving = false
+          }
+        } else {
+          let moving = false
+        }
+      }
+      let raw_cols = list_set(raw_cols, j + 1, key_c)
+      let raw_vals = list_set(raw_vals, j + 1, key_v)
+      let i = i + 1
+    }
+
+    let i = start
+    while i < end {
+      let c = raw_cols[i]
+      let v = raw_vals[i]
+      let j = i + 1
+      let merging = true
+      while merging {
+        if j < end {
+          if raw_cols[j] == c {
+            let v = v + raw_vals[j]
+            let j = j + 1
+          } else {
+            let merging = false
+          }
+        } else {
+          let merging = false
+        }
+      }
+      if abs(v) > 0.0 {
+        let final_cols = list_push(final_cols, c)
+        let final_vals = list_push(final_vals, v)
+      }
+      let i = j
+    }
+    let final_row_ptr = list_set(final_row_ptr, r + 1, final_cols.len())
+  }
+
+  return CsrMatrix {
+    rows: rows,
+    cols: cols,
+    row_ptr: final_row_ptr,
+    col_idx: final_cols,
+    values: final_vals,
+  }
+}
+
+pub fn csr_to_csc(a: CsrMatrix) : CscMatrix {
+  let col_counts = zeros_int(a.cols + 1)
+  let nnz = a.values.len()
+  for k in 0..nnz {
+    let c = a.col_idx[k]
+    let col_counts = list_set(col_counts, c + 1, col_counts[c + 1] + 1)
+  }
+  for c in 0..a.cols {
+    let col_counts = list_set(col_counts, c + 1, col_counts[c + 1] + col_counts[c])
+  }
+  let write_pos = zeros_int(a.cols)
+  for c in 0..a.cols {
+    let write_pos = list_set(write_pos, c, col_counts[c])
+  }
+  let row_idx = zeros_int(nnz)
+  let vals = zeros_vec(nnz)
+  for r in 0..a.rows {
+    let start = a.row_ptr[r]
+    let end = a.row_ptr[r + 1]
+    for idx in start..end {
+      let col = a.col_idx[idx]
+      let pos = write_pos[col]
+      let row_idx = list_set(row_idx, pos, r)
+      let vals = list_set(vals, pos, a.values[idx])
+      let write_pos = list_set(write_pos, col, pos + 1)
+    }
+  }
+  return CscMatrix {
+    rows: a.rows,
+    cols: a.cols,
+    col_ptr: col_counts,
+    row_idx: row_idx,
+    values: vals,
+  }
+}
+
+pub fn csc_to_csr(a: CscMatrix) : CsrMatrix {
+  let triplets : List<Triplet> = []
+  for c in 0..a.cols {
+    let start = a.col_ptr[c]
+    let end = a.col_ptr[c + 1]
+    for idx in start..end {
+      let triplets = list_push(triplets, Triplet {
+        row: a.row_idx[idx],
+        col: c,
+        val: a.values[idx],
+      })
+    }
+  }
+  return csr_from_triplets(a.rows, a.cols, triplets)
+}
+
+pub fn csr_spmv(a: CsrMatrix, x: List<Float>) : List<Float> {
+  let y = zeros_vec(a.rows)
+  for r in 0..a.rows {
+    let start = a.row_ptr[r]
+    let end = a.row_ptr[r + 1]
+    let acc = 0.0
+    for idx in start..end {
+      let acc = acc + a.values[idx] * x[a.col_idx[idx]]
+    }
+    let y = list_set(y, r, acc)
+  }
+  return y
+}
+
+pub fn ilu0_factorize(a: CsrMatrix) : Ilu0Factor {
+  let n = a.rows
+  let vals = a.values
+  let diag_idx = zeros_int(n)
+  for r in 0..n {
+    let diag_idx = list_set(diag_idx, r, -1)
+    let start = a.row_ptr[r]
+    let end = a.row_ptr[r + 1]
+    for idx in start..end {
+      if a.col_idx[idx] == r {
+        let diag_idx = list_set(diag_idx, r, idx)
+      }
+    }
+  }
+
+  for i in 0..n {
+    let row_start = a.row_ptr[i]
+    let row_end = a.row_ptr[i + 1]
+    for k_idx in row_start..row_end {
+      let k = a.col_idx[k_idx]
+      if k < i {
+        let d_kk = diag_idx[k]
+        if d_kk >= 0 {
+          let pivot = vals[d_kk]
+          if abs(pivot) > 0.000000000000001 {
+            let factor = vals[k_idx] / pivot
+            let vals = list_set(vals, k_idx, factor)
+            let k_start = a.row_ptr[k]
+            let k_end = a.row_ptr[k + 1]
+            let j_idx = k_idx + 1
+            while j_idx < row_end {
+              let j = a.col_idx[j_idx]
+              let m = k_start
+              let found = false
+              while m < k_end && !found {
+                if a.col_idx[m] == j {
+                  let vals = list_set(vals, j_idx, vals[j_idx] - factor * vals[m])
+                  let found = true
+                }
+                let m = m + 1
+              }
+              let j_idx = j_idx + 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return Ilu0Factor {
+    n: n,
+    row_ptr: a.row_ptr,
+    col_idx: a.col_idx,
+    values: vals,
+    diag_idx: diag_idx,
+  }
+}
+
+pub fn ilu0_solve(ilu: Ilu0Factor, b: List<Float>) : List<Float> {
+  let n = ilu.n
+  let y = zeros_vec(n)
+  for i in 0..n {
+    let s = b[i]
+    let start = ilu.row_ptr[i]
+    let end = ilu.row_ptr[i + 1]
+    for idx in start..end {
+      let c = ilu.col_idx[idx]
+      if c < i {
+        let s = s - ilu.values[idx] * y[c]
+      }
+    }
+    let y = list_set(y, i, s)
+  }
+
+  let x = zeros_vec(n)
+  let i = n - 1
+  while i >= 0 {
+    let s = y[i]
+    let start = ilu.row_ptr[i]
+    let end = ilu.row_ptr[i + 1]
+    for idx in start..end {
+      let c = ilu.col_idx[idx]
+      if c > i {
+        let s = s - ilu.values[idx] * x[c]
+      }
+    }
+    let d_ii = ilu.diag_idx[i]
+    if d_ii >= 0 {
+      let diag = ilu.values[d_ii]
+      if abs(diag) > 0.000000000000001 {
+        let x = list_set(x, i, s / diag)
+      } else {
+        let x = list_set(x, i, s)
+      }
+    } else {
+      let x = list_set(x, i, s)
+    }
+    let i = i - 1
+  }
+  return x
+}
+
+pub fn solve_cg(a: CsrMatrix, b: List<Float>, x0: List<Float>, tol: Float, max_iter: Int) : SolverReport {
+  let x = x0
+  let ax = csr_spmv(a, x)
+  let r = vec_axpy(-1.0, ax, b)
+  let p = r
+  let rsold = vec_dot(r, r)
+  let res_norm = sqrt(rsold)
+  if res_norm <= tol {
+    return SolverReport { x: x, residual_norm: res_norm, iterations: 0, converged: true }
+  }
+
+  let it = 0
+  let converged = false
+  let halted = false
+  while it < max_iter && !converged && !halted {
+    let ap = csr_spmv(a, p)
+    let denom = vec_dot(p, ap)
+    if abs(denom) <= 0.000000000000000000000000000001 {
+      let halted = true
+    } else {
+      let alpha = rsold / denom
+      let x = vec_axpy(alpha, p, x)
+      let r = vec_axpy(-alpha, ap, r)
+      let rsnew = vec_dot(r, r)
+      let res_norm = sqrt(rsnew)
+      let it = it + 1
+      if res_norm <= tol {
+        let converged = true
+      } else {
+        let beta = rsnew / rsold
+        let p = vec_axpy(beta, p, r)
+        let rsold = rsnew
+      }
+    }
+  }
+
+  return SolverReport { x: x, residual_norm: res_norm, iterations: it, converged: converged }
+}
+
+pub fn solve_pcg(a: CsrMatrix, ilu: Ilu0Factor, b: List<Float>, x0: List<Float>, tol: Float, max_iter: Int) : SolverReport {
+  let x = x0
+  let ax = csr_spmv(a, x)
+  let r = vec_axpy(-1.0, ax, b)
+  let z = ilu0_solve(ilu, r)
+  let p = z
+  let rzold = vec_dot(r, z)
+  let res_norm = vec_norm2(r)
+  if res_norm <= tol {
+    return SolverReport { x: x, residual_norm: res_norm, iterations: 0, converged: true }
+  }
+
+  let it = 0
+  let converged = false
+  let halted = false
+  while it < max_iter && !converged && !halted {
+    let ap = csr_spmv(a, p)
+    let denom = vec_dot(p, ap)
+    if abs(denom) <= 0.000000000000000000000000000001 {
+      let halted = true
+    } else {
+      let alpha = rzold / denom
+      let x = vec_axpy(alpha, p, x)
+      let r = vec_axpy(-alpha, ap, r)
+      let res_norm = vec_norm2(r)
+      let it = it + 1
+      if res_norm <= tol {
+        let converged = true
+      } else {
+        let z = ilu0_solve(ilu, r)
+        let rznew = vec_dot(r, z)
+        if abs(rzold) <= 0.000000000000000000000000000001 {
+          let halted = true
+        } else {
+          let beta = rznew / rzold
+          let p = vec_axpy(beta, p, z)
+          let rzold = rznew
+        }
+      }
+    }
+  }
+
+  return SolverReport { x: x, residual_norm: res_norm, iterations: it, converged: converged }
+}
+
+pub fn solve_bicgstab(a: CsrMatrix, b: List<Float>, x0: List<Float>, tol: Float, max_iter: Int) : SolverReport {
+  let n = a.rows
+  let x = x0
+  let ax = csr_spmv(a, x)
+  let r = vec_axpy(-1.0, ax, b)
+  let r_hat = r
+  let res_norm = vec_norm2(r)
+  if res_norm <= tol {
+    return SolverReport { x: x, residual_norm: res_norm, iterations: 0, converged: true }
+  }
+
+  let rho = 1.0
+  let alpha = 1.0
+  let omega = 1.0
+  let v = zeros_vec(n)
+  let p = zeros_vec(n)
+  let it = 0
+  let converged = false
+  let halted = false
+
+  while it < max_iter && !converged && !halted {
+    let rho_new = vec_dot(r_hat, r)
+    if abs(rho_new) <= 0.000000000000000000000000000001 {
+      let halted = true
+    } else {
+      if it == 0 {
+        let p = r
+      } else {
+        let beta = (rho_new / rho) * (alpha / omega)
+        let p = vec_axpy(beta, vec_axpy(-omega, v, p), r)
+      }
+      let v = csr_spmv(a, p)
+      let r_hat_v = vec_dot(r_hat, v)
+      if abs(r_hat_v) <= 0.000000000000000000000000000001 {
+        let halted = true
+      } else {
+        let alpha = rho_new / r_hat_v
+        let s = vec_axpy(-alpha, v, r)
+        let s_norm = vec_norm2(s)
+        if s_norm <= tol {
+          let x = vec_axpy(alpha, p, x)
+          let res_norm = s_norm
+          let it = it + 1
+          let converged = true
+        } else {
+          let t = csr_spmv(a, s)
+          let tt = vec_dot(t, t)
+          if abs(tt) <= 0.000000000000000000000000000001 {
+            let halted = true
+          } else {
+            let omega = vec_dot(t, s) / tt
+            let x = vec_axpy(omega, s, vec_axpy(alpha, p, x))
+            let r = vec_axpy(-omega, t, s)
+            let res_norm = vec_norm2(r)
+            let it = it + 1
+            let rho = rho_new
+            if res_norm <= tol {
+              let converged = true
+            } else {
+              if abs(omega) <= 0.000000000000000000000000000001 {
+                let halted = true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return SolverReport { x: x, residual_norm: res_norm, iterations: it, converged: converged }
+}
+
+pub fn solve_gmres(a: CsrMatrix, b: List<Float>, x0: List<Float>, restart: Int, tol: Float, max_iter: Int) : SolverReport {
+  let n = a.rows
+  let m = max(1, restart)
+  let x = x0
+  let total_iters = 0
+  let converged = false
+  let res_norm = 0.0
+  let outer = 0
+
+  while outer < max_iter && !converged && total_iters < max_iter {
+    let ax = csr_spmv(a, x)
+    let r0 = vec_axpy(-1.0, ax, b)
+    let beta = vec_norm2(r0)
+    let res_norm = beta
+    if beta <= tol {
+      let converged = true
+    } else {
+      let v_basis : List<List<Float>> = []
+      let v0 : List<Float> = []
+      for idx in 0..n {
+        let v0 = list_push(v0, r0[idx] / beta)
+      }
+      let v_basis = list_push(v_basis, v0)
+
+      let h = zeros_vec((m + 1) * m)
+      let cs = zeros_vec(m)
+      let sn = zeros_vec(m)
+      let g = list_set(zeros_vec(m + 1), 0, beta)
+
+      let k_final = 0
+      let j = 0
+      let inner_done = false
+      while j < m && !inner_done && total_iters < max_iter {
+        let w = csr_spmv(a, v_basis[j])
+        for i in 0..(j + 1) {
+          let hij = vec_dot(w, v_basis[i])
+          let h = list_set(h, i * m + j, hij)
+          let w = vec_axpy(-hij, v_basis[i], w)
+        }
+        let h_next = vec_norm2(w)
+        let h = list_set(h, (j + 1) * m + j, h_next)
+
+        if h_next > 0.000000000000001 {
+          let vj1 : List<Float> = []
+          for ii in 0..n {
+            let vj1 = list_push(vj1, w[ii] / h_next)
+          }
+          let v_basis = list_push(v_basis, vj1)
+        } else {
+          let v_basis = list_push(v_basis, zeros_vec(n))
+        }
+
+        for i in 0..j {
+          let temp = cs[i] * h[i * m + j] + sn[i] * h[(i + 1) * m + j]
+          let h = list_set(h, (i + 1) * m + j, -sn[i] * h[i * m + j] + cs[i] * h[(i + 1) * m + j])
+          let h = list_set(h, i * m + j, temp)
+        }
+
+        let a_val = h[j * m + j]
+        let b_val = h[(j + 1) * m + j]
+        let r_giv = sqrt(a_val * a_val + b_val * b_val)
+        if r_giv > 0.000000000000000000000000000001 {
+          let cs = list_set(cs, j, a_val / r_giv)
+          let sn = list_set(sn, j, b_val / r_giv)
+          let h = list_set(h, j * m + j, cs[j] * a_val + sn[j] * b_val)
+          let h = list_set(h, (j + 1) * m + j, 0.0)
+
+          let g_j = g[j]
+          let g = list_set(g, j, cs[j] * g_j)
+          let g = list_set(g, j + 1, -sn[j] * g_j)
+
+          let res_norm = abs(g[j + 1])
+          let total_iters = total_iters + 1
+          let k_final = j + 1
+          if res_norm <= tol {
+            let converged = true
+            let inner_done = true
+          }
+          let j = j + 1
+        } else {
+          let inner_done = true
+          let outer = max_iter
+        }
+      }
+
+      let y = zeros_vec(k_final)
+      let row = k_final - 1
+      while row >= 0 {
+        let s = g[row]
+        for col in (row + 1)..k_final {
+          let s = s - h[row * m + col] * y[col]
+        }
+        let diag = h[row * m + row]
+        if abs(diag) > 0.000000000000000000000000000001 {
+          let y = list_set(y, row, s / diag)
+        }
+        let row = row - 1
+      }
+
+      for c_idx in 0..k_final {
+        let x = vec_axpy(y[c_idx], v_basis[c_idx], x)
+      }
+      let outer = outer + 1
+    }
+  }
+
+  return SolverReport { x: x, residual_norm: res_norm, iterations: total_iters, converged: converged }
+}

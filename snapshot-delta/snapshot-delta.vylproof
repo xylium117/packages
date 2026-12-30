@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x1956f15613c57e9021a855d0af05b93c05dfc8da6f7a98855735dff793f1f96e",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "BlockSize",
+  "value": {
+    "Int": 4
+  },
+  "root_hash": "0x1a1931cd7819cfe7c990ad763d87b3c61a819edea15615a5949004d806dcf6d3",
+  "proof": {
+    "key": "BlockSize",
+    "siblings": [
+      [
+        false,
+        1,
+        [
+          132,
+          154,
+          209,
+          241,
+          137,
+          55,
+          216,
+          144,
+          208,
+          177,
+          191,
+          161,
+          251,
+          44,
+          210,
+          66,
+          86,
+          147,
+          197,
+          197,
+          38,
+          109,
+          191,
+          223,
+          30,
+          18,
+          133,
+          171,
+          52,
+          197,
+          219,
+          248
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xfaa43317d69f154b860674122880a7efc27110f825c9704896ef91f6c1bf74ea"
+}

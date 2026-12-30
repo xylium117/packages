@@ -1,0 +1,86 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/zero-trust-laws`.
+
+use std::time
+use std::crypto
+use src::lib
+
+branch valid_zero_trust_session() {
+  commit ~> UnauthenticatedRequests(t + 1) = 0
+  commit ~> CredentialTtl(t + 1) = 120
+  commit ~> ExpiredCredentialUses(t + 1) = 0
+  commit ~> UnhealthyDeviceGrants(t + 1) = 0
+  commit ~> UnauthorizedRouteCount(t + 1) = 0
+  commit ~> LateralHopCount(t + 1) = 0
+  revert ~> UnauthenticatedRequests(t + 1) = UnauthenticatedRequests(t)
+  revert ~> CredentialTtl(t + 1) = CredentialTtl(t)
+  revert ~> ExpiredCredentialUses(t + 1) = ExpiredCredentialUses(t)
+  revert ~> UnhealthyDeviceGrants(t + 1) = UnhealthyDeviceGrants(t)
+  revert ~> UnauthorizedRouteCount(t + 1) = UnauthorizedRouteCount(t)
+  revert ~> LateralHopCount(t + 1) = LateralHopCount(t)
+}
+
+test witness_temporal_zero_trust {
+  valid_zero_trust_session()
+  assert UnauthenticatedRequests(1) == 0
+  assert CredentialTtl(1) <= MaxCredentialTtl(1)
+  assert LateralHopCount(1) == 0
+}
+
+test witness_mutual_auth_and_ttl {
+  let client_kp = ed25519_keypair_from_seed("client-seed-1")
+  let server_kp = ed25519_keypair_from_seed("server-seed-1")
+  let challenge = "nonce-2026-01"
+  let c_sig = ed25519_sign(client_kp, challenge)
+  let s_sig = ed25519_sign(server_kp, challenge)
+  assert verify_mutual_auth(client_kp.public_key, c_sig, server_kp.public_key, s_sig, challenge)
+
+  let cred = EphemeralCredential {
+    subject: "svc-api",
+    issued_at: 1000,
+    expires_at: 1200,
+    last_reauth_at: 1120,
+    token_digest: sha256("tok-1"),
+  }
+  assert credential_ttl_valid(cred, 1150, 300, 60)
+}
+
+test witness_posture_and_microsegmentation {
+  let key = "posture-hmac-secret"
+  let p0 = DevicePosture {
+    device_id: "laptop-42",
+    disk_encrypted: true,
+    edr_active: true,
+    is_rooted: false,
+    os_patch_level: 15,
+    attested_at: 500,
+    attestation_mac: "",
+  }
+  let mac = blake3_mac(key, posture_attestation_payload(p0))
+  let p = DevicePosture {
+    device_id: p0.device_id,
+    disk_encrypted: p0.disk_encrypted,
+    edr_active: p0.edr_active,
+    is_rooted: p0.is_rooted,
+    os_patch_level: p0.os_patch_level,
+    attested_at: p0.attested_at,
+    attestation_mac: mac,
+  }
+  let pol = PosturePolicy {
+    min_os_patch: 14,
+    max_attestation_age: 100,
+    require_disk_encryption: true,
+    require_edr: true,
+  }
+  assert device_posture_valid(p, pol, 540, key)
+
+  let routes = [MicrosegRoute { src_zone: "edge", dst_zone: "api", port: 8443, allow_cross_tier: true }]
+  let hop = HopAttempt {
+    src_zone: "edge",
+    dst_zone: "api",
+    src_tier: 1,
+    dst_tier: 2,
+    port: 8443,
+    reauthenticated: true,
+  }
+  assert check_lateral_movement(hop, routes)
+}

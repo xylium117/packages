@@ -1,0 +1,124 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/branch-pool`.
+
+use std::hash
+use src::lib
+
+test property_cow_fork_isolation_and_vfs_snapshots {
+  let p0 = pool_new()
+  let p1 = match pool_put_kv(p0, 0, "base", 10) { Option::Some(p) => p, Option::None => p0 }
+  let p2 = match pool_write_file(p1, 0, "/cfg.json", "{\"v\":1}") { Option::Some(p) => p, Option::None => p1 }
+  let c1 = match pool_commit(p2, 0, "init") { Option::Some(r) => r, Option::None => (p2, 0) }
+  let p3 = c1[0]
+
+  let f1 = match pool_fork(p3, 0, "spec-a") { Option::Some(r) => r, Option::None => (p3, 0) }
+  let p4 = f1[0]
+  let ba = f1[1]
+  let f2 = match pool_fork(p4, 0, "spec-b") { Option::Some(r) => r, Option::None => (p4, 0) }
+  let p5 = f2[0]
+  let bb = f2[1]
+
+  // Mutate spec-a and spec-b independently without affecting main or each other
+  let p6 = match pool_put_kv(p5, ba, "alpha", 100) { Option::Some(p) => p, Option::None => p5 }
+  let p7 = match pool_write_file(p6, ba, "/a.txt", "hello-a") { Option::Some(p) => p, Option::None => p6 }
+  let p8 = match pool_put_kv(p7, bb, "beta", 200) { Option::Some(p) => p, Option::None => p7 }
+
+  assert pool_invariants_hold(p8)
+  assert pool_active_count(p8) == 3
+  assert match pool_get_kv(p8, 0, "alpha") { Option::None => true, Option::Some(_) => false }
+  assert match pool_get_kv(p8, ba, "alpha") { Option::Some(v) => v == 100, Option::None => false }
+  assert match pool_get_kv(p8, bb, "beta") { Option::Some(v) => v == 200, Option::None => false }
+  assert match pool_read_file(p8, ba, "/a.txt") { Option::Some(s) => s == "hello-a", Option::None => false }
+  assert pool_read_file(p8, bb, "/a.txt").is_none()
+}
+
+test property_three_way_merge_and_conflict_resolution {
+  let p0 = pool_new()
+  let p1 = match pool_put_kv(p0, 0, "shared", 1) { Option::Some(p) => p, Option::None => p0 }
+  let c1 = match pool_commit(p1, 0, "base") { Option::Some(r) => r, Option::None => (p1, 0) }
+  let p2 = c1[0]
+
+  let fa = match pool_fork(p2, 0, "feat-a") { Option::Some(r) => r, Option::None => (p2, 0) }
+  let p3 = fa[0]
+  let ba = fa[1]
+  let p4 = match pool_put_kv(p3, ba, "shared", 50) { Option::Some(p) => p, Option::None => p3 }
+  let p5 = match pool_put_kv(p4, ba, "only-a", 77) { Option::Some(p) => p, Option::None => p4 }
+  let ca = match pool_commit(p5, ba, "feat-a-commit") { Option::Some(r) => r, Option::None => (p5, 0) }
+  let p6 = ca[0]
+
+  // Advance main on the same key "shared" -> creates 3-way conflict
+  let p7 = match pool_put_kv(p6, 0, "shared", 25) { Option::Some(p) => p, Option::None => p6 }
+  let cm = match pool_commit(p7, 0, "main-update") { Option::Some(r) => r, Option::None => (p7, 0) }
+  let p8 = cm[0]
+
+  // FailOnConflict leaves pool unchanged and reports conflict
+  let fail_res = match pool_merge(p8, 0, ba, ConflictStrategy::FailOnConflict) {
+    Option::Some(r) => r,
+    Option::None => MergeResult { pool: p8, merged_branch_id: ba, conflicts: [], clean: true },
+  }
+  assert !fail_res.clean
+  assert fail_res.conflicts.len() == 1
+  assert match pool_get_kv(fail_res.pool, 0, "shared") { Option::Some(v) => v == 25, Option::None => false }
+
+  // PreferLarger resolves "shared" to 50 and brings in "only-a" = 77
+  let ok_res = match pool_merge(p8, 0, ba, ConflictStrategy::PreferLarger) {
+    Option::Some(r) => r,
+    Option::None => MergeResult { pool: p8, merged_branch_id: ba, conflicts: [], clean: false },
+  }
+  assert ok_res.conflicts.len() == 1
+  assert match pool_get_kv(ok_res.pool, 0, "shared") { Option::Some(v) => v == 50, Option::None => false }
+  assert match pool_get_kv(ok_res.pool, 0, "only-a") { Option::Some(v) => v == 77, Option::None => false }
+}
+
+test property_cherry_pick_and_snapshot_determinism {
+  let p0 = pool_new()
+  let f1 = match pool_fork(p0, 0, "exp") { Option::Some(r) => r, Option::None => (p0, 0) }
+  let p1 = f1[0]
+  let be = f1[1]
+  let p2 = match pool_put_kv(p1, be, "pick_me", 42) { Option::Some(p) => p, Option::None => p1 }
+  let p3 = match pool_write_file(p2, be, "/patch.vyl", "ok") { Option::Some(p) => p, Option::None => p2 }
+  let c1 = match pool_commit(p3, be, "patch-1") { Option::Some(r) => r, Option::None => (p3, 0) }
+  let p4 = c1[0]
+  let cid = c1[1]
+
+  let pick = match pool_cherry_pick(p4, 0, cid, ConflictStrategy::PreferTheirs) {
+    Option::Some(r) => r,
+    Option::None => MergeResult { pool: p4, merged_branch_id: 0, conflicts: [], clean: false },
+  }
+  assert pick.clean
+  assert match pool_get_kv(pick.pool, 0, "pick_me") { Option::Some(v) => v == 42, Option::None => false }
+  assert match pool_read_file(pick.pool, 0, "/patch.vyl") { Option::Some(s) => s == "ok", Option::None => false }
+  assert pool_snapshot_digest(pick.pool, 0) == pool_snapshot_digest(pick.pool, 0)
+}
+
+fn run_seeded_pool(seed: Int, steps: Int) : BranchPool {
+  let rng = rng_from_seed(seed)
+  let p = pool_new()
+  for i in 0..steps {
+    let f = match pool_fork(p, 0, "b") { Option::Some(r) => r, Option::None => (p, 0) }
+    let p = f[0]
+    let bid = f[1]
+    let step = rng_next_range(rng, 1, 100)
+    let rng = step[0]
+    let p = match pool_put_kv(p, bid, "k", step[1]) { Option::Some(np) => np, Option::None => p }
+    let p = if (i % 2) == 0 {
+      match pool_prune(p, bid) { Option::Some(np) => np, Option::None => p }
+    } else {
+      p
+    }
+  }
+  return p
+}
+
+test property_seeded_replay_and_witness_branches {
+  let p1 = run_seeded_pool(9001, 6)
+  let p2 = run_seeded_pool(9001, 6)
+  assert pool_invariants_hold(p1)
+  assert pool_snapshot_digest(p1, 0) == pool_snapshot_digest(p2, 0)
+
+  fork_timeline(1)
+  commit_timeline()
+  prune_timeline()
+  assert PoolTick(3) == 3
+  assert ActiveBranches(3) == 1
+  assert PrunedBranches(3) == 1
+}

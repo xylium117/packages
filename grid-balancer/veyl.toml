@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/grid-balancer"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Power-grid DC/AC load flow, renewable battery storage AGC dispatch, frequency regulation, and N-1 thermal-line contingency simulator."
+license = "MIT OR Apache-2.0"
+keywords = ["power-grid", "load-flow", "agc", "frequency", "storage", "contingency", "n-1"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+"@veyll/max-flow" = { version = "1.0.0", path = "../max-flow" }
+"@veyll/linalg-sparse" = { version = "1.0.0", path = "../linalg-sparse" }
+
+[constraints]
+NonNegativeDispatchTicks = "forall t: DispatchTicks(t) >= 0"
+PowerBalanceConserved = "forall t: PowerMismatchMw(t) <= MaxMismatchMw(t)"
+ZeroThermalOverloads = "forall t: ThermalOverloads(t) == 0"
+FrequencyWithinEnvelope = "forall t: FrequencyDevMHz(t) <= MaxFreqDevMHz(t)"

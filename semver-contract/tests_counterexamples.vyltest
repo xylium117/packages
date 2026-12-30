@@ -1,0 +1,81 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/semver-contract`.
+
+use std::collections
+use std::decimal
+use std::string
+use src::lib
+
+branch adversarial_unbumped_breaking() {
+  commit ~> MissingRequiredExports(t + 1) = 1
+  commit ~> UnbumpedBreakingChanges(t + 1) = 1
+  revert ~> MissingRequiredExports(t + 1) = 0
+  revert ~> UnbumpedBreakingChanges(t + 1) = 0
+}
+
+branch adversarial_contract_regression() {
+  commit ~> PreconditionStrengthened(t + 1) = 1
+  commit ~> PostconditionWeakened(t + 1) = 1
+  commit ~> IllegalYankCount(t + 1) = 1
+  revert ~> PreconditionStrengthened(t + 1) = 0
+  revert ~> PostconditionWeakened(t + 1) = 0
+  revert ~> IllegalYankCount(t + 1) = 0
+}
+
+test pruned_adversarial_semver_branches {
+  adversarial_unbumped_breaking()
+  assert MissingRequiredExports(1) == 0
+  assert UnbumpedBreakingChanges(1) == 0
+
+  adversarial_contract_regression()
+  assert PreconditionStrengthened(2) == 0
+  assert PostconditionWeakened(2) == 0
+  assert IllegalYankCount(2) == 0
+}
+
+test counterexamples_semver_and_export_violations {
+  assert parse_semver("1.2").is_err()
+  assert parse_semver("1.2.x").is_err()
+
+  let req = strset_insert(strset_insert(strset_new(), "a"), "b")
+  let exp = strset_insert(strset_new(), "a")
+  assert !check_export_subset(req, exp)
+
+  // Breaking removal under minor bump (1.2.0 -> 1.3.0) must be rejected
+  let v1 = SemVer { major: 1, minor: 2, patch: 0 }
+  let v2 = SemVer { major: 1, minor: 3, patch: 0 }
+  let brk = classify_change(req, exp, false)
+  assert !semver_bump_legal(v1, v2, brk)
+
+  // Version regression (1.3.0 -> 1.2.0) must be rejected
+  assert !semver_bump_legal(v2, v1, ChangeKind::PatchFix)
+}
+
+test counterexamples_constraint_strengthening_weakening_and_yank {
+  let old_pre = NumericBound { min_val: decimal_from_int(0), max_val: decimal_from_int(100) }
+  let tighter_pre = NumericBound { min_val: decimal_from_int(10), max_val: decimal_from_int(90) }
+  assert !precondition_weakened_or_equal(old_pre, tighter_pre)
+
+  let old_post = NumericBound { min_val: decimal_from_int(10), max_val: decimal_from_int(90) }
+  let wider_post = NumericBound { min_val: decimal_from_int(0), max_val: decimal_from_int(100) }
+  assert !postcondition_strengthened_or_equal(old_post, wider_post)
+
+  // Non-security yank of sole active version without replacement must fail
+  let bad_yank = YankRequest {
+    version: SemVer { major: 1, minor: 0, patch: 0 },
+    active_versions_in_major: 1,
+    is_security_critical: false,
+    has_replacement: false,
+    already_yanked: false,
+  }
+  assert !yank_is_legal(bad_yank)
+
+  // Re-yank must fail
+  let double_yank = YankRequest {
+    version: SemVer { major: 1, minor: 0, patch: 0 },
+    active_versions_in_major: 2,
+    is_security_critical: true,
+    has_replacement: true,
+    already_yanked: true,
+  }
+  assert !yank_is_legal(double_yank)
+}

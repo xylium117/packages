@@ -1,0 +1,45 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/tabular-etl`.
+
+use src::lib
+
+test pruned_etl_constraint_violations {
+  // Negative ingested count violates NonNegativeIngested -> pruned
+  record_etl_batch(-10, 0, 0, 1)
+  assert RowsIngested(1) == 0
+
+  // Non-zero schema violations violates ZeroSchemaViolations -> pruned
+  record_etl_batch(10, 0, 1, 1)
+  assert RowsIngested(2) == 0
+
+  // Negative rejected count violates NonNegativeRejected -> pruned
+  record_etl_batch(5, -1, 0, 1)
+  assert RowsIngested(3) == 0
+}
+
+test adversarial_malformed_csv_and_missing_keys {
+  let empty_lines : List<String> = []
+  assert parse_csv_lines(empty_lines, ",", "empty", "id").is_none()
+
+  let lines = [
+    "id,val",
+    "1,10.0",
+    "2,bad_row_extra_col,99",
+    "3,20.0",
+  ]
+  let ds_opt = parse_csv_lines(lines, ",", "test_tbl", "id")
+  if ds_opt.is_some() {
+    let empty_sch = TableSchema { name: "", columns: [], primary_key: "" }
+    let empty_ds = TabularDataset { headers: [], rows: [], schema: empty_sch, lineage: [] }
+    let ds = match ds_opt {
+      Option::Some(d) => d,
+      Option::None => empty_ds,
+    }
+    // Malformed row with 3 cols is dropped during CSV ingestion
+    assert ds.rows.len() == 2
+    assert deduplicate_by_key(ds, "nonexistent_col").is_none()
+    assert project_columns(ds, ["id", "missing"]).is_none()
+    assert summarize_column_stats(ds, "missing").is_none()
+  } else {
+    assert false
+  }
+}

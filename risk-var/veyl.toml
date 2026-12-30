@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/risk-var"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Historical, parametric, and Monte Carlo VaR/ES (Expected Shortfall), Kupiec/Basel III backtesting, and factor stress engine."
+license = "MIT OR Apache-2.0"
+keywords = ["var", "expected-shortfall", "monte-carlo", "backtesting", "stress-testing", "basel-iii", "risk"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/monte-carlo" = { version = "1.0.0", path = "../monte-carlo" }
+"@veyll/linalg-dense" = { version = "1.0.0", path = "../linalg-dense" }
+"@veyll/basel-iii-rules" = { version = "1.0.0", path = "../basel-iii-rules" }
+
+[constraints]
+MonotonicRiskTick = "forall t: RiskTick(t) >= 0"
+NonNegativeVar = "forall t: VarBps(t) >= 0"
+EsDominatesVar = "forall t: EsBps(t) >= VarBps(t)"
+NonNegativeExceptions = "forall t: BacktestExceptions(t) >= 0"
+BaselFloorEnforced = "forall t: BaselMultiplierBps(t) >= 30000"

@@ -1,0 +1,88 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/circuit-laws`.
+
+use std::state_machine
+use std::temporal
+use src::lib
+
+branch trip_and_recover() {
+  commit ~> PrevCircuitState(t + 1) = CircuitState(t)
+  commit ~> CircuitState(t + 1) = 1
+  commit ~> ErrorRatePct(t + 1) = 60
+  commit ~> CooldownRemaining(t + 1) = 5
+  commit ~> FallbackActive(t + 1) = 1
+  commit ~> FallbackSafe(t + 1) = 1
+  revert ~> PrevCircuitState(t + 1) = PrevCircuitState(t)
+  revert ~> CircuitState(t + 1) = CircuitState(t)
+  revert ~> ErrorRatePct(t + 1) = ErrorRatePct(t)
+  revert ~> CooldownRemaining(t + 1) = CooldownRemaining(t)
+  revert ~> FallbackActive(t + 1) = FallbackActive(t)
+  revert ~> FallbackSafe(t + 1) = FallbackSafe(t)
+}
+
+branch cooldown_expire_to_half_open() {
+  commit ~> PrevCircuitState(t + 1) = CircuitState(t)
+  commit ~> CircuitState(t + 1) = 2
+  commit ~> CooldownRemaining(t + 1) = 0
+  commit ~> HalfOpenProbes(t + 1) = 1
+  revert ~> PrevCircuitState(t + 1) = PrevCircuitState(t)
+  revert ~> CircuitState(t + 1) = CircuitState(t)
+  revert ~> CooldownRemaining(t + 1) = CooldownRemaining(t)
+  revert ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t)
+}
+
+test witness_temporal_circuit_lifecycle {
+  trip_and_recover()
+  assert CircuitState(1) == 1
+  assert CooldownRemaining(1) == 5
+  cooldown_expire_to_half_open()
+  assert CircuitState(2) == 2
+  assert HalfOpenProbes(2) == 1
+}
+
+test witness_fsm_transitions {
+  let m0 = circuit_fsm(BreakerState::Closed)
+  assert fsm_transition_legal(BreakerState::Closed, "trip")
+  assert !fsm_transition_legal(BreakerState::Closed, "cooldown_expired")
+  let seq = fsm_step_sequence(m0, ["trip", "cooldown_expired", "probe_success"])
+  assert seq.is_ok()
+  let m_final = match seq {
+    Result::Ok(x) => x,
+    Result::Err(_) => m0,
+  }
+  assert fsm_state(m_final) == "Closed"
+  assert fsm_history_len(m_final) == 3
+}
+
+test witness_trip_curves_and_snapshots {
+  let cfg = TripConfig {
+    min_calls: 10,
+    error_rate_threshold_pct: 50,
+    slow_call_rate_threshold_pct: 40,
+    slow_call_duration_ms: 500,
+    cooldown_ticks: 5,
+    max_half_open_probes: 1,
+  }
+  assert trip_config_valid(cfg)
+
+  let err_trip = WindowMetrics { total_calls: 10, failed_calls: 5, slow_calls: 0 }
+  assert should_trip(err_trip, cfg)
+
+  let slow_trip = WindowMetrics { total_calls: 10, failed_calls: 1, slow_calls: 4 }
+  assert should_trip(slow_trip, cfg)
+
+  let healthy = WindowMetrics { total_calls: 10, failed_calls: 1, slow_calls: 1 }
+  assert !should_trip(healthy, cfg)
+
+  let half_open = BreakerSnapshot {
+    breaker_state: BreakerState::HalfOpen,
+    half_open_probes: 0,
+    cooldown_remaining: 0,
+    fallback_configured: true,
+    fallback_is_pure: true,
+    metrics: healthy,
+  }
+  assert circuit_snapshot_valid(half_open, cfg)
+  assert probe_allowed(half_open, cfg)
+  assert trace_no_direct_closed_to_half_open([0, 1, 2, 0])
+  assert trace_bounded_probes([0, 0, 1, 0], 1)
+}

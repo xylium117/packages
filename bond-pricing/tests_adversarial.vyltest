@@ -1,0 +1,41 @@
+/// Adversarial and boundary pruning tests for `@veyll/bond-pricing`.
+
+use src::lib
+
+test adversarial_invalid_bond_specs_revert {
+  let curve: List<YieldCurvePoint> = [
+    YieldCurvePoint { tenor_years: 1.0, zero_rate: 0.04 },
+  ]
+  let bad_face = BondSpec {
+    face_value: -100.0,
+    coupon_rate: 0.05,
+    freq_per_year: 2,
+    maturity_years: 2.0,
+    day_count: DayCountConv::ACT360,
+  }
+  assert eval_price_bond(bad_face, curve, 0, 180) == 0.0
+
+  let empty_curve: List<YieldCurvePoint> = []
+  let good_bond = BondSpec {
+    face_value: 1000.0,
+    coupon_rate: 0.05,
+    freq_per_year: 2,
+    maturity_years: 2.0,
+    day_count: DayCountConv::ACT360,
+  }
+  assert eval_price_bond(good_bond, empty_curve, 0, 180) == 0.0
+  price_bond_tx(99750)
+  revert_price_bond_tx()
+}
+
+test adversarial_extreme_zero_rate_rejected {
+  assert eval_bootstrap_node(2.5) == 0.0
+  assert eval_bootstrap_node(-0.2) == 0.0
+  assert eval_bootstrap_node(0.045) == 0.045
+  bootstrap_node_tx(951229)
+}
+
+test adversarial_accrued_interest_clamped {
+  let acc = compute_accrued_interest(1000.0, 0.06, 2, 360, 180)
+  assert acc == 30.0
+}

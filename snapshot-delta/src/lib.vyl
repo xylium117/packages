@@ -1,0 +1,424 @@
+/// `@veyll/snapshot-delta` — Binary Structural-Delta Encoder over VirtualFs Snapshots (Strand).
+
+use std::io
+use std::hash
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LatestSnapshotId(t) : Int = 0
+state ChainLen(t) : Int = 0
+state BlockSize(t) : Int = 4
+state TotalDeltaBytes(t) : Int = 0
+
+constraint MonotonicSnapshotId {
+  forall t: LatestSnapshotId(t) >= 0
+}
+
+constraint NonNegativeChainLen {
+  forall t: ChainLen(t) >= 0
+}
+
+constraint ValidBlockSize {
+  forall t: BlockSize(t) >= 1
+}
+
+constraint NonNegativeDeltaBytes {
+  forall t: TotalDeltaBytes(t) >= 0
+}
+
+branch append_patch(next_snap_id: Int, delta_bytes: Int) {
+  commit ~> LatestSnapshotId(t + 1) = next_snap_id
+  commit ~> ChainLen(t + 1) = ChainLen(t) + 1
+  commit ~> TotalDeltaBytes(t + 1) = TotalDeltaBytes(t) + delta_bytes
+  revert ~> LatestSnapshotId(t + 1) = LatestSnapshotId(t)
+  revert ~> ChainLen(t + 1) = ChainLen(t)
+  revert ~> TotalDeltaBytes(t + 1) = TotalDeltaBytes(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub struct VirtualFile {
+  path: String,
+  bytes: List<Int>,
+  checksum: String,
+}
+
+pub struct VirtualFsSnapshot {
+  snapshot_id: Int,
+  files: List<VirtualFile>,
+  tree_checksum: String,
+}
+
+pub enum DeltaOp {
+  Copy(Int, Int),
+  Insert(List<Int>),
+}
+
+pub struct FilePatch {
+  path: String,
+  op_kind: String,
+  base_checksum: String,
+  target_checksum: String,
+  delta_ops: List<DeltaOp>,
+}
+
+pub struct SnapshotPatch {
+  patch_id: Int,
+  from_snapshot_id: Int,
+  to_snapshot_id: Int,
+  prev_patch_checksum: String,
+  file_patches: List<FilePatch>,
+  patch_checksum: String,
+}
+
+pub struct PatchChain {
+  base_snapshot: VirtualFsSnapshot,
+  patches: List<SnapshotPatch>,
+}
+
+// ── Checksum & Snapshot Constructors ───────────────────────────────────────
+
+pub fn hash_bytes(bytes: List<Int>) : String {
+  return hash_state(bytes)
+}
+
+pub fn make_virtual_file(path: String, bytes: List<Int>) : VirtualFile {
+  return VirtualFile {
+    path: path,
+    bytes: bytes,
+    checksum: hash_bytes(bytes),
+  }
+}
+
+pub fn compute_tree_checksum(files: List<VirtualFile>) : String {
+  let leaves : List<String> = []
+  let n = files.len()
+  for i in 0..n {
+    let f = files[i]
+    let leaves = list_push(leaves, hash_state((f.path, f.checksum)))
+  }
+  return merkle_root(leaves)
+}
+
+pub fn make_snapshot(snapshot_id: Int, files: List<VirtualFile>) : VirtualFsSnapshot {
+  return VirtualFsSnapshot {
+    snapshot_id: snapshot_id,
+    files: files,
+    tree_checksum: compute_tree_checksum(files),
+  }
+}
+
+// ── bsdiff/xdelta-Style Block Matching Byte Delta ──────────────────────────
+
+fn find_matching_block(base: List<Int>, target: List<Int>, t_pos: Int, block_size: Int) : Int {
+  let b_len = base.len()
+  let t_len = target.len()
+  if t_pos + block_size > t_len || b_len < block_size {
+    return -1
+  }
+  let limit = b_len - block_size
+  let b_pos = 0
+  while b_pos <= limit {
+    let matched = true
+    let k = 0
+    while k < block_size && matched {
+      if base[b_pos + k] != target[t_pos + k] {
+        let matched = false
+      }
+      let k = k + 1
+    }
+    if matched {
+      return b_pos
+    }
+    let b_pos = b_pos + 1
+  }
+  return -1
+}
+
+fn extend_match_len(base: List<Int>, b_pos: Int, target: List<Int>, t_pos: Int) : Int {
+  let b_len = base.len()
+  let t_len = target.len()
+  let len = 0
+  let active = true
+  while active {
+    if b_pos + len >= b_len || t_pos + len >= t_len {
+      let active = false
+    } else {
+      if base[b_pos + len] != target[t_pos + len] {
+        let active = false
+      } else {
+        let len = len + 1
+      }
+    }
+  }
+  return len
+}
+
+pub fn compute_byte_delta(base: List<Int>, target: List<Int>, block_size: Int) : List<DeltaOp> {
+  let safe_block = clamp_int(block_size, 1, 4096)
+  let t_len = target.len()
+  let ops : List<DeltaOp> = []
+  let pending_insert : List<Int> = []
+  let t_pos = 0
+
+  while t_pos < t_len {
+    let match_off = find_matching_block(base, target, t_pos, safe_block)
+    if match_off >= 0 {
+      if pending_insert.len() > 0 {
+        let ops = list_push(ops, DeltaOp::Insert(pending_insert))
+        let pending_insert = []
+      }
+      let mlen = extend_match_len(base, match_off, target, t_pos)
+      let ops = list_push(ops, DeltaOp::Copy(match_off, mlen))
+      let t_pos = t_pos + mlen
+    } else {
+      let pending_insert = list_push(pending_insert, target[t_pos])
+      let t_pos = t_pos + 1
+    }
+  }
+
+  if pending_insert.len() > 0 {
+    let ops = list_push(ops, DeltaOp::Insert(pending_insert))
+  }
+  return ops
+}
+
+pub fn apply_byte_delta(base: List<Int>, ops: List<DeltaOp>) : Option<List<Int>> {
+  let b_len = base.len()
+  let n_ops = ops.len()
+  let out : List<Int> = []
+  for i in 0..n_ops {
+    let op = ops[i]
+    let is_copy = match op {
+      DeltaOp::Copy(s, l) => true,
+      DeltaOp::Insert(d) => false,
+    }
+    if is_copy {
+      let src_offset = match op {
+        DeltaOp::Copy(s, l) => s,
+        DeltaOp::Insert(d) => 0,
+      }
+      let len = match op {
+        DeltaOp::Copy(s, l) => l,
+        DeltaOp::Insert(d) => 0,
+      }
+      if src_offset < 0 || len < 0 || src_offset + len > b_len {
+        return Option::None
+      }
+      for k in 0..len {
+        let out = list_push(out, base[src_offset + k])
+      }
+    } else {
+      let data = match op {
+        DeltaOp::Copy(s, l) => [],
+        DeltaOp::Insert(d) => d,
+      }
+      let d_len = data.len()
+      for k in 0..d_len {
+        let out = list_push(out, data[k])
+      }
+    }
+  }
+  return Option::Some(out)
+}
+
+// ── Snapshot Diff, Patch & Checksummed Chain Materialization ───────────────
+
+fn find_file_in_snapshot(snap: VirtualFsSnapshot, path: String) : Option<VirtualFile> {
+  let n = snap.files.len()
+  for i in 0..n {
+    if snap.files[i].path == path {
+      return Option::Some(snap.files[i])
+    }
+  }
+  return Option::None
+}
+
+fn compute_patch_checksum(
+patch_id: Int,
+from_id: Int,
+to_id: Int,
+prev_csum: String,
+file_patches: List<FilePatch>
+) : String {
+  return hash_state((patch_id, from_id, to_id, prev_csum, file_patches))
+}
+
+pub fn diff_snapshots(
+patch_id: Int,
+prev_patch_checksum: String,
+base_snap: VirtualFsSnapshot,
+target_snap: VirtualFsSnapshot,
+block_size: Int
+) : SnapshotPatch {
+  let patches : List<FilePatch> = []
+
+  let t_count = target_snap.files.len()
+  for ti in 0..t_count {
+    let tf = target_snap.files[ti]
+    let base_opt = find_file_in_snapshot(base_snap, tf.path)
+    let fp = match base_opt {
+      Option::Some(bf) => if bf.checksum == tf.checksum {
+        FilePatch {
+          path: tf.path,
+          op_kind: "unchanged",
+          base_checksum: bf.checksum,
+          target_checksum: tf.checksum,
+          delta_ops: [],
+        }
+      } else {
+        FilePatch {
+          path: tf.path,
+          op_kind: "modify",
+          base_checksum: bf.checksum,
+          target_checksum: tf.checksum,
+          delta_ops: compute_byte_delta(bf.bytes, tf.bytes, block_size),
+        }
+      },
+      Option::None => FilePatch {
+        path: tf.path,
+        op_kind: "create",
+        base_checksum: "",
+        target_checksum: tf.checksum,
+        delta_ops: [DeltaOp::Insert(tf.bytes)],
+      },
+    }
+    let patches = list_push(patches, fp)
+  }
+
+  let b_count = base_snap.files.len()
+  for bi in 0..b_count {
+    let bf = base_snap.files[bi]
+    if find_file_in_snapshot(target_snap, bf.path).is_none() {
+      let patches = list_push(patches, FilePatch {
+        path: bf.path,
+        op_kind: "delete",
+        base_checksum: bf.checksum,
+        target_checksum: "",
+        delta_ops: [],
+      })
+    }
+  }
+
+  let pcsum = compute_patch_checksum(
+  patch_id,
+  base_snap.snapshot_id,
+  target_snap.snapshot_id,
+  prev_patch_checksum,
+  patches
+  )
+
+  return SnapshotPatch {
+    patch_id: patch_id,
+    from_snapshot_id: base_snap.snapshot_id,
+    to_snapshot_id: target_snap.snapshot_id,
+    prev_patch_checksum: prev_patch_checksum,
+    file_patches: patches,
+    patch_checksum: pcsum,
+  }
+}
+
+pub fn apply_patch(snap: VirtualFsSnapshot, patch: SnapshotPatch) : Option<VirtualFsSnapshot> {
+  if snap.snapshot_id != patch.from_snapshot_id {
+    return Option::None
+  }
+  let expected_csum = compute_patch_checksum(
+  patch.patch_id,
+  patch.from_snapshot_id,
+  patch.to_snapshot_id,
+  patch.prev_patch_checksum,
+  patch.file_patches
+  )
+  if expected_csum != patch.patch_checksum {
+    return Option::None
+  }
+
+  let next_files : List<VirtualFile> = []
+  let n = patch.file_patches.len()
+  for i in 0..n {
+    let fp = patch.file_patches[i]
+    if fp.op_kind == "unchanged" {
+      let bf_opt = find_file_in_snapshot(snap, fp.path)
+      if bf_opt.is_none() {
+        return Option::None
+      }
+      let bf = match bf_opt {
+        Option::Some(f) => f,
+        Option::None => make_virtual_file("", []),
+      }
+      if bf.checksum != fp.base_checksum {
+        return Option::None
+      }
+      let next_files = list_push(next_files, bf)
+    } else {
+      if fp.op_kind == "create" {
+        let bytes_opt = apply_byte_delta([], fp.delta_ops)
+        if bytes_opt.is_none() {
+          return Option::None
+        }
+        let b = match bytes_opt {
+          Option::Some(v) => v,
+          Option::None => [],
+        }
+        let nf = make_virtual_file(fp.path, b)
+        if nf.checksum != fp.target_checksum {
+          return Option::None
+        }
+        let next_files = list_push(next_files, nf)
+      } else {
+        if fp.op_kind == "modify" {
+          let bf_opt = find_file_in_snapshot(snap, fp.path)
+          if bf_opt.is_none() {
+            return Option::None
+          }
+          let bf = match bf_opt {
+            Option::Some(f) => f,
+            Option::None => make_virtual_file("", []),
+          }
+          if bf.checksum != fp.base_checksum {
+            return Option::None
+          }
+          let bytes_opt = apply_byte_delta(bf.bytes, fp.delta_ops)
+          if bytes_opt.is_none() {
+            return Option::None
+          }
+          let b = match bytes_opt {
+            Option::Some(v) => v,
+            Option::None => [],
+          }
+          let nf = make_virtual_file(fp.path, b)
+          if nf.checksum != fp.target_checksum {
+            return Option::None
+          }
+          let next_files = list_push(next_files, nf)
+        }
+      }
+    }
+  }
+
+  return Option::Some(make_snapshot(patch.to_snapshot_id, next_files))
+}
+
+pub fn materialize_chain(chain: PatchChain) : Option<VirtualFsSnapshot> {
+  let cur = chain.base_snapshot
+  let prev_csum = cur.tree_checksum
+  let n = chain.patches.len()
+  for i in 0..n {
+    let p = chain.patches[i]
+    if p.prev_patch_checksum != prev_csum {
+      return Option::None
+    }
+    let next_opt = apply_patch(cur, p)
+    if next_opt.is_none() {
+      return Option::None
+    }
+    let next_snap = match next_opt {
+      Option::Some(s) => s,
+      Option::None => cur,
+    }
+    let prev_csum = p.patch_checksum
+    let cur = next_snap
+  }
+  return Option::Some(cur)
+}

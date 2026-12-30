@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/access-policy"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Formal RBAC/ABAC/ReBAC policy invariants, deny-overrides-allow, least-privilege proofs, separation-of-duties, delegation depth caps, and privilege-escalation checks."
+license = "MIT OR Apache-2.0"
+keywords = ["rbac", "abac", "rebac", "access-control", "sod", "least-privilege", "security"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+DenyOverridesAllow = "forall t: ExplicitDeny(t) * AllowDecision(t) == 0"
+LeastPrivilegeSubset = "forall t: GrantedPerms(t) <= RequiredPerms(t)"
+StaticSodDisjoint = "forall t: StaticSodConflict(t) == 0"
+DynamicSodDisjoint = "forall t: DynamicSodConflict(t) == 0"
+DelegationDepthBounded = "forall t: DelegationDepth(t) <= MaxDelegationDepth(t)"
+NoPrivilegeEscalation = "forall t: EscalatedPerms(t) == 0"
+RoleGraphAcyclic = "forall t: RoleCycleCount(t) == 0"
+RebacPathRequired = "forall t: UnverifiedRebacGrant(t) == 0"

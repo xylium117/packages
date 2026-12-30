@@ -1,0 +1,59 @@
+use src::lib
+
+test adversarial_disconnected_graph_not_found {
+  let g = wg_new(4)
+  let g = wg_add_edge(g, 0, 1, 5)
+  let g = wg_add_edge(g, 2, 3, 2)
+
+  let r1 = dijkstra_sssp(g, 0, 3)
+  let r2 = bidirectional_dijkstra(g, 0, 3)
+  let r3 = yens_k_shortest_paths(g, 0, 3, 3)
+  assert !r1.found
+  assert !r2.found
+  assert r3.len() == 0
+}
+
+test adversarial_single_node_src_equals_dst {
+  let g = wg_new(3)
+  let g = wg_add_edge(g, 0, 1, 10)
+  let r1 = dijkstra_sssp(g, 0, 0)
+  let r2 = bidirectional_dijkstra(g, 0, 0)
+  assert r1.found
+  assert r2.found
+  assert r1.cost == 0
+  assert r2.cost == 0
+  assert r1.path.len() == 1
+  assert r1.path[0] == 0
+}
+
+test adversarial_deterministic_tie_break_diamonds {
+  let g = wg_new(4)
+  let g = wg_add_edge(g, 0, 1, 5)
+  let g = wg_add_edge(g, 0, 2, 5)
+  let g = wg_add_edge(g, 1, 3, 5)
+  let g = wg_add_edge(g, 2, 3, 5)
+
+  let r = dijkstra_sssp(g, 0, 3)
+  assert r.found
+  assert r.cost == 10
+  assert r.path[1] == 1
+
+  let kpaths = yens_k_shortest_paths(g, 0, 3, 5)
+  assert kpaths.len() == 2
+  assert kpaths[0].cost == 10
+  assert kpaths[1].cost == 10
+  assert kpaths[0].path[1] == 1
+  assert kpaths[1].path[1] == 2
+}
+
+test adversarial_zero_weight_edges {
+  let g = wg_new(4)
+  let g = wg_add_edge(g, 0, 1, 0)
+  let g = wg_add_edge(g, 1, 2, 0)
+  let g = wg_add_edge(g, 2, 3, 0)
+
+  let r = dijkstra_sssp(g, 0, 3)
+  assert r.found
+  assert r.cost == 0
+  assert r.path.len() == 4
+}

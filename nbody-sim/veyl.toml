@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/nbody-sim"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic gravitational & molecular N-body simulator (direct Verlet, Barnes-Hut octree, and energy/momentum drift audits)."
+license = "MIT OR Apache-2.0"
+keywords = ["nbody", "gravity", "lennard-jones", "barnes-hut", "octree", "verlet", "symplectic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@core/rtree-spatial" = { version = "1.0.0", path = "../rtree-spatial" }
+"@veyll/symplectic" = { version = "1.0.0", path = "../symplectic" }
+"@veyll/energy-laws" = { version = "1.0.0", path = "../energy-laws" }
+
+[constraints]
+NonNegativeSimSteps = "forall t: SimSteps(t) >= 0"
+EnergyDriftBounded = "forall t: EnergyDriftMicro(t) <= MaxEnergyDriftMicro(t)"
+MomentumConserved = "forall t: MomentumDriftMicro(t) <= MaxMomentumDriftMicro(t)"

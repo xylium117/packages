@@ -1,0 +1,399 @@
+/// `@core/reversible-ring` — Zero-Alloc Invertible Ring Buffer Strand.
+///
+/// Implements a fixed-capacity, exactly invertible ring buffer with:
+/// - Pre-allocated slot array (`slots`, `slot_seqs`) with zero-alloc in-place indexing
+/// - Exact backward stepping (`ring_step_back`) via compact `UndoRecord`s
+/// - Watermark checkpoints (`ring_checkpoint`, `ring_restore_checkpoint`)
+/// - Chunked telemetry spill (`SpillChunk`) with per-chunk statistics and BLAKE3 digest
+/// - Sliding window statistical summaries (`RingSummary`: mean, variance, stddev, min, max)
+
+use std::collections
+use std::hash
+use std::math
+use std::stats
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state RingSeq(t) : Int = 0
+state BufferedCount(t) : Int = 0
+state SpilledChunks(t) : Int = 0
+state CheckpointCount(t) : Int = 0
+state UndoDepth(t) : Int = 0
+
+constraint NonNegativeSeq {
+  forall t: RingSeq(t) >= 0
+}
+
+constraint NonNegativeBuffered {
+  forall t: BufferedCount(t) >= 0
+}
+
+constraint NonNegativeSpilled {
+  forall t: SpilledChunks(t) >= 0
+}
+
+constraint NonNegativeCheckpoints {
+  forall t: CheckpointCount(t) >= 0
+}
+
+constraint NonNegativeUndoDepth {
+  forall t: UndoDepth(t) >= 0
+}
+
+branch push_sample(buf_delta: Int, spill_delta: Int) {
+  commit ~> RingSeq(t + 1) = RingSeq(t) + 1
+  commit ~> BufferedCount(t + 1) = BufferedCount(t) + buf_delta
+  commit ~> SpilledChunks(t + 1) = SpilledChunks(t) + spill_delta
+  commit ~> UndoDepth(t + 1) = UndoDepth(t) + 1
+  revert ~> RingSeq(t + 1) = RingSeq(t)
+  revert ~> BufferedCount(t + 1) = BufferedCount(t)
+  revert ~> SpilledChunks(t + 1) = SpilledChunks(t)
+  revert ~> UndoDepth(t + 1) = UndoDepth(t)
+}
+
+branch step_backward(buf_delta: Int, spill_delta: Int) {
+  commit ~> RingSeq(t + 1) = RingSeq(t) - 1
+  commit ~> BufferedCount(t + 1) = BufferedCount(t) + buf_delta
+  commit ~> SpilledChunks(t + 1) = SpilledChunks(t) - spill_delta
+  commit ~> UndoDepth(t + 1) = UndoDepth(t) - 1
+  revert ~> RingSeq(t + 1) = RingSeq(t)
+  revert ~> BufferedCount(t + 1) = BufferedCount(t)
+  revert ~> SpilledChunks(t + 1) = SpilledChunks(t)
+  revert ~> UndoDepth(t + 1) = UndoDepth(t)
+}
+
+branch mark_checkpoint() {
+  commit ~> CheckpointCount(t + 1) = CheckpointCount(t) + 1
+  revert ~> CheckpointCount(t + 1) = CheckpointCount(t)
+}
+
+// ── Ring Buffer, Spill, Checkpoint & Stats Structures ──────────────────────
+
+pub struct RingSummary {
+  count: Int,
+  sum: Float,
+  mean: Float,
+  variance: Float,
+  stddev: Float,
+  min_val: Float,
+  max_val: Float,
+}
+
+pub struct SpillChunk {
+  chunk_id: Int,
+  start_seq: Int,
+  end_seq: Int,
+  samples: List<Float>,
+  mean: Float,
+  variance: Float,
+  digest: String,
+}
+
+pub struct UndoRecord {
+  prev_head: Int,
+  prev_len: Int,
+  prev_next_seq: Int,
+  write_idx: Int,
+  prev_val: Float,
+  prev_seq: Int,
+  was_overwrite: Bool,
+  prev_pending_spill: List<Float>,
+  spilled_chunk_pushed: Bool,
+}
+
+pub struct WatermarkCheckpoint {
+  cp_id: Int,
+  seq: Int,
+  head: Int,
+  len: Int,
+  slots: List<Float>,
+  slot_seqs: List<Int>,
+  pending_spill: List<Float>,
+  spill_count: Int,
+  digest: String,
+}
+
+pub struct ReversibleRing {
+  capacity: Int,
+  spill_chunk_size: Int,
+  head: Int,
+  len: Int,
+  next_seq: Int,
+  slots: List<Float>,
+  slot_seqs: List<Int>,
+  undo_stack: List<UndoRecord>,
+  pending_spill: List<Float>,
+  spilled_chunks: List<SpillChunk>,
+  checkpoints: List<WatermarkCheckpoint>,
+}
+
+// ── Constructors ───────────────────────────────────────────────────────────
+
+/// Construct a pre-allocated `ReversibleRing` with `capacity` (clamped >= 1) and `spill_chunk_size` (clamped >= 1).
+pub fn ring_init(capacity: Int, spill_chunk_size: Int) : ReversibleRing {
+  let cap = if capacity < 1 { 1 } else { capacity }
+  let sc = if spill_chunk_size < 1 { 1 } else { spill_chunk_size }
+  let slots : List<Float> = []
+  let seqs : List<Int> = []
+  for i in 0..cap {
+    let slots = list_push(slots, 0.0)
+    let seqs = list_push(seqs, -1)
+  }
+  return ReversibleRing {
+    capacity: cap,
+    spill_chunk_size: sc,
+    head: 0,
+    len: 0,
+    next_seq: 0,
+    slots: slots,
+    slot_seqs: seqs,
+    undo_stack: [],
+    pending_spill: [],
+    spilled_chunks: [],
+    checkpoints: [],
+  }
+}
+
+// ── Chronological Window Extraction & Statistical Summaries ────────────────
+
+/// Extract the active window elements in chronological order (`oldest..newest`).
+pub fn ring_window(rb: ReversibleRing) : List<Float> {
+  let out : List<Float> = []
+  for i in 0..rb.len {
+    let idx = (rb.head + i) % rb.capacity
+    let out = list_push(out, rb.slots[idx])
+  }
+  return out
+}
+
+/// Compute sliding statistical summary over the active window (`Err` if empty).
+pub fn ring_stats(rb: ReversibleRing) : Result<RingSummary, String> {
+  let win = ring_window(rb)
+  let n = win.len()
+  if n == 0 {
+    return Result::Err("Cannot compute stats on empty ring buffer")
+  }
+  let s = stats_sum(win)
+  let mean = s / int_to_float(n)
+  let var = match stats_variance(win) {
+    Result::Ok(v) => v,
+    Result::Err(_) => 0.0,
+  }
+  let sd = sqrt_f(var)
+  let mn = match stats_min(win) {
+    Result::Ok(v) => v,
+    Result::Err(_) => 0.0,
+  }
+  let mx = match stats_max(win) {
+    Result::Ok(v) => v,
+    Result::Err(_) => 0.0,
+  }
+  return Result::Ok(RingSummary {
+    count: n,
+    sum: s,
+    mean: mean,
+    variance: var,
+    stddev: sd,
+    min_val: mn,
+    max_val: mx,
+  })
+}
+
+/// Compute deterministic BLAKE3 digest of the active window.
+pub fn ring_digest(rb: ReversibleRing) : String {
+  let win = ring_window(rb)
+  let leaves : List<String> = []
+  let n = win.len()
+  for i in 0..n {
+    let leaves = list_push(leaves, hash_state(canonical_float_bits(win[i])))
+  }
+  return merkle_root(leaves)
+}
+
+// ── Push & Exact Backward Stepping ─────────────────────────────────────────
+
+/// Push `val` into `rb`, recording an exact `UndoRecord` and spilling evicted telemetry in chunks.
+pub fn ring_push_sample(rb: ReversibleRing, val: Float) : ReversibleRing {
+  let was_overwrite = rb.len == rb.capacity
+  let write_idx = if was_overwrite {
+    rb.head
+  } else {
+    (rb.head + rb.len) % rb.capacity
+  }
+  let prev_val = rb.slots[write_idx]
+  let prev_seq = rb.slot_seqs[write_idx]
+
+  let next_head = if was_overwrite { (rb.head + 1) % rb.capacity } else { rb.head }
+  let next_len = if was_overwrite { rb.len } else { rb.len + 1 }
+  let next_slots = list_set(rb.slots, write_idx, val)
+  let next_seqs = list_set(rb.slot_seqs, write_idx, rb.next_seq)
+
+  let next_pending = rb.pending_spill
+  let next_chunks = rb.spilled_chunks
+  let chunk_pushed = false
+
+  if was_overwrite {
+    let next_pending = list_push(next_pending, prev_val)
+    if next_pending.len() >= rb.spill_chunk_size {
+      let c_id = next_chunks.len()
+      let end_seq = prev_seq
+      let start_seq = end_seq - next_pending.len() + 1
+      let c_mean = match stats_mean(next_pending) {
+        Result::Ok(m) => m,
+        Result::Err(_) => 0.0,
+      }
+      let c_var = match stats_variance(next_pending) {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0.0,
+      }
+      let leaves : List<String> = []
+      let pn = next_pending.len()
+      for i in 0..pn {
+        let leaves = list_push(leaves, hash_state(canonical_float_bits(next_pending[i])))
+      }
+      let chunk = SpillChunk {
+        chunk_id: c_id,
+        start_seq: start_seq,
+        end_seq: end_seq,
+        samples: next_pending,
+        mean: c_mean,
+        variance: c_var,
+        digest: merkle_root(leaves),
+      }
+      let next_chunks = list_push(next_chunks, chunk)
+      let next_pending = []
+      let chunk_pushed = true
+    }
+  }
+
+  let undo = UndoRecord {
+    prev_head: rb.head,
+    prev_len: rb.len,
+    prev_next_seq: rb.next_seq,
+    write_idx: write_idx,
+    prev_val: prev_val,
+    prev_seq: prev_seq,
+    was_overwrite: was_overwrite,
+    prev_pending_spill: rb.pending_spill,
+    spilled_chunk_pushed: chunk_pushed,
+  }
+
+  return ReversibleRing {
+    capacity: rb.capacity,
+    spill_chunk_size: rb.spill_chunk_size,
+    head: next_head,
+    len: next_len,
+    next_seq: rb.next_seq + 1,
+    slots: next_slots,
+    slot_seqs: next_seqs,
+    undo_stack: list_push(rb.undo_stack, undo),
+    pending_spill: next_pending,
+    spilled_chunks: next_chunks,
+    checkpoints: rb.checkpoints,
+  }
+}
+
+/// Exactly invert the most recent `ring_push_sample`, restoring previous slot, head, len, and spill state.
+pub fn ring_step_back(rb: ReversibleRing) : Option<ReversibleRing> {
+  let un = rb.undo_stack.len()
+  if un == 0 {
+    return Option::None
+  }
+  let undo = rb.undo_stack[un - 1]
+  let next_undo = list_drop_last(rb.undo_stack)
+  let next_slots = list_set(rb.slots, undo.write_idx, undo.prev_val)
+  let next_seqs = list_set(rb.slot_seqs, undo.write_idx, undo.prev_seq)
+  let next_chunks = if undo.spilled_chunk_pushed {
+    list_drop_last(rb.spilled_chunks)
+  } else {
+    rb.spilled_chunks
+  }
+  return Option::Some(ReversibleRing {
+    capacity: rb.capacity,
+    spill_chunk_size: rb.spill_chunk_size,
+    head: undo.prev_head,
+    len: undo.prev_len,
+    next_seq: undo.prev_next_seq,
+    slots: next_slots,
+    slot_seqs: next_seqs,
+    undo_stack: next_undo,
+    pending_spill: undo.prev_pending_spill,
+    spilled_chunks: next_chunks,
+    checkpoints: rb.checkpoints,
+  })
+}
+
+// ── Watermark Checkpoints ──────────────────────────────────────────────────
+
+/// Record a named watermark checkpoint (`cp_id`) of the current ring state.
+pub fn ring_checkpoint(rb: ReversibleRing, cp_id: Int) : ReversibleRing {
+  let cp = WatermarkCheckpoint {
+    cp_id: cp_id,
+    seq: rb.next_seq,
+    head: rb.head,
+    len: rb.len,
+    slots: rb.slots,
+    slot_seqs: rb.slot_seqs,
+    pending_spill: rb.pending_spill,
+    spill_count: rb.spilled_chunks.len(),
+    digest: ring_digest(rb),
+  }
+  return ReversibleRing {
+    capacity: rb.capacity,
+    spill_chunk_size: rb.spill_chunk_size,
+    head: rb.head,
+    len: rb.len,
+    next_seq: rb.next_seq,
+    slots: rb.slots,
+    slot_seqs: rb.slot_seqs,
+    undo_stack: rb.undo_stack,
+    pending_spill: rb.pending_spill,
+    spilled_chunks: rb.spilled_chunks,
+    checkpoints: list_push(rb.checkpoints, cp),
+  }
+}
+
+/// Restore `rb` to the exact state captured at watermark `cp_id`.
+pub fn ring_restore_checkpoint(rb: ReversibleRing, cp_id: Int) : Option<ReversibleRing> {
+  let cn = rb.checkpoints.len()
+  for i in 0..cn {
+    let cp = rb.checkpoints[i]
+    if cp.cp_id == cp_id {
+      let kept_chunks = list_slice(rb.spilled_chunks, 0, cp.spill_count)
+      return Option::Some(ReversibleRing {
+        capacity: rb.capacity,
+        spill_chunk_size: rb.spill_chunk_size,
+        head: cp.head,
+        len: cp.len,
+        next_seq: cp.seq,
+        slots: cp.slots,
+        slot_seqs: cp.slot_seqs,
+        undo_stack: [],
+        pending_spill: cp.pending_spill,
+        spilled_chunks: kept_chunks,
+        checkpoints: list_slice(rb.checkpoints, 0, i + 1),
+      })
+    }
+  }
+  return Option::None
+}
+
+/// Verify structural invariants of `ReversibleRing`.
+pub fn ring_invariants_hold(rb: ReversibleRing) : Bool {
+  if rb.capacity < 1 || rb.spill_chunk_size < 1 {
+    return false
+  }
+  if rb.len < 0 || rb.len > rb.capacity {
+    return false
+  }
+  if rb.head < 0 || rb.head >= rb.capacity {
+    return false
+  }
+  if rb.slots.len() != rb.capacity || rb.slot_seqs.len() != rb.capacity {
+    return false
+  }
+  if rb.next_seq < rb.len {
+    return false
+  }
+  return true
+}

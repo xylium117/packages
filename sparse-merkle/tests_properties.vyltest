@@ -1,0 +1,85 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/sparse-merkle`.
+
+use std::hash
+use src::lib
+
+test property_smt_empty_and_single_leaf_folding {
+  let m0 = smt_new()
+  assert smt_len(m0) == 0
+  assert smt_invariants_hold(m0)
+  assert m0.root_hash == smt_default_hashes()[256]
+
+  let p_empty = smt_prove(m0, "missing_key")
+  assert !p_empty.included
+  assert p_empty.siblings.len() == 0
+  assert smt_verify_proof(p_empty, m0.root_hash)
+
+  let m1 = smt_put(m0, "alice", 100)
+  assert smt_len(m1) == 1
+  assert smt_invariants_hold(m1)
+  assert match smt_get(m1, "alice") { Option::Some(v) => v == 100, Option::None => false }
+
+  let p_inc = smt_prove(m1, "alice")
+  assert p_inc.included
+  assert p_inc.val == 100
+  assert p_inc.siblings.len() == 0
+  assert smt_verify_proof(p_inc, m1.root_hash)
+}
+
+test property_smt_inclusion_non_inclusion_and_delete {
+  let m = smt_new()
+  let m = smt_put(m, "k1", 10)
+  let m = smt_put(m, "k2", 20)
+  let m = smt_put(m, "k3", 30)
+  assert smt_len(m) == 3
+  assert smt_invariants_hold(m)
+
+  let p1 = smt_prove(m, "k1")
+  let p2 = smt_prove(m, "k2")
+  let p_no = smt_prove(m, "k_absent")
+  assert p1.included && smt_verify_proof(p1, m.root_hash)
+  assert p2.included && smt_verify_proof(p2, m.root_hash)
+  assert !p_no.included && smt_verify_proof(p_no, m.root_hash)
+
+  // Delete k2 and verify root reverts to the 2-key root
+  let m_del = smt_delete(m, "k2")
+  let m_two = smt_put(smt_put(smt_new(), "k1", 10), "k3", 30)
+  assert m_del.root_hash == m_two.root_hash
+  assert smt_get(m_del, "k2").is_none()
+}
+
+fn build_seeded_smt(seed: Int, count: Int) : SparseMerkleMap {
+  let rng = rng_from_seed(seed)
+  let m = smt_new()
+  for i in 0..count {
+    let step = rng_next_range(rng, 1, 50)
+    let rng = step[0]
+    let vstep = rng_next_range(rng, 1, 1000)
+    let rng = vstep[0]
+    let key = "key_" + hash_state(step[1])
+    let m = smt_put(m, key, vstep[1])
+  }
+  return m
+}
+
+test property_smt_multiproof_and_seeded_replay {
+  let m_a = build_seeded_smt(2026, 8)
+  let m_b = build_seeded_smt(2026, 8)
+  assert m_a.root_hash == m_b.root_hash
+  assert smt_invariants_hold(m_a)
+
+  let m = smt_put(m_a, "target_a", 777)
+  let m = smt_put(m, "target_b", 888)
+  let mp = smt_build_multiproof(m, ["target_a", "target_b", "absent_c"])
+  assert mp.targets.len() == 3
+  assert smt_verify_multiproof(mp, m.root_hash)
+}
+
+test witness_reversible_smt_branches {
+  smt_commit_put(2)
+  smt_record_proof_check(3)
+  smt_commit_delete(1)
+  assert SmtTick(3) == 2
+  assert SmtEntryCount(3) == 1
+  assert SmtProofsVerified(3) == 3
+}

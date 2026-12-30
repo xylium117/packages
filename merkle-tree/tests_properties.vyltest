@@ -1,0 +1,107 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/merkle-tree`.
+
+use std::hash
+use src::lib
+
+test property_balanced_tree_batch_proofs_and_codec_roundtrip {
+  let leaves = ["tx0", "tx1", "tx2", "tx3", "tx4"]
+  let tree = bmt_build(leaves)
+  assert tree.levels.len() == 4
+
+  // Single inclusion proof + canonical binary codec roundtrip
+  let p2 = match bmt_prove(tree, 2) {
+    Option::Some(p) => p,
+    Option::None => InclusionProof { leaf_index: -1, leaf_hash: "", steps: [] },
+  }
+  assert bmt_verify(tree.root, "tx2", p2)
+
+  let frame = codec_encode_inclusion(p2)
+  let header_bytes = codec_frame_header_bytes(frame)
+  let parsed = codec_parse_header_bytes(header_bytes)
+  assert match parsed {
+    Option::Some(tup) => tup[0] == 1 && tup[1] == 2 && tup[2] == p2.steps.len(),
+    Option::None => false,
+  }
+  let decoded = match codec_decode_inclusion(frame) {
+    Option::Some(p) => p,
+    Option::None => InclusionProof { leaf_index: -1, leaf_hash: "", steps: [] },
+  }
+  assert bmt_verify(tree.root, "tx2", decoded)
+
+  // Batched proof for indices [0, 2, 4]
+  let batch = match bmt_prove_batch(tree, [0, 2, 4]) {
+    Option::Some(b) => b,
+    Option::None => BatchProof { tree_size: 0, proofs: [], unique_siblings: [] },
+  }
+  let items = [
+    BatchItem { leaf_index: 0, leaf_data: "tx0" },
+    BatchItem { leaf_index: 2, leaf_data: "tx2" },
+    BatchItem { leaf_index: 4, leaf_data: "tx4" },
+  ]
+  assert bmt_verify_batch(tree.root, items, batch)
+  assert batch.unique_siblings.len() > 0
+}
+
+fn append_n_amt(t: AppendOnlyMerkleTree, n: Int) : AppendOnlyMerkleTree {
+  let cur = t
+  for i in 0..n {
+    let cur = amt_append(cur, "ev-" + hash_state(i))
+  }
+  return cur
+}
+
+test property_append_only_rfc6962_consistency_proofs {
+  let t0 = amt_new()
+  let t7 = append_n_amt(t0, 7)
+  let r3 = match amt_root_at(t7, 3) { Option::Some(r) => r, Option::None => "" }
+  let r4 = match amt_root_at(t7, 4) { Option::Some(r) => r, Option::None => "" }
+  let r7 = match amt_root_at(t7, 7) { Option::Some(r) => r, Option::None => "" }
+
+  // Non-power-of-2 (3 -> 7) and power-of-2 (4 -> 7) consistency proofs
+  let cp_3_7 = match amt_consistency_proof(t7, 3, 7) {
+    Option::Some(p) => p,
+    Option::None => ConsistencyProof { old_size: 0, new_size: 0, hashes: [] },
+  }
+  assert amt_verify_consistency(r3, r7, cp_3_7)
+
+  let cp_4_7 = match amt_consistency_proof(t7, 4, 7) {
+    Option::Some(p) => p,
+    Option::None => ConsistencyProof { old_size: 0, new_size: 0, hashes: [] },
+  }
+  assert amt_verify_consistency(r4, r7, cp_4_7)
+}
+
+fn append_n_mmr(mmr: MmrTree, seed: Int, n: Int) : MmrTree {
+  let rng = rng_from_seed(seed)
+  let cur = mmr
+  for i in 0..n {
+    let step = rng_next_int(rng)
+    let rng = step[0]
+    let cur = mmr_append(cur, hash_state(step[1]))
+  }
+  return cur
+}
+
+test property_mmr_peaks_inclusion_and_strand_branches {
+  let m = append_n_mmr(mmr_new(), 8080, 11)
+  assert mmr_invariants_hold(m)
+  // 11 in binary is 1011 -> 3 peaks of heights [3, 1, 0]
+  assert m.peaks.len() == 3
+  let root = mmr_bag_peaks(m)
+
+  // Prove and verify inclusion for leaf 5 (inside height-3 mountain) and leaf 10 (height-0 peak)
+  let pr5 = match mmr_prove_inclusion(m, 5) {
+    Option::Some(p) => p,
+    Option::None => MmrProof { leaf_index: -1, leaf_hash: "", mountain_steps: [], left_peak_hashes: [], right_peak_hashes: [] },
+  }
+  let rng = rng_from_seed(8080)
+  // Recompute leaf 5 data deterministically
+  let l5_data = hash_state(rng_next_int(rng_next_int(rng_next_int(rng_next_int(rng_next_int(rng_next_int(rng)[0])[0])[0])[0])[0])[1])
+  assert mmr_verify_inclusion(root, l5_data, pr5)
+
+  append_leaf(1, 1)
+  append_leaf(1, 1)
+  assert MerkleTick(2) == 2
+  assert LeafCount(2) == 2
+  assert MmrPeakCount(2) == 1
+}

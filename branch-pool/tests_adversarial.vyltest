@@ -1,0 +1,35 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/branch-pool`.
+
+use src::lib
+
+test pruned_invalid_branch_counts {
+  // Merging/pruning when ActiveBranches(0) == 1 would drop ActiveBranches below 1 -> commit pruned, revert survives
+  prune_timeline()
+  assert ActiveBranches(1) == 1
+  assert PrunedBranches(1) == 0
+
+  merge_timeline()
+  assert ActiveBranches(2) == 1
+  assert MergedBranches(2) == 0
+}
+
+test adversarial_prune_main_and_mutating_pruned_branch {
+  let p0 = pool_new()
+  // Cannot prune main (branch 0)
+  assert pool_prune(p0, 0).is_none()
+
+  let f = match pool_fork(p0, 0, "ephemeral") { Option::Some(r) => r, Option::None => (p0, 0) }
+  let p1 = f[0]
+  let bid = f[1]
+  let p2 = match pool_prune(p1, bid) { Option::Some(p) => p, Option::None => p1 }
+
+  // Mutating, committing, forking, or merging a pruned branch must be rejected
+  assert pool_put_kv(p2, bid, "x", 1).is_none()
+  assert pool_delete_kv(p2, bid, "x").is_none()
+  assert pool_write_file(p2, bid, "/x", "y").is_none()
+  assert pool_commit(p2, bid, "late").is_none()
+  assert pool_fork(p2, bid, "child").is_none()
+  assert pool_merge(p2, 0, bid, ConflictStrategy::PreferOurs).is_none()
+  assert pool_merge(p2, 0, 0, ConflictStrategy::PreferOurs).is_none()
+  assert pool_cherry_pick(p2, bid, 0, ConflictStrategy::PreferOurs).is_none()
+}

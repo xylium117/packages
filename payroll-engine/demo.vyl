@@ -1,0 +1,37 @@
+/// Runnable example for `@veyll/payroll-engine` — Multi-jurisdiction pay run & retro-pay.
+
+use src::lib
+
+fn main() : Int {
+  let e0 = payroll_new()
+  let us_rule = JurisdictionRule {
+    jurisdiction_id: 840,
+    min_hourly_cents: 1500,
+    social_rate_bps: 765,
+    social_wage_cap_cents: 16860000,
+    brackets: [
+    TaxBracket { jurisdiction_id: 840, floor_cents: 0, ceil_cents: 200000, rate_bps: 1000 },
+    TaxBracket { jurisdiction_id: 840, floor_cents: 200000, ceil_cents: 1000000, rate_bps: 2200 },
+    ],
+  }
+  let e1 = match payroll_add_jurisdiction(e0, us_rule) { Option::Some(x) => x, Option::None => e0 }
+  let emp = Employee {
+    emp_id: 1,
+    jurisdiction_id: 840,
+    hourly_rate_cents: 5000,
+    pretax_401k_bps: 500,
+    pretax_health_cents: 15000,
+    posttax_garnish_cents: 0,
+    ytd_gross_cents: 0,
+    ytd_tax_cents: 0,
+  }
+  let e2 = match payroll_add_employee(e1, emp) { Option::Some(x) => x, Option::None => e1 }
+  let retro = payroll_calc_retro_delta(4500, 5000, 80, 0)
+  let e3 = match payroll_run_employee(e2, 1, 202602, 80, 10, retro) {
+    Option::Some(x) => x,
+    Option::None => e2,
+  }
+  assert len(e3.payslips) == 1
+  assert payroll_audit_payslip(e3.payslips[0])
+  return 0
+}

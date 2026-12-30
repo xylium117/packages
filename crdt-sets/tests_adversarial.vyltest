@@ -1,0 +1,30 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/crdt-sets`.
+
+use src::lib
+
+test pruned_negative_dots_and_clock {
+  record_dot(-1, 0)
+  assert ActiveDots(1) == 0
+
+  bump_clock(-10)
+  assert MergeClock(2) == 0
+}
+
+test adversarial_stale_deltas_and_invalid_inputs {
+  // Non-positive GCounter increment is ignored
+  let g = gcounter_inc(gcounter_new(), "r1", -5)
+  assert gcounter_value(g) == 0
+
+  // Removing unadded element in 2PSet does not create a tombstone
+  let t = twopset_remove(twopset_new(), "ghost")
+  let t2 = twopset_add(t, "ghost")
+  assert twopset_contains(t2, "ghost")
+
+  // Stale LWW remove does not clobber newer add
+  let l = lwwset_remove(lwwset_add(lwwset_new(false), "k", 20), "k", 15)
+  assert lwwset_contains(l, "k")
+
+  // Out-of-range dot seq <= 0 is ignored by CausalContext
+  let cc = cc_insert(cc_new(), Dot { replica: "r1", seq: 0 })
+  assert !cc_contains(cc, Dot { replica: "r1", seq: 0 })
+}

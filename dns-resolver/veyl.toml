@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/dns-resolver"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic authoritative/recursive DNS model with DNSSEC chain validation, TTL caching, and geo-routing policies."
+license = "MIT OR Apache-2.0"
+keywords = ["dns", "dnssec", "ttl-cache", "geo-routing", "authoritative", "recursive"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@core/patricia-trie" = { version = "1.0.0", path = "../patricia-trie" }
+"@core/lru-deterministic" = { version = "1.0.0", path = "../lru-deterministic" }
+
+[constraints]
+NonNegativeCached = "forall t: CachedRecords(t) >= 0"
+NonNegativeHits = "forall t: CacheHits(t) >= 0"
+NonNegativeMisses = "forall t: CacheMisses(t) >= 0"
+NonNegativeDnssecFailures = "forall t: DnssecFailures(t) >= 0"

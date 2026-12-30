@@ -1,0 +1,51 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/circuit-breaker`.
+
+use src::lib
+
+test pruned_bulkhead_and_probe_quota_overflow {
+  // release_slot when InFlight == 0 violates NonNegativeInFlight -> pruned, revert survives
+  release_slot()
+  assert InFlight(1) == 0
+
+  // Exceeding ProbeQuota (2) violates HalfOpenProbeCap -> pruned, revert survives
+  enter_half_open()
+  acquire_half_open_probe()
+  acquire_half_open_probe()
+  acquire_half_open_probe()
+  assert HalfOpenProbes(5) == 2
+}
+
+test adversarial_bulkhead_exhaustion_and_half_open_retrip {
+  let cfg = BreakerConfig {
+    window_mode: WindowMode::CountBased,
+    window_size: 2,
+    min_calls: 2,
+    failure_rate_pct: 50,
+    slow_call_duration: 10,
+    slow_call_rate_pct: 100,
+    open_cooldown_ticks: 4,
+    half_open_quota: 2,
+    max_concurrent: 2,
+  }
+  let cb0 = cb_new(cfg)
+  let cb1 = match cb_allow_request(cb0) { Result::Ok(x) => x, Result::Err(_) => cb0 }
+  let cb2 = match cb_allow_request(cb1) { Result::Ok(x) => x, Result::Err(_) => cb1 }
+  // 3rd concurrent request rejected by bulkhead (max_concurrent=2)
+  assert cb_allow_request(cb2).is_err()
+
+  // Fail both in-flight calls -> trips Open
+  let cb3 = cb_record_call(cb2, false, 1)
+  let cb4 = cb_record_call(cb3, false, 1)
+  assert cb_state_name(cb4) == "Open"
+
+  // Cooldown -> HalfOpen; 1st probe admitted, 2nd admitted, 3rd rejected by probe quota
+  let cb5 = cb_advance_tick(cb4, 4)
+  let p1 = match cb_allow_request(cb5) { Result::Ok(x) => x, Result::Err(_) => cb5 }
+  let p2 = match cb_allow_request(p1) { Result::Ok(x) => x, Result::Err(_) => p1 }
+  assert cb_allow_request(p2).is_err()
+
+  // Failed probe immediately re-trips to Open
+  let cb6 = cb_record_call(p2, false, 1)
+  assert cb_state_name(cb6) == "Open"
+  assert cb_invariants_hold(cb6)
+}

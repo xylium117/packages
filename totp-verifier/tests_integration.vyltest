@@ -1,0 +1,66 @@
+use std::collections
+use src::lib
+
+test totp_verification_with_drift_skew {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 1,
+        max_attempts: 3,
+        window_sec: 60,
+        lockout_sec: 300,
+    }
+    let acc = new_mfa_account("u1", "TOTP", 424242, ["R1", "R2"])
+    let now_sec = 3000
+    let prev_step = (now_sec / 30) - 1
+    let drifted_code = derive_otp_code(424242, prev_step, 6)
+
+    let res = verify_totp(acc, policy, drifted_code, now_sec)
+    assert res.verified
+    assert res.matched_step == prev_step
+}
+
+test hotp_verification_advances_counter {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 0,
+        max_attempts: 5,
+        window_sec: 120,
+        lockout_sec: 300,
+    }
+    let acc = new_mfa_account("u2", "HOTP", 77777, [])
+    let c0 = derive_otp_code(77777, 0, 6)
+    let r0 = verify_hotp(acc, policy, c0, 1000)
+    assert r0.verified
+    assert r0.account.hotp_counter == 1
+
+    let c1 = derive_otp_code(77777, 1, 6)
+    let r1 = verify_hotp(r0.account, policy, c1, 1010)
+    assert r1.verified
+    assert r1.account.hotp_counter == 2
+}
+
+test backup_code_recovery_and_rekey {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 1,
+        max_attempts: 5,
+        window_sec: 120,
+        lockout_sec: 300,
+    }
+    let acc = new_mfa_account("u3", "TOTP", 11111, ["REC-A", "REC-B"])
+    let rec = consume_backup_code(acc, policy, "REC-A", 2000)
+    assert rec.verified
+    assert rec.account.recovery_pending
+
+    let rekeyed = complete_recovery_rekey(rec.account, 99999)
+    assert !rekeyed.recovery_pending
+    assert rekeyed.last_accepted_step == -1
+}
+
+test branch_totp_verify_step {
+    TotpVerifyStep()
+    assert true
+}

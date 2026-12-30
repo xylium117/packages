@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/compacted-log"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Key-compacted append-only log engine with segment rotation, sparse offset indexes, tombstone retention, and crash-safe recovery"
+license = "MIT OR Apache-2.0"
+keywords = ["log", "compaction", "wal", "storage", "sparse-index", "strand"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+MonotonicOffsets = "forall t: HeadOffset(t) >= 0"
+ValidActiveSegment = "forall t: ActiveSegment(t) >= 0 && ActiveSegment(t) < SegmentCount(t)"
+BoundedTombstoneRetention = "forall t: RetentionMs(t) >= 0"
+NonNegativeBytes = "forall t: TotalBytes(t) >= 0"

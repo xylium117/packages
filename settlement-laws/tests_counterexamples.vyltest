@@ -1,0 +1,86 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/settlement-laws`.
+
+use std::temporal
+use std::time
+use src::lib
+
+// Settlement before trade must be PRUNED by SettlementAfterTrade.
+branch adversarial_settle_before_trade(trade_t: Int, settle_t: Int) {
+  commit ~> TradeTick(t + 1) = trade_t
+  commit ~> SettlementTick(t + 1) = settle_t
+  revert ~> TradeTick(t + 1) = TradeTick(t)
+  revert ~> SettlementTick(t + 1) = SettlementTick(t)
+}
+
+// One-sided DvP delivery mismatch must be PRUNED by DvPAtomicParity.
+branch adversarial_one_sided_dvp(cash: Int, asset: Int) {
+  commit ~> CashDelivered(t + 1) = cash
+  commit ~> AssetDelivered(t + 1) = asset
+  commit ~> DvPMatched(t + 1) = 1
+  revert ~> CashDelivered(t + 1) = CashDelivered(t)
+  revert ~> AssetDelivered(t + 1) = AssetDelivered(t)
+  revert ~> DvPMatched(t + 1) = DvPMatched(t)
+}
+
+// Late submission after cutoff must be PRUNED by CutoffWindowRespected.
+branch adversarial_late_submission(sub_t: Int) {
+  commit ~> SubmissionTick(t + 1) = sub_t
+  revert ~> SubmissionTick(t + 1) = SubmissionTick(t)
+}
+
+test pruned_settlement_adversarial_branches {
+  adversarial_settle_before_trade(50, 48)
+  assert TradeTick(1) == 10
+  assert SettlementTick(1) == 11
+
+  adversarial_one_sided_dvp(5000, 0)
+  assert CashDelivered(2) == 1000
+  assert AssetDelivered(2) == 1000
+
+  adversarial_late_submission(120)
+  assert SubmissionTick(3) == 90
+}
+
+test counterexamples_dvp_pvp_and_finality_revocation {
+  for k in 1..16 {
+    let late_inst = SettlementInstruction {
+      trade_tick: 100,
+      settle_tick: 102 + k,
+      cycle: SettlementCycleKind::T1,
+      cash_units: 1000,
+      asset_units: 100,
+      status: SettlementStatus::Failed,
+      cutoff_tick: 110,
+      submit_tick: 105,
+    }
+    assert !dvp_instruction_valid(late_inst)
+  }
+
+  assert !pvp_legs_atomic(true, false)
+  assert !pvp_legs_atomic(false, true)
+  assert !finality_irrevocable_trace([0, 1, 0])
+  assert !cutoff_calendar_valid(105, 100, 102, [])
+  assert !cutoff_calendar_valid(95, 100, 101, [101])
+}
+
+test counterexamples_ftd_and_corp_actions {
+  for k in 1..11 {
+    let bad_ftd = FtdRecord {
+      notional_cents: 1000000,
+      fail_days: 3,
+      daily_penalty_bps: 10,
+      accrued_penalty_cents: 3000 - k,
+    }
+    assert !ftd_penalty_valid(bad_ftd)
+  }
+
+  let bad_ev = CorpActionEvent {
+    kind: CorpActionKind::CashDividend,
+    ex_date_tick: 60,
+    record_date_tick: 55,
+    ratio_num: 1,
+    ratio_den: 1,
+    cash_per_share_cents: 50,
+  }
+  assert !corp_action_dates_valid(bad_ev)
+}

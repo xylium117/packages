@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/tax-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-country sales tax, VAT, and GST determination engine with nexus rules, exemption certificates, invoice audits, and filing exports."
+license = "MIT OR Apache-2.0"
+keywords = ["tax", "vat", "gst", "sales-tax", "nexus", "exemption", "invoice", "audit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/tax-bounds" = { version = "1.0.0", path = "../tax-bounds" }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+"@veyll/invoice-rules" = { version = "1.0.0", path = "../invoice-rules" }
+
+[constraints]
+NonNegativeTaxableBase = "forall t: TaxTotalBase(t) >= 0"
+NonNegativeTaxCollected = "forall t: TaxTotalCollected(t) >= 0"
+TaxBoundedByBase = "forall t: TaxTotalCollected(t) <= TaxTotalBase(t)"
+ExemptWithinBase = "forall t: TaxTotalExempt(t) <= TaxTotalBase(t)"
+AuditIntegrityValid = "forall t: TaxAuditValid(t) == 1"
+MonotonicTaxTick = "forall t: TaxTick(t) >= 0"

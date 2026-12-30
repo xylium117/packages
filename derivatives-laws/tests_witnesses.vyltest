@@ -1,0 +1,89 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/derivatives-laws`.
+
+use std::decimal
+use std::math
+use src::lib
+
+branch settle_swap_and_exercise(rec: Int, pay: Int) {
+  commit ~> SwapReceiveLeg(t + 1) = rec
+  commit ~> SwapPayLeg(t + 1) = pay
+  commit ~> SwapNetSettlement(t + 1) = rec - pay
+  commit ~> ExerciseExecuted(t + 1) = 1
+  revert ~> SwapReceiveLeg(t + 1) = SwapReceiveLeg(t)
+  revert ~> SwapPayLeg(t + 1) = SwapPayLeg(t)
+  revert ~> SwapNetSettlement(t + 1) = SwapNetSettlement(t)
+  revert ~> ExerciseExecuted(t + 1) = ExerciseExecuted(t)
+}
+
+test witness_temporal_derivatives_settlement {
+  settle_swap_and_exercise(6200, 5000)
+  assert SwapNetSettlement(1) == 1200
+  assert ExerciseExecuted(1) == 1 && CurrentTick(1) <= ExpiryTick(1)
+}
+
+test witness_parity_greeks_and_convexity {
+  let q = ParityQuote {
+    call_price: decimal_cents(1050),
+    put_price: decimal_cents(550),
+    spot_price: decimal_cents(10000),
+    strike_price: decimal_cents(10000),
+    discount_factor: decimal_new(95, 2),
+  }
+  assert put_call_parity_holds(q, decimal_cents(5))
+
+  let g = GreeksSnapshot {
+    call_delta: decimal_new(55, 2),
+    put_delta: decimal_new(-45, 2),
+    gamma: decimal_new(4, 2),
+    vega: decimal_new(18, 2),
+  }
+  assert greeks_bounds_valid(g, true)
+
+  assert call_price_monotonic_in_strike(
+    [decimal_cents(9000), decimal_cents(10000), decimal_cents(11000)],
+    [decimal_cents(1400), decimal_cents(800), decimal_cents(400)],
+  )
+  assert call_price_convex_in_strike(
+    decimal_cents(9000),
+    decimal_cents(10000),
+    decimal_cents(11000),
+    decimal_cents(1400),
+    decimal_cents(800),
+    decimal_cents(400),
+  )
+}
+
+test witness_exercise_futures_swap_and_interval {
+  let ex_am = OptionExercise {
+    kind: OptionKind::Call,
+    style: ExerciseStyle::American,
+    current_tick: 50,
+    expiry_tick: 100,
+    spot_price: decimal_cents(11500),
+    strike_price: decimal_cents(10000),
+  }
+  assert option_exercise_valid(ex_am)
+
+  let fut = FuturesContract {
+    spot_price: decimal_cents(10000),
+    futures_price: decimal_cents(10002),
+    ticks_to_expiry: 0,
+    max_carry_basis: decimal_cents(200),
+  }
+  assert futures_convergence_valid(fut, decimal_cents(5))
+
+  let sw = InterestRateSwap {
+    fixed_notional: decimal_cents(100000000),
+    float_notional: decimal_cents(100000000),
+    fixed_rate_bps: 450,
+    float_rate_bps: 510,
+    receive_leg: decimal_cents(5100000),
+    pay_leg: decimal_cents(4500000),
+    net_settlement: decimal_cents(600000),
+  }
+  assert swap_cashflow_matching_valid(sw)
+
+  let c_iv = interval_new(10.0, 11.0)
+  let p_iv = interval_new(5.0, 6.0)
+  assert interval_parity_bound_valid(c_iv, p_iv, 5.0)
+}

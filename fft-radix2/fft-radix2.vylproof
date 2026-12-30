@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x17bd59b526b5c3790cb1b5ec33d11b2d816a423ae87578e3ddf79ff16e07d1ff",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "FftTransforms",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xe094db26ca5d1b1e5b87bf405eb4faac3090e29d6ff6f9eea063e976dc17e7cb",
+  "proof": {
+    "key": "FftTransforms",
+    "siblings": [
+      [
+        true,
+        0,
+        [
+          160,
+          96,
+          22,
+          117,
+          235,
+          149,
+          207,
+          129,
+          46,
+          84,
+          254,
+          111,
+          170,
+          160,
+          105,
+          150,
+          30,
+          5,
+          61,
+          219,
+          169,
+          122,
+          84,
+          36,
+          93,
+          62,
+          22,
+          62,
+          19,
+          108,
+          118,
+          230
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x9bd5525f059d915e1c227cbd566e1de983b111f17bfb3fdc0935d9fe010a1b13"
+}

@@ -1,0 +1,78 @@
+/// Integration & Witness Tests (● VERIFIED) for `@veyll/payroll-engine`.
+
+use src::lib
+
+fn setup_payroll() : PayrollEngine {
+  let e0 = payroll_new()
+  let us = JurisdictionRule {
+    jurisdiction_id: 840,
+    min_hourly_cents: 1500,
+    social_rate_bps: 765,
+    social_wage_cap_cents: 500000,
+    brackets: [
+      TaxBracket { jurisdiction_id: 840, floor_cents: 0, ceil_cents: 200000, rate_bps: 1000 },
+      TaxBracket { jurisdiction_id: 840, floor_cents: 200000, ceil_cents: 800000, rate_bps: 2000 },
+    ],
+  }
+  let uk = JurisdictionRule {
+    jurisdiction_id: 826,
+    min_hourly_cents: 1200,
+    social_rate_bps: 800,
+    social_wage_cap_cents: 1000000,
+    brackets: [
+      TaxBracket { jurisdiction_id: 826, floor_cents: 0, ceil_cents: 300000, rate_bps: 2000 },
+    ],
+  }
+  let e1 = match payroll_add_jurisdiction(e0, us) { Option::Some(x) => x, Option::None => e0 }
+  let e2 = match payroll_add_jurisdiction(e1, uk) { Option::Some(x) => x, Option::None => e1 }
+  return e2
+}
+
+test integration_multi_jurisdiction_payrun_and_social_cap {
+  let e0 = setup_payroll()
+  let emp_us = Employee {
+    emp_id: 1,
+    jurisdiction_id: 840,
+    hourly_rate_cents: 5000,
+    pretax_401k_bps: 1000,
+    pretax_health_cents: 20000,
+    posttax_garnish_cents: 5000,
+    ytd_gross_cents: 400000,
+    ytd_tax_cents: 50000,
+  }
+  let emp_uk = Employee {
+    emp_id: 2,
+    jurisdiction_id: 826,
+    hourly_rate_cents: 4000,
+    pretax_401k_bps: 500,
+    pretax_health_cents: 0,
+    posttax_garnish_cents: 0,
+    ytd_gross_cents: 0,
+    ytd_tax_cents: 0,
+  }
+  let e1 = match payroll_add_employee(e0, emp_us) { Option::Some(x) => x, Option::None => e0 }
+  let e2 = match payroll_add_employee(e1, emp_uk) { Option::Some(x) => x, Option::None => e1 }
+
+  // US employee: 80h * 5000 = 400000 gross; remaining social cap = 500000 - 400000 = 100000
+  let e3 = match payroll_run_employee(e2, 1, 202601, 80, 0, 0) { Option::Some(x) => x, Option::None => e2 }
+  assert len(e3.payslips) == 1
+  assert e3.payslips[0].social_tax_cents == 7650
+  assert payroll_audit_payslip(e3.payslips[0])
+
+  // UK employee with overtime + retro pay
+  let retro = payroll_calc_retro_delta(3500, 4000, 40, 4)
+  let e4 = match payroll_run_employee(e3, 2, 202601, 80, 10, retro) { Option::Some(x) => x, Option::None => e3 }
+  assert len(e4.payslips) == 2
+  assert e4.payslips[1].retro_cents == 23000
+  assert payroll_audit_payslip(e4.payslips[1])
+}
+
+test witness_reversible_payroll_branches {
+  post_payslip(400000, 60000, 40000, 300000)
+  post_payslip(200000, 25000, 15000, 160000)
+  assert PayTick(2) == 2
+  assert TotalGrossCents(2) == 600000
+  assert TotalTaxWithheldCents(2) == 85000
+  assert TotalDeductionsCents(2) == 55000
+  assert TotalNetPaidCents(2) == 460000
+}

@@ -1,0 +1,29 @@
+/// End-to-end demonstration of `@veyll/secrets-vault`.
+
+use src::lib
+
+fn unwrap_v(opt: Option<VaultState>, fb: VaultState) : VaultState {
+  return match opt {
+    Option::Some(v) => v,
+    Option::None => fb,
+  }
+}
+
+fn run_secrets_vault_demo() : Bool {
+  let v0 = vault_new(2, ["sh-1", "sh-2", "sh-3"])
+  let v1 = unwrap_v(submit_unseal_share(v0, "sh-1", "ops-a", 100), v0)
+  let v2 = unwrap_v(submit_unseal_share(v1, "sh-2", "ops-b", 110), v1)
+  let v3 = unwrap_v(kv_put(v2, "db/prod", "enc:v1", "admin", 200), v2)
+  let v4 = unwrap_v(kv_put(v3, "db/prod", "enc:v2", "admin", 210), v3)
+
+  let got = kv_get(v4, "db/prod", 1)
+  let got_ok = match got {
+    Option::Some(sv) => sv.ciphertext == "enc:v1" && sv.version == 1,
+    Option::None => false,
+  }
+  return !v4.sealed && got_ok && verify_vault_audit(v4)
+}
+
+test demo_secrets_vault_lifecycle {
+  assert run_secrets_vault_demo()
+}

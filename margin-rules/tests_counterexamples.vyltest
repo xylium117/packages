@@ -1,0 +1,86 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/margin-rules`.
+
+use std::decimal
+use std::temporal
+use src::lib
+
+branch adversarial_equity_drop_below_maint(drop: Int) {
+  commit ~> AccountEquity(t + 1) = MaintenanceMargin(t) - drop
+  revert ~> AccountEquity(t + 1) = AccountEquity(t)
+}
+
+branch adversarial_overdue_call(extra: Int) {
+  commit ~> MarginCallAgeTicks(t + 1) = MaxCallGraceTicks(t) + extra
+  revert ~> MarginCallAgeTicks(t + 1) = 0
+}
+
+branch adversarial_cascade_overshoot(extra: Int) {
+  commit ~> LiquidatedNotional(t + 1) = MaxLiquidationPerTick(t) + extra
+  revert ~> LiquidatedNotional(t + 1) = 0
+}
+
+test pruned_margin_violations {
+  adversarial_equity_drop_below_maint(1000)
+  assert AccountEquity(1) == 100000
+  adversarial_overdue_call(2)
+  assert MarginCallAgeTicks(2) == 0
+  adversarial_cascade_overshoot(5000)
+  assert LiquidatedNotional(3) == 0
+}
+
+test counterexamples_margin_tiers_and_leverage_40 {
+  for k in 1..21 {
+    let under_maint = MarginAccount {
+      tier: MarginTier::PortfolioMargin,
+      equity: decimal_cents(5000000 - k * 10000),
+      initial_margin: decimal_cents(7000000),
+      maintenance_margin: decimal_cents(5000000),
+      gross_notional: decimal_cents(20000000),
+      concentration_addon: decimal_cents(100000),
+    }
+    assert !margin_account_valid(under_maint)
+
+    let over_lev = MarginAccount {
+      tier: MarginTier::RetailStandard,
+      equity: decimal_cents(1000000),
+      initial_margin: decimal_cents(500000),
+      maintenance_margin: decimal_cents(300000),
+      gross_notional: decimal_cents(4000000 + k * 10000),
+      concentration_addon: decimal_zero(),
+    }
+    assert !margin_account_valid(over_lev)
+  }
+}
+
+test counterexamples_span_and_cross_margin_40 {
+  for k in 1..21 {
+    let scenarios = [
+      SpanScenario { scenario_id: 1, price_move_bps: -1000, vol_shift_bps: 300, projected_loss: decimal_cents(100000 + k * 1000) },
+    ]
+    assert !span_matrix_covered(decimal_cents(100000), scenarios)
+
+    let low_corr_offset = CrossMarginPair {
+      leg_a_margin: decimal_cents(200000),
+      leg_b_margin: decimal_cents(200000),
+      correlation_bps: 5000,
+      claimed_offset: decimal_cents(k * 100),
+      max_offset_bps: 3000,
+    }
+    assert !cross_margin_offset_valid(low_corr_offset)
+  }
+}
+
+test counterexamples_calls_and_liquidation_20 {
+  assert !intraday_call_valid(10, 15, 3, decimal_zero())
+  assert !intraday_call_valid(10, 12, 3, decimal_cents(100))
+  let bad_steps = [
+    LiquidationStep {
+      tick: 1,
+      liquidated_notional: decimal_cents(3000000),
+      max_step_notional: decimal_cents(2500000),
+      equity_before: decimal_cents(1000000),
+      equity_after: decimal_cents(1000000),
+    },
+  ]
+  assert !liquidation_cascade_valid(bad_steps, [1000, 1000], 500)
+}

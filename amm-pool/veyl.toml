@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/amm-pool"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-curve DEX engine (constant-product, StableSwap, concentrated liquidity ticks, limit positions, LP fee accounting)."
+license = "MIT OR Apache-2.0"
+keywords = ["amm", "dex", "constant-product", "stableswap", "concentrated-liquidity", "lp-fees"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/amm-invariants" = { version = "1.0.0", path = "../amm-invariants" }
+"@veyll/rational" = { version = "1.0.0", path = "../rational" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+
+[constraints]
+PositivePoolReserves = "forall t: PoolReserveX(t) > 0 && PoolReserveY(t) > 0"
+ConstantProductNonDecreasing = "forall t: PoolReserveX(t) * PoolReserveY(t) >= PoolInvariantK(t)"
+NonNegativeLpAndFees = "forall t: TotalLpSupply(t) >= 0 && ProtocolFeesX(t) >= 0 && ProtocolFeesY(t) >= 0"
+TickWithinBounds = "forall t: CurrentTick(t) >= -887272 && CurrentTick(t) <= 887272"

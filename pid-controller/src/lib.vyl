@@ -1,0 +1,264 @@
+/// `@veyll/pid-controller` — Discrete PID / LQR / MPC Control Suite (Weave).
+///
+/// Implements:
+/// - Discrete PID with derivative-on-measurement low-pass filter, back-calculation anti-windup, and saturation bounds
+/// - Bumpless Manual <-> Auto transfer initialization
+/// - Discrete Algebraic Riccati (DARE) 1D LQR gain synthesis & state feedback
+/// - Receding-horizon MPC with projected gradient optimization under input bounds
+
+use std::collections
+use std::decimal
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state ControlSteps(t) : Int = 0
+state ActuatorSaturationViolations(t) : Int = 0
+state WindupClampedEvents(t) : Int = 0
+state BumplessSwitchFlag(t) : Int = 1
+
+constraint NonNegativeControlSteps {
+  forall t: ControlSteps(t) >= 0
+}
+
+constraint ZeroSaturationViolations {
+  forall t: ActuatorSaturationViolations(t) == 0
+}
+
+constraint NonNegativeWindupEvents {
+  forall t: WindupClampedEvents(t) >= 0
+}
+
+constraint BumplessTransferValid {
+  forall t: BumplessSwitchFlag(t) == 1
+}
+
+branch record_control_tick(steps_delta: Int, sat_viol: Int, windup_delta: Int, bumpless_ok: Int) {
+  commit ~> ControlSteps(t + 1) = ControlSteps(t) + steps_delta
+  commit ~> ActuatorSaturationViolations(t + 1) = ActuatorSaturationViolations(t) + sat_viol
+  commit ~> WindupClampedEvents(t + 1) = WindupClampedEvents(t) + windup_delta
+  commit ~> BumplessSwitchFlag(t + 1) = bumpless_ok
+  revert ~> ControlSteps(t + 1) = ControlSteps(t)
+  revert ~> ActuatorSaturationViolations(t + 1) = ActuatorSaturationViolations(t)
+  revert ~> WindupClampedEvents(t + 1) = WindupClampedEvents(t)
+  revert ~> BumplessSwitchFlag(t + 1) = BumplessSwitchFlag(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum ControllerMode {
+  Manual,
+  AutoPID,
+  LQRStateFeedback,
+  RecedingMPC,
+}
+
+pub struct PidConfig {
+  kp: Float,
+  ki: Float,
+  kd: Float,
+  dt: Float,
+  deriv_alpha: Float,
+  out_min: Float,
+  out_max: Float,
+  aw_kb: Float,
+}
+
+pub struct PidState {
+  integral: Float,
+  prev_error: Float,
+  prev_meas: Float,
+  filtered_deriv: Float,
+  last_output: Float,
+  mode: ControllerMode,
+}
+
+pub struct PidStepResult {
+  output: Float,
+  raw_output: Float,
+  saturated: Bool,
+  next_state: PidState,
+}
+
+pub struct LqrGain {
+  k_pos: Float,
+  k_vel: Float,
+  u_min: Float,
+  u_max: Float,
+}
+
+pub struct MpcConfig {
+  a_gain: Float,
+  b_gain: Float,
+  q_weight: Float,
+  r_weight: Float,
+  horizon: Int,
+  u_min: Float,
+  u_max: Float,
+}
+
+// ── Helpers & PID Step ────────────────────────────────────────────────────
+
+pub fn clamp_f(x: Float, lo: Float, hi: Float) : Float {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+
+pub fn initial_pid_state(meas: Float) : PidState {
+  return PidState {
+    integral: 0.0,
+    prev_error: 0.0,
+    prev_meas: meas,
+    filtered_deriv: 0.0,
+    last_output: 0.0,
+    mode: ControllerMode::AutoPID,
+  }
+}
+
+pub fn step_pid_controller(
+cfg: PidConfig,
+st: PidState,
+setpoint: Float,
+measurement: Float
+) : Option<PidStepResult> {
+  if cfg.dt <= 0.0 || cfg.out_min >= cfg.out_max || cfg.deriv_alpha < 0.0 || cfg.deriv_alpha > 1.0 {
+    return Option::None
+  }
+  let err = setpoint - measurement
+  let p_term = cfg.kp * err
+  let raw_d = -(measurement - st.prev_meas) / cfg.dt
+  let d_filt = cfg.deriv_alpha * st.filtered_deriv + (1.0 - cfg.deriv_alpha) * raw_d
+  let d_term = cfg.kd * d_filt
+  let i_cand = st.integral + cfg.ki * err * cfg.dt
+  let raw_out = p_term + i_cand + d_term
+  let clamped_out = clamp_f(raw_out, cfg.out_min, cfg.out_max)
+  let sat = clamped_out != raw_out
+  // Back-calculation anti-windup
+  let i_next = i_cand + cfg.aw_kb * (clamped_out - raw_out) * cfg.dt
+  let next_st = PidState {
+    integral: i_next,
+    prev_error: err,
+    prev_meas: measurement,
+    filtered_deriv: d_filt,
+    last_output: clamped_out,
+    mode: ControllerMode::AutoPID,
+  }
+  return Option::Some(PidStepResult {
+    output: clamped_out,
+    raw_output: raw_out,
+    saturated: sat,
+    next_state: next_st,
+  })
+}
+
+pub fn bumpless_transfer_to_auto(
+cfg: PidConfig,
+st: PidState,
+setpoint: Float,
+measurement: Float,
+manual_out: Float
+) : PidState {
+  let err = setpoint - measurement
+  let clamped_manual = clamp_f(manual_out, cfg.out_min, cfg.out_max)
+  let new_integral = clamped_manual - cfg.kp * err
+  return PidState {
+    integral: new_integral,
+    prev_error: err,
+    prev_meas: measurement,
+    filtered_deriv: 0.0,
+    last_output: clamped_manual,
+    mode: ControllerMode::AutoPID,
+  }
+}
+
+// ── LQR & Riccati Synthesis ───────────────────────────────────────────────
+
+pub fn solve_riccati_1d(a: Float, b: Float, q: Float, r: Float, iters: Int) : Option<Float> {
+  if q < 0.0 || r <= 0.0 || iters <= 0 {
+    return Option::None
+  }
+  let p = q
+  for k in 0..iters {
+    let denom = r + b * b * p
+    let p_next = q + a * a * p - (a * a * b * b * p * p) / denom
+    let p = p_next
+  }
+  let gain = (a * b * p) / (r + b * b * p)
+  return Option::Some(gain)
+}
+
+pub fn step_lqr_controller(gain: LqrGain, pos_err: Float, vel_err: Float) : Float {
+  let u = -(gain.k_pos * pos_err + gain.k_vel * vel_err)
+  return clamp_f(u, gain.u_min, gain.u_max)
+}
+
+// ── Receding-Horizon MPC ──────────────────────────────────────────────────
+
+fn eval_mpc_cost(cfg: MpcConfig, x0: Float, x_ref: Float, u_seq: List<Float>) : Float {
+  let x = x0
+  let cost = 0.0
+  for k in 0..u_seq.len() {
+    let uk = u_seq[k]
+    let e = x - x_ref
+    let cost = cost + cfg.q_weight * e * e + cfg.r_weight * uk * uk
+    let x = cfg.a_gain * x + cfg.b_gain * uk
+  }
+  let e_term = x - x_ref
+  return cost + cfg.q_weight * e_term * e_term
+}
+
+pub fn step_mpc_horizon(cfg: MpcConfig, x0: Float, x_ref: Float) : Option<Float> {
+  if cfg.horizon <= 0 || cfg.q_weight < 0.0 || cfg.r_weight <= 0.0 || cfg.u_min >= cfg.u_max {
+    return Option::None
+  }
+  let u_seq : List<Float> = []
+  for k in 0..cfg.horizon {
+    let u_seq = push(u_seq, 0.0)
+  }
+  let step_lr = 0.05
+  let eps = 0.001
+  for iter in 0..30 {
+    let base_cost = eval_mpc_cost(cfg, x0, x_ref, u_seq)
+    for k in 0..cfg.horizon {
+      let perturbed = list_set(u_seq, k, u_seq[k] + eps)
+      let c_pert = eval_mpc_cost(cfg, x0, x_ref, perturbed)
+      let grad = (c_pert - base_cost) / eps
+      let u_new = clamp_f(u_seq[k] - step_lr * grad, cfg.u_min, cfg.u_max)
+      let u_seq = list_set(u_seq, k, u_new)
+    }
+  }
+  return Option::Some(u_seq[0])
+}
+
+// ── Closed-Loop Plant Simulation ──────────────────────────────────────────
+
+pub fn simulate_closed_loop_pid(
+cfg: PidConfig,
+plant_a: Float,
+plant_b: Float,
+setpoint: Float,
+x0: Float,
+steps: Int
+) : Option<List<Float>> {
+  if steps <= 0 || cfg.dt <= 0.0 {
+    return Option::None
+  }
+  let x = x0
+  let st = initial_pid_state(x0)
+  let traj : List<Float> = [x0]
+  for k in 0..steps {
+    let step_opt = step_pid_controller(cfg, st, setpoint, x)
+    if step_opt.is_none() {
+      return Option::None
+    }
+    let res = match step_opt {
+      Option::Some(r) => r,
+      Option::None => PidStepResult { output: 0.0, raw_output: 0.0, saturated: false, next_state: st },
+    }
+    let x = plant_a * x + plant_b * res.output
+    let st = res.next_state
+    let traj = push(traj, x)
+  }
+  return Option::Some(traj)
+}

@@ -1,0 +1,28 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/bloom-deterministic`.
+
+use src::lib
+
+test pruned_invalid_filter_capacity_and_items {
+  // Capacity < 1 violates PositiveCapacity -> commit pruned, revert survives
+  filter_init(0)
+  assert FilterCapacity(1) == 1
+
+  // Removing more items than present violates NonNegativeItems -> commit pruned, revert survives
+  filter_remove(2)
+  assert FilterItems(2) == 0
+}
+
+test adversarial_incompatible_merge_and_missing_deletes {
+  let bf1 = bloom_new(64, 3, 1)
+  let bf2 = bloom_new(128, 3, 1)
+  let bf3 = bloom_new(64, 3, 2)
+  assert bloom_merge(bf1, bf2).is_none()
+  assert bloom_merge(bf1, bf3).is_none()
+  assert bloom_intersect(bf1, bf2).is_none()
+
+  let cbf = cbloom_new(64, 3, 1)
+  assert cbloom_remove(cbf, "never_inserted").is_none()
+
+  let cf = cuckoo_new(8, 2, 11, 10)
+  assert cuckoo_delete(cf, "never_inserted").is_none()
+}

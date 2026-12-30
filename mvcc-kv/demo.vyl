@@ -1,0 +1,34 @@
+/// Demonstration of `@veyll/mvcc-kv` snapshot isolation, SSI, and compaction.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let s0 = mvcc_new()
+  let b1 = mvcc_begin(s0)
+  let s1 = b1[0]
+  let t1 = b1[1]
+  let s2 = match mvcc_put(s1, t1, "acct:alice", "100") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s1,
+  }
+  let s3 = match mvcc_commit(s2, t1) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s2,
+  }
+  let b2 = mvcc_begin(s3)
+  let s4 = b2[0]
+  let t2 = b2[1]
+  let res = mvcc_get(s4, t2, "acct:alice")
+  return match res {
+    Result::Ok(p) => mvcc_invariants_hold(p[0]),
+    Result::Err(_) => false,
+  }
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_mvcc_kv {
+  assert run_demo()
+}

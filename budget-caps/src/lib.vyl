@@ -1,0 +1,210 @@
+/// `@veyll/budget-caps` — Formal Hierarchical Budget & Encumbrance Governance Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`, `std::graph`, and `std::collections`.
+
+use std::decimal
+use std::graph
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum RolloverPolicy {
+  UseItOrLoseIt,
+  CappedRollover,
+  FullRollover,
+}
+
+pub struct BudgetNode {
+  node_id: String,
+  base_budget: Decimal,
+  rollover: Decimal,
+  emergency_override: Decimal,
+  encumbered: Decimal,
+  actual_spend: Decimal,
+}
+
+pub struct OverrideRequest {
+  node_id: String,
+  override_amount: Decimal,
+  required_quorum: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ChildBudgetsSum(t) : Int = 8000
+state ParentBudgetCap(t) : Int = 10000
+state BaseBudget(t) : Int = 10000
+state RolloverAmount(t) : Int = 0
+state EmergencyOverride(t) : Int = 0
+state EffectiveCap(t) : Int = 10000
+state Encumbered(t) : Int = 2000
+state ActualSpend(t) : Int = 3000
+state MaxRolloverCap(t) : Int = 2000
+state OverrideApprovals(t) : Int = 2
+state RequiredOverrideQuorum(t) : Int = 2
+state BurnRateBps(t) : Int = 5000
+state BurnAlertThresholdBps(t) : Int = 8000
+state BurnAlertActive(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Sum of child department/project budgets cannot exceed parent org/department cap.
+constraint BudgetHierarchyConserved {
+  forall t: ChildBudgetsSum(t) <= ParentBudgetCap(t)
+}
+
+/// Encumbered commitments plus actual spend must stay within effective budget cap.
+constraint EncumbrancePlusActualBounded {
+  forall t: Encumbered(t) + ActualSpend(t) <= EffectiveCap(t)
+}
+
+/// Effective budget cap is base budget plus approved rollover and emergency overrides.
+constraint EffectiveCapDefined {
+  forall t: EffectiveCap(t) == BaseBudget(t) + RolloverAmount(t) + EmergencyOverride(t)
+}
+
+/// All budget buckets must remain non-negative.
+constraint NonNegativeBudgetBuckets {
+  forall t: BaseBudget(t) >= 0 && Encumbered(t) >= 0 && ActualSpend(t) >= 0 && RolloverAmount(t) >= 0
+}
+
+/// Rollover amount cannot exceed the policy ceiling.
+constraint RolloverWithinPolicyCap {
+  forall t: RolloverAmount(t) <= MaxRolloverCap(t)
+}
+
+/// Any non-zero emergency override requires quorum approval.
+constraint EmergencyOverrideQuorum {
+  forall t: EmergencyOverride(t) == 0 || OverrideApprovals(t) >= RequiredOverrideQuorum(t)
+}
+
+/// Exceeding the burn-rate threshold must activate the burn-rate alert flag.
+constraint BurnRateAlertConsistent {
+  forall t: BurnRateBps(t) <= BurnAlertThresholdBps(t) || BurnAlertActive(t) == 1
+}
+
+/// Encumbered balance must remain non-negative.
+constraint EncumbranceNonNegative {
+  forall t: Encumbered(t) >= 0
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify a single budget node's encumbrance + actual spend is within its effective cap.
+pub fn encumbrance_and_actual_within_cap(node: BudgetNode) : Bool {
+  if dec_is_negative(node.base_budget) || dec_is_negative(node.rollover) || dec_is_negative(node.emergency_override) {
+    return false
+  }
+  if dec_is_negative(node.encumbered) || dec_is_negative(node.actual_spend) {
+    return false
+  }
+  let eff = dec_add(dec_add(node.base_budget, node.rollover), node.emergency_override)
+  let used = dec_add(node.encumbered, node.actual_spend)
+  return dec_le(used, eff)
+}
+
+fn find_budget_node(nodes: List<BudgetNode>, id: String) : Option<BudgetNode> {
+  let n = nodes.len()
+  for i in 0..n {
+    if nodes[i].node_id == id {
+      return Option::Some(nodes[i])
+    }
+  }
+  return Option::None
+}
+
+/// Verify hierarchical org->dept->project budget tree is acyclic and child budgets do not exceed parent caps.
+pub fn budget_tree_valid(nodes: List<BudgetNode>, tree: Graph) : Bool {
+  let topo_ok = match graph_topo_sort(tree) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+  if !topo_ok {
+    return false
+  }
+  let n = nodes.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    let parent = nodes[i]
+    if !encumbrance_and_actual_within_cap(parent) {
+      return false
+    }
+    let children = graph_neighbors(tree, parent.node_id)
+    let m = children.len()
+    if m > 0 {
+      let child_sum = decimal_zero()
+      for j in 0..m {
+        let child_opt = find_budget_node(nodes, children[j])
+        let c_amt = match child_opt {
+          Option::Some(c) => c.base_budget,
+          Option::None => decimal_new(-1, 0),
+        }
+        if dec_is_negative(c_amt) {
+          return false
+        }
+        let child_sum = dec_add(child_sum, c_amt)
+      }
+      if dec_gt(child_sum, parent.base_budget) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify rollover amount complies with the configured `RolloverPolicy`.
+pub fn rollover_amount_valid(
+policy: RolloverPolicy,
+unspent_prev: Decimal,
+cap_bps: Int,
+prev_budget: Decimal,
+rollover_out: Decimal
+) : Bool {
+  if dec_is_negative(unspent_prev) || dec_is_negative(prev_budget) || dec_is_negative(rollover_out) {
+    return false
+  }
+  if dec_gt(rollover_out, unspent_prev) {
+    return false
+  }
+  return match policy {
+    RolloverPolicy::UseItOrLoseIt => dec_is_zero(rollover_out),
+    RolloverPolicy::FullRollover => true,
+    RolloverPolicy::CappedRollover => match dec_percent_bps(prev_budget, cap_bps, RoundingMode::Floor) {
+      Option::Some(cap) => dec_le(rollover_out, cap),
+      Option::None => false,
+    },
+  }
+}
+
+/// Verify emergency override has positive amount and meets quorum of distinct approvers.
+pub fn emergency_override_valid(req: OverrideRequest, approver_ids: List<Int>) : Bool {
+  if !dec_is_positive(req.override_amount) || req.required_quorum < 1 {
+    return false
+  }
+  let unique = set_new()
+  let n = approver_ids.len()
+  for i in 0..n {
+    if approver_ids[i] <= 0 {
+      return false
+    }
+    let unique = set_insert(unique, approver_ids[i])
+  }
+  return set_len(unique) >= req.required_quorum
+}
+
+/// Return `true` when burn rate (`actual_spend / effective_cap`) exceeds `threshold_bps`.
+pub fn burn_rate_alert_triggered(
+actual_spend: Decimal,
+effective_cap: Decimal,
+threshold_bps: Int
+) : Bool {
+  if !dec_is_positive(effective_cap) || threshold_bps < 0 {
+    return true
+  }
+  return match dec_percent_bps(effective_cap, threshold_bps, RoundingMode::HalfEven) {
+    Option::Some(limit) => dec_gt(actual_spend, limit),
+    Option::None => true,
+  }
+}

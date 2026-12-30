@@ -1,0 +1,39 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/lease-timer`.
+
+use src::lib
+
+test pruned_negative_leases_and_margins {
+  // expire_leases(1) when ActiveLeases == 0 violates NonNegativeLeases -> pruned, revert survives
+  expire_leases(1)
+  assert ActiveLeases(1) == 0
+  assert ExpiredCount(1) == 0
+
+  // configure_margins(-2, 1) violates PositiveSkewMargin -> pruned, revert survives
+  configure_margins(-2, 1)
+  assert SkewMargin(2) == 1
+}
+
+test adversarial_contention_revocation_and_backward_clock {
+  let e0 = lease_engine_new(2, 2)
+  // TTL <= skew_margin must be rejected
+  assert lease_acquire(e0, "r1", "n1", 2).is_err()
+
+  let p1 = match lease_acquire(e0, "r1", "n1", 8) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e0, LeaseRecord { resource: "", holder: "", fencing_token: 0, issued_at: 0, ttl: 0, grace_window: 0, skew_margin: 0, revoked: true, renewals: 0 }),
+  }
+  let e1 = p1[0]
+
+  // Contention from n2 while n1 holds active lease must fail
+  assert lease_acquire(e1, "r1", "n2", 8).is_err()
+  // Wrong token on renew/revoke must fail
+  assert lease_renew(e1, "r1", "n1", 999, 8).is_err()
+  assert lease_revoke(e1, "r1", 999).is_err()
+  // Backward clock must fail
+  assert lease_advance_tick(e1, -1).is_err()
+
+  // Revoke with valid token, then renewal must fail
+  let e2 = match lease_revoke(e1, "r1", 1) { Result::Ok(x) => x, Result::Err(_) => e1 }
+  assert !lease_validate_fencing(e2, "r1", 1)
+  assert lease_renew(e2, "r1", "n1", 1, 8).is_err()
+}

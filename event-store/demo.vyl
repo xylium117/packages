@@ -1,0 +1,28 @@
+/// Demonstration of `@veyll/event-store` CQRS appends, projections, and GDPR shredding.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let es0 = es_new()
+  let ap = match es_append(es0, "order-1", 0, "OrderCreated", 1, "item=book", "cust-42") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es0, 0),
+  }
+  let es1 = ap[0]
+  let proj = es_run_projection(es1, "orders_read_model")
+  let es2 = proj[0]
+  let count = proj[1]
+  let es3 = match es_crypto_shred(es2, "cust-42") {
+    Result::Ok(s) => s,
+    Result::Err(_) => es2,
+  }
+  return count == 1 && es_invariants_hold(es3)
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_event_store {
+  assert run_demo()
+}

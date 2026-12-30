@@ -1,0 +1,21 @@
+/// Demo for `@veyll/loyalty-points`: FIFO/LIFO expiry, breakage forecast, and partner clearing.
+
+use src::lib
+
+test demo_loyalty_points {
+  let lots: List<PointsLot> = [
+  PointsLot { lot_id: "LOT-JAN", issued_at_day: 1, expires_at_day: 90, original_pts: 2000, remaining_pts: 2000, partner_id: "AIRLINE-A", cents_per_100pts: 120 },
+  PointsLot { lot_id: "LOT-FEB", issued_at_day: 32, expires_at_day: 180, original_pts: 3000, remaining_pts: 3000, partner_id: "HOTEL-B", cents_per_100pts: 100 },
+  ]
+
+  let fifo_res = redeem_from_lots(lots, ConsumeOrder::FIFO, 2500, 50, AccountStatus::Active)
+  assert fifo_res.redeemed_pts == 2500
+  assert fifo_res.partner_clearing_cents == 2900
+
+  let bf = forecast_breakage(fifo_res.updated_lots, 50, 60, 1500)
+  assert bf.total_active_pts == 2500
+  assert bf.expected_breakage_pts == 375
+
+  let tier = compute_tier_for_points(55000)
+  assert tier_earn_multiplier_bps(tier) == 15000
+}

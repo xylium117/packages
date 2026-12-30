@@ -1,0 +1,46 @@
+use src::lib
+
+fn run_multi_step_intersection(steps: Int) : IntersectionState {
+  let ap0 = ApproachQueue { name: "North", queued: 25, capacity: 80, service_rate: 5, wait_ticks: 0 }
+  let ap1 = ApproachQueue { name: "East", queued: 10, capacity: 80, service_rate: 5, wait_ticks: 4 }
+  let st = IntersectionState {
+    approaches: [ap0, ap1],
+    active_phase: 0,
+    phase_elapsed: 5,
+    min_green: 5,
+    served_total: 0,
+    dropped_total: 0,
+  }
+  let k = 0
+  while k < steps {
+    let st = step_intersection(st, [2, 2], 2.0)
+    let k = k + 1
+  }
+  return st
+}
+
+test integration_intersection_fairness_and_service {
+  let st = run_multi_step_intersection(12)
+  assert st.served_total >= 40
+  assert st.dropped_total == 0
+  let waits = [st.approaches[0].wait_ticks, st.approaches[1].wait_ticks]
+  let jfi = jains_fairness_index(waits)
+  assert jfi > 0.5
+  assert jfi <= 1.0001
+  let max_q = max_queue_in_intersection(st)
+  record_traffic_step(12, 2, max_q, 350, 5)
+  assert MaxQueueLen(1) <= QueueCap(1)
+  assert FairnessGapBps(1) <= MaxFairnessGapBps(1)
+}
+
+test integration_idm_braking_convergence {
+  let params = default_idm_params()
+  let fleet = [
+    VehicleState { id: 1, pos_m: 100.0, vel_mps: 0.0, length_m: 4.5 },
+    VehicleState { id: 2, pos_m: 70.0, vel_mps: 18.0, length_m: 4.5 },
+  ]
+  let res = run_platoon_sim(fleet, params, 0.2, 12)
+  assert res.collision_count == 0
+  assert res.min_gap_m > 1.5
+  assert res.vehicles[1].vel_mps < 10.0
+}

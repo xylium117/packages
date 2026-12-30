@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/phi-accrual"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic Phi-accrual failure detector with sliding inter-arrival histograms, adaptive threshold tuning, and outage trace replays."
+license = "MIT OR Apache-2.0"
+keywords = ["phi-accrual", "failure-detector", "heartbeat", "adaptive", "stats", "distributed"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeSamples = "forall t: SampleCount(t) >= 0"
+PositiveThreshold = "forall t: PhiThresholdScaled(t) >= 100"
+ValidSuspectState = "forall t: SuspectState(t) == 0 || SuspectState(t) == 1"
+PositiveWindowCap = "forall t: WindowCap(t) >= 1"

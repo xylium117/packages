@@ -1,0 +1,26 @@
+use src::lib
+
+fn main() {
+  let e = escrow_new("ESC-2026-001", "buyer_corp", "seller_llc", ["arb_1", "arb_2"], 100000, 100)
+  let e = escrow_add_milestone(e, "M1", 40000, [], 2)
+  let e = escrow_add_milestone(e, "M2", 60000, ["M1"], 2)
+
+  let e = escrow_place_hold(e, "HOLD-KYC", HoldReason::KycPending)
+  let e = escrow_approve_milestone(e, "M1", "buyer_corp")
+  let e = escrow_approve_milestone(e, "M1", "arb_1")
+  let e = escrow_clear_hold(e, "HOLD-KYC")
+  let e = escrow_release_milestone(e, "M1")
+
+  let e = escrow_open_dispute(e, "DSP-1", 60000, 10)
+  let e = escrow_resolve_dispute(e, "DSP-1", ArbitrationOutcome::SplitAward, 20000, 40000, 2)
+
+  let fx = FxQuote {
+    base_ccy: "USD",
+    quote_ccy: "EUR",
+    rate_bps: 9200,
+    spread_bps: 25,
+    valid_until_tick: 50,
+  }
+  let _eur_out = escrow_apply_fx_leg(e.released_cents, fx, e.current_tick)
+  let _ok = escrow_verify_invariants(e)
+}

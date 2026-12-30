@@ -1,0 +1,376 @@
+/// `@veyll/window-tumbling` — Tumbling & Hopping Window Accumulator (Strand).
+
+use std::temporal
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state ActiveWindows(t) : Int = 0
+state FiredPanes(t) : Int = 0
+state RetractionCount(t) : Int = 0
+state IngestedEvents(t) : Int = 0
+
+constraint ActiveWindowsNonNegative {
+  forall t: ActiveWindows(t) >= 0
+}
+
+constraint FiredPanesNonNegative {
+  forall t: FiredPanes(t) >= 0
+}
+
+constraint RetractionsNonNegative {
+  forall t: RetractionCount(t) >= 0
+}
+
+constraint IngestedNonNegative {
+  forall t: IngestedEvents(t) >= 0
+}
+
+branch open_window_state(delta: Int) {
+  commit ~> ActiveWindows(t + 1) = ActiveWindows(t) + delta
+  revert ~> ActiveWindows(t + 1) = ActiveWindows(t)
+}
+
+branch fire_pane_state(delta: Int) {
+  commit ~> FiredPanes(t + 1) = FiredPanes(t) + delta
+  revert ~> FiredPanes(t + 1) = FiredPanes(t)
+}
+
+branch emit_retraction_state(delta: Int) {
+  commit ~> RetractionCount(t + 1) = RetractionCount(t) + delta
+  revert ~> RetractionCount(t + 1) = RetractionCount(t)
+}
+
+branch ingest_event_state(delta: Int) {
+  commit ~> IngestedEvents(t + 1) = IngestedEvents(t) + delta
+  revert ~> IngestedEvents(t + 1) = IngestedEvents(t)
+}
+
+// ── Data Types ─────────────────────────────────────────────────────────────
+
+pub enum PaneTrigger {
+  EarlySpeculative,
+  OnWatermark,
+  LateUpdate,
+}
+
+pub struct WindowAcc {
+  key_id: Int,
+  window_start: Int,
+  window_end: Int,
+  count: Int,
+  sum: Int,
+  min_val: Int,
+  max_val: Int,
+  pane_seq: Int,
+  has_emitted: Bool,
+  last_emitted_count: Int,
+  last_emitted_sum: Int,
+  is_closed: Bool,
+  dirty: Bool,
+}
+
+pub struct PaneEmission {
+  key_id: Int,
+  window_start: Int,
+  window_end: Int,
+  pane_seq: Int,
+  trigger: PaneTrigger,
+  count: Int,
+  sum: Int,
+  min_val: Int,
+  max_val: Int,
+}
+
+pub struct RetractionDiff {
+  key_id: Int,
+  window_start: Int,
+  window_end: Int,
+  retract_count: Int,
+  retract_sum: Int,
+  new_count: Int,
+  new_sum: Int,
+  delta_count: Int,
+  delta_sum: Int,
+}
+
+pub struct WindowConfig {
+  size_ms: Int,
+  slide_ms: Int,
+  offset_ms: Int,
+  allowed_lateness_ms: Int,
+}
+
+pub struct WindowOperator {
+  config: WindowConfig,
+  windows: List<WindowAcc>,
+  emissions: List<PaneEmission>,
+  retractions: List<RetractionDiff>,
+  dropped_late: Int,
+}
+
+pub fn new_tumbling_operator(size_ms: Int, offset_ms: Int, allowed_lateness_ms: Int) : WindowOperator {
+  let s = clamp_int(size_ms, 1, 86400000)
+  return WindowOperator {
+    config: WindowConfig {
+      size_ms: s,
+      slide_ms: s,
+      offset_ms: offset_ms,
+      allowed_lateness_ms: clamp_int(allowed_lateness_ms, 0, 86400000),
+    },
+    windows: [],
+    emissions: [],
+    retractions: [],
+    dropped_late: 0,
+  }
+}
+
+pub fn new_hopping_operator(
+size_ms: Int,
+slide_ms: Int,
+offset_ms: Int,
+allowed_lateness_ms: Int,
+) : WindowOperator {
+  let s = clamp_int(size_ms, 1, 86400000)
+  let sl = clamp_int(slide_ms, 1, s)
+  return WindowOperator {
+    config: WindowConfig {
+      size_ms: s,
+      slide_ms: sl,
+      offset_ms: offset_ms,
+      allowed_lateness_ms: clamp_int(allowed_lateness_ms, 0, 86400000),
+    },
+    windows: [],
+    emissions: [],
+    retractions: [],
+    dropped_late: 0,
+  }
+}
+
+fn floor_div(a: Int, b: Int) : Int {
+  let q = a / b
+  let r = a % b
+  if r < 0 {
+    return q - 1
+  }
+  return q
+}
+
+pub fn assign_window_starts(ts_ms: Int, cfg: WindowConfig) : List<Int> {
+  let shifted = ts_ms - cfg.offset_ms
+  let last_idx = floor_div(shifted, cfg.slide_ms)
+  let last_start = last_idx * cfg.slide_ms + cfg.offset_ms
+  let starts : List<Int> = []
+  let cur = last_start
+  while cur + cfg.size_ms > ts_ms {
+    let starts = list_push(starts, cur)
+    let cur = cur - cfg.slide_ms
+  }
+  let rev : List<Int> = []
+  let i = starts.len() - 1
+  while i >= 0 {
+    let rev = list_push(rev, starts[i])
+    let i = i - 1
+  }
+  return rev
+}
+
+fn find_window_index(windows: List<WindowAcc>, key_id: Int, w_start: Int) : Int {
+  let n = windows.len()
+  for i in 0..n {
+    let w = windows[i]
+    if w.key_id == key_id {
+      if w.window_start == w_start {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+pub fn ingest(op: WindowOperator, key_id: Int, ts_ms: Int, value: Int, watermark_ms: Int) : WindowOperator {
+  let starts = assign_window_starts(ts_ms, op.config)
+  let next_windows = op.windows
+  let dropped = op.dropped_late
+
+  let n = starts.len()
+  for i in 0..n {
+    let w_start = starts[i]
+    let w_end = w_start + op.config.size_ms
+    if w_end + op.config.allowed_lateness_ms <= watermark_ms {
+      let dropped = dropped + 1
+    } else {
+      let idx = find_window_index(next_windows, key_id, w_start)
+      if idx == -1 {
+        let acc = WindowAcc {
+          key_id: key_id,
+          window_start: w_start,
+          window_end: w_end,
+          count: 1,
+          sum: value,
+          min_val: value,
+          max_val: value,
+          pane_seq: 0,
+          has_emitted: false,
+          last_emitted_count: 0,
+          last_emitted_sum: 0,
+          is_closed: false,
+          dirty: true,
+        }
+        let next_windows = list_push(next_windows, acc)
+      } else {
+        let cur = next_windows[idx]
+        if cur.is_closed {
+          let dropped = dropped + 1
+        } else {
+          let mn = cur.min_val
+          if value < mn {
+            let mn = value
+          }
+          let mx = cur.max_val
+          if value > mx {
+            let mx = value
+          }
+          let updated = WindowAcc {
+            key_id: cur.key_id,
+            window_start: cur.window_start,
+            window_end: cur.window_end,
+            count: cur.count + 1,
+            sum: cur.sum + value,
+            min_val: mn,
+            max_val: mx,
+            pane_seq: cur.pane_seq,
+            has_emitted: cur.has_emitted,
+            last_emitted_count: cur.last_emitted_count,
+            last_emitted_sum: cur.last_emitted_sum,
+            is_closed: cur.is_closed,
+            dirty: true,
+          }
+          let next_windows = list_set(next_windows, idx, updated)
+        }
+      }
+    }
+  }
+
+  return WindowOperator {
+    config: op.config,
+    windows: next_windows,
+    emissions: op.emissions,
+    retractions: op.retractions,
+    dropped_late: dropped,
+  }
+}
+
+fn emit_pane_for_window(
+w: WindowAcc,
+trig: PaneTrigger,
+emissions: List<PaneEmission>,
+retractions: List<RetractionDiff>,
+) : (WindowAcc, List<PaneEmission>, List<RetractionDiff>) {
+  let next_retracts = retractions
+  if w.has_emitted {
+    let diff = RetractionDiff {
+      key_id: w.key_id,
+      window_start: w.window_start,
+      window_end: w.window_end,
+      retract_count: w.last_emitted_count,
+      retract_sum: w.last_emitted_sum,
+      new_count: w.count,
+      new_sum: w.sum,
+      delta_count: w.count - w.last_emitted_count,
+      delta_sum: w.sum - w.last_emitted_sum,
+    }
+    let next_retracts = list_push(next_retracts, diff)
+  }
+  let next_seq = w.pane_seq + 1
+  let em = PaneEmission {
+    key_id: w.key_id,
+    window_start: w.window_start,
+    window_end: w.window_end,
+    pane_seq: next_seq,
+    trigger: trig,
+    count: w.count,
+    sum: w.sum,
+    min_val: w.min_val,
+    max_val: w.max_val,
+  }
+  let next_emissions = list_push(emissions, em)
+  let updated_w = WindowAcc {
+    key_id: w.key_id,
+    window_start: w.window_start,
+    window_end: w.window_end,
+    count: w.count,
+    sum: w.sum,
+    min_val: w.min_val,
+    max_val: w.max_val,
+    pane_seq: next_seq,
+    has_emitted: true,
+    last_emitted_count: w.count,
+    last_emitted_sum: w.sum,
+    is_closed: w.is_closed,
+    dirty: false,
+  }
+  return (updated_w, next_emissions, next_retracts)
+}
+
+pub fn fire_speculative(op: WindowOperator) : WindowOperator {
+  let next_windows = op.windows
+  let next_emissions = op.emissions
+  let next_retracts = op.retractions
+
+  let n = next_windows.len()
+  for i in 0..n {
+    let w = next_windows[i]
+    if !w.is_closed {
+      if w.dirty {
+        let res = emit_pane_for_window(w, PaneTrigger::EarlySpeculative, next_emissions, next_retracts)
+        let next_windows = list_set(next_windows, i, res[0])
+        let next_emissions = res[1]
+        let next_retracts = res[2]
+      }
+    }
+  }
+
+  return WindowOperator {
+    config: op.config,
+    windows: next_windows,
+    emissions: next_emissions,
+    retractions: next_retracts,
+    dropped_late: op.dropped_late,
+  }
+}
+
+pub fn advance_watermark(op: WindowOperator, watermark_ms: Int) : WindowOperator {
+  let next_windows : List<WindowAcc> = []
+  let next_emissions = op.emissions
+  let next_retracts = op.retractions
+
+  let n = op.windows.len()
+  for i in 0..n {
+    let w = op.windows[i]
+    if w.window_end <= watermark_ms {
+      if w.dirty {
+        let trig = PaneTrigger::OnWatermark
+        if w.has_emitted {
+          let trig = PaneTrigger::LateUpdate
+        }
+        let res = emit_pane_for_window(w, trig, next_emissions, next_retracts)
+        let w = res[0]
+        let next_emissions = res[1]
+        let next_retracts = res[2]
+      }
+    }
+
+    if w.window_end + op.config.allowed_lateness_ms > watermark_ms {
+      let next_windows = list_push(next_windows, w)
+    }
+  }
+
+  return WindowOperator {
+    config: op.config,
+    windows: next_windows,
+    emissions: next_emissions,
+    retractions: next_retracts,
+    dropped_late: op.dropped_late,
+  }
+}

@@ -1,0 +1,716 @@
+/// `@core/fenwick-temporal` — Reversible Fenwick & Segment-Tree Suite (Strand).
+///
+/// Implements:
+/// - Reversible `FenwickTree` with O(log N) prefix/range sums & tick-indexed history
+/// - `LazySegTree` with range-add, range-assign, and exact range `sum`, `min`, `max`, `gcd`
+/// - Path-copied `PersistentSegTree` with O(log N) historical queries at any `tick`
+
+use std::collections
+use std::core
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state FenwickTick(t) : Int = 0
+state SegTreeSize(t) : Int = 0
+state HistorySnapshots(t) : Int = 1
+state TreeInvariantValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: FenwickTick(t) >= 0
+}
+
+constraint NonNegativeSize {
+  forall t: SegTreeSize(t) >= 0
+}
+
+constraint AtLeastOneSnapshot {
+  forall t: HistorySnapshots(t) >= 1
+}
+
+constraint InvariantPreserved {
+  forall t: TreeInvariantValid(t) == 1
+}
+
+branch init_tree(size: Int) {
+  commit ~> SegTreeSize(t + 1) = size
+  revert ~> SegTreeSize(t + 1) = SegTreeSize(t)
+}
+
+branch record_update(delta_snapshots: Int) {
+  commit ~> FenwickTick(t + 1) = FenwickTick(t) + 1
+  commit ~> HistorySnapshots(t + 1) = HistorySnapshots(t) + delta_snapshots
+  revert ~> FenwickTick(t + 1) = FenwickTick(t)
+  revert ~> HistorySnapshots(t + 1) = HistorySnapshots(t)
+}
+
+branch rollback_snapshots(target_tick: Int, target_snapshots: Int) {
+  commit ~> FenwickTick(t + 1) = target_tick
+  commit ~> HistorySnapshots(t + 1) = target_snapshots
+  revert ~> FenwickTick(t + 1) = FenwickTick(t)
+  revert ~> HistorySnapshots(t + 1) = HistorySnapshots(t)
+}
+
+// ── 1. Reversible Fenwick Tree (Binary Indexed Tree) ───────────────────────
+
+pub struct FenwickSnapshot {
+  tick: Int,
+  tree: List<Int>,
+  values: List<Int>,
+}
+
+pub struct FenwickTree {
+  n: Int,
+  tree: List<Int>,
+  values: List<Int>,
+  tick: Int,
+  history: List<FenwickSnapshot>,
+}
+
+fn lowbit(x: Int) : Int {
+  let p = 1
+  while (x % (p * 2)) == 0 {
+    let p = p * 2
+  }
+  return p
+}
+
+/// Construct a `FenwickTree` from initial values `arr`.
+pub fn fenwick_new(arr: List<Int>) : FenwickTree {
+  let n = arr.len()
+  let tree : List<Int> = []
+  for i in 0..(n + 1) {
+    let tree = list_push(tree, 0)
+  }
+  for i in 0..n {
+    let idx = i + 1
+    let delta = arr[i]
+    while idx <= n {
+      let tree = list_set(tree, idx, tree[idx] + delta)
+      let idx = idx + lowbit(idx)
+    }
+  }
+  let snap = FenwickSnapshot { tick: 0, tree: tree, values: arr }
+  return FenwickTree {
+    n: n,
+    tree: tree,
+    values: arr,
+    tick: 0,
+    history: [snap],
+  }
+}
+
+/// Add `delta` at 0-based `index`, recording a new persistent snapshot tick.
+pub fn fenwick_add(ft: FenwickTree, index: Int, delta: Int) : Option<FenwickTree> {
+  if index < 0 || index >= ft.n {
+    return Option::None
+  }
+  let next_vals = list_set(ft.values, index, ft.values[index] + delta)
+  let next_tree = ft.tree
+  let idx = index + 1
+  while idx <= ft.n {
+    let next_tree = list_set(next_tree, idx, next_tree[idx] + delta)
+    let idx = idx + lowbit(idx)
+  }
+  let next_tick = ft.tick + 1
+  let snap = FenwickSnapshot { tick: next_tick, tree: next_tree, values: next_vals }
+  return Option::Some(FenwickTree {
+    n: ft.n,
+    tree: next_tree,
+    values: next_vals,
+    tick: next_tick,
+    history: list_push(ft.history, snap),
+  })
+}
+
+/// Set element at 0-based `index` to `val`.
+pub fn fenwick_set(ft: FenwickTree, index: Int, val: Int) : Option<FenwickTree> {
+  if index < 0 || index >= ft.n {
+    return Option::None
+  }
+  let delta = val - ft.values[index]
+  return fenwick_add(ft, index, delta)
+}
+
+fn bit_prefix_sum(tree: List<Int>, index: Int) : Int {
+  if index < 0 {
+    return 0
+  }
+  let acc = 0
+  let idx = index + 1
+  while idx > 0 {
+    let acc = acc + tree[idx]
+    let idx = idx - lowbit(idx)
+  }
+  return acc
+}
+
+/// Return prefix sum `sum(0..=index)` at the current tick.
+pub fn fenwick_prefix_sum(ft: FenwickTree, index: Int) : Int {
+  if ft.n == 0 || index < 0 {
+    return 0
+  }
+  let clamped = if index >= ft.n { ft.n - 1 } else { index }
+  return bit_prefix_sum(ft.tree, clamped)
+}
+
+/// Return range sum `sum(lo..=hi)` at the current tick.
+pub fn fenwick_range_sum(ft: FenwickTree, lo: Int, hi: Int) : Int {
+  if hi < lo || ft.n == 0 || hi < 0 || lo >= ft.n {
+    return 0
+  }
+  let clo = if lo < 0 { 0 } else { lo }
+  let chi = if hi >= ft.n { ft.n - 1 } else { hi }
+  return bit_prefix_sum(ft.tree, chi) - bit_prefix_sum(ft.tree, clo - 1)
+}
+
+/// Historical prefix sum `sum(0..=index)` at `target_tick`.
+pub fn fenwick_prefix_sum_at(ft: FenwickTree, index: Int, target_tick: Int) : Option<Int> {
+  if target_tick < 0 || target_tick > ft.tick {
+    return Option::None
+  }
+  let snap = ft.history[target_tick]
+  if ft.n == 0 || index < 0 {
+    return Option::Some(0)
+  }
+  let clamped = if index >= ft.n { ft.n - 1 } else { index }
+  return Option::Some(bit_prefix_sum(snap.tree, clamped))
+}
+
+/// Historical range sum `sum(lo..=hi)` at `target_tick`.
+pub fn fenwick_range_sum_at(ft: FenwickTree, lo: Int, hi: Int, target_tick: Int) : Option<Int> {
+  if target_tick < 0 || target_tick > ft.tick {
+    return Option::None
+  }
+  if hi < lo || ft.n == 0 || hi < 0 || lo >= ft.n {
+    return Option::Some(0)
+  }
+  let snap = ft.history[target_tick]
+  let clo = if lo < 0 { 0 } else { lo }
+  let chi = if hi >= ft.n { ft.n - 1 } else { hi }
+  return Option::Some(bit_prefix_sum(snap.tree, chi) - bit_prefix_sum(snap.tree, clo - 1))
+}
+
+/// Reversibly roll back `FenwickTree` to `target_tick`.
+pub fn fenwick_rollback(ft: FenwickTree, target_tick: Int) : Option<FenwickTree> {
+  if target_tick < 0 || target_tick > ft.tick {
+    return Option::None
+  }
+  let snap = ft.history[target_tick]
+  let kept = list_slice(ft.history, 0, target_tick + 1)
+  return Option::Some(FenwickTree {
+    n: ft.n,
+    tree: snap.tree,
+    values: snap.values,
+    tick: target_tick,
+    history: kept,
+  })
+}
+
+// ── 2. Lazy Segment Tree (Range Add/Assign + Sum/Min/Max/GCD) ──────────────
+
+pub struct SegNode {
+  sum: Int,
+  min_v: Int,
+  max_v: Int,
+  gcd_v: Int,
+  has_assign: Bool,
+  assign_val: Int,
+  lazy_add: Int,
+}
+
+pub struct LazySegTree {
+  n: Int,
+  nodes: List<SegNode>,
+}
+
+fn empty_seg_node() : SegNode {
+  return SegNode {
+    sum: 0,
+    min_v: 0,
+    max_v: 0,
+    gcd_v: 0,
+    has_assign: false,
+    assign_val: 0,
+    lazy_add: 0,
+  }
+}
+
+fn combine_seg(a: SegNode, b: SegNode) : SegNode {
+  return SegNode {
+    sum: a.sum + b.sum,
+    min_v: min_int(a.min_v, b.min_v),
+    max_v: max_int(a.max_v, b.max_v),
+    gcd_v: gcd(a.gcd_v, b.gcd_v),
+    has_assign: false,
+    assign_val: 0,
+    lazy_add: 0,
+  }
+}
+
+fn apply_assign_to_node(nd: SegNode, val: Int, len: Int) : SegNode {
+  return SegNode {
+    sum: val * len,
+    min_v: val,
+    max_v: val,
+    gcd_v: abs_int(val),
+    has_assign: true,
+    assign_val: val,
+    lazy_add: 0,
+  }
+}
+
+fn apply_add_to_node(nd: SegNode, delta: Int, len: Int) : SegNode {
+  let next_min = nd.min_v + delta
+  let next_max = nd.max_v + delta
+  let next_gcd = if next_min == next_max { abs_int(next_min) } else { nd.gcd_v }
+  return SegNode {
+    sum: nd.sum + (delta * len),
+    min_v: next_min,
+    max_v: next_max,
+    gcd_v: next_gcd,
+    has_assign: nd.has_assign,
+    assign_val: if nd.has_assign { nd.assign_val + delta } else { nd.assign_val },
+    lazy_add: if nd.has_assign { 0 } else { nd.lazy_add + delta },
+  }
+}
+
+fn push_down(nodes: List<SegNode>, idx: Int, l: Int, r: Int) : List<SegNode> {
+  if l == r {
+    return nodes
+  }
+  let nd = nodes[idx]
+  if !nd.has_assign && nd.lazy_add == 0 {
+    return nodes
+  }
+  let mid = l + ((r - l) / 2)
+  let left_len = mid - l + 1
+  let right_len = r - mid
+  let lc = idx * 2
+  let rc = (idx * 2) + 1
+  let cur_nodes = nodes
+
+  if nd.has_assign {
+    let cur_nodes = list_set(cur_nodes, lc, apply_assign_to_node(cur_nodes[lc], nd.assign_val, left_len))
+    let cur_nodes = list_set(cur_nodes, rc, apply_assign_to_node(cur_nodes[rc], nd.assign_val, right_len))
+  }
+  if nd.lazy_add != 0 {
+    let cur_nodes = list_set(cur_nodes, lc, apply_add_to_node(cur_nodes[lc], nd.lazy_add, left_len))
+    let cur_nodes = list_set(cur_nodes, rc, apply_add_to_node(cur_nodes[rc], nd.lazy_add, right_len))
+  }
+  let cleared = SegNode {
+    sum: nd.sum,
+    min_v: nd.min_v,
+    max_v: nd.max_v,
+    gcd_v: nd.gcd_v,
+    has_assign: false,
+    assign_val: 0,
+    lazy_add: 0,
+  }
+  return list_set(cur_nodes, idx, cleared)
+}
+
+fn seg_build(nodes: List<SegNode>, arr: List<Int>, idx: Int, l: Int, r: Int) : List<SegNode> {
+  if l == r {
+    let v = arr[l]
+    return list_set(nodes, idx, SegNode {
+      sum: v,
+      min_v: v,
+      max_v: v,
+      gcd_v: abs_int(v),
+      has_assign: false,
+      assign_val: 0,
+      lazy_add: 0,
+    })
+  }
+  let mid = l + ((r - l) / 2)
+  let nodes = seg_build(nodes, arr, idx * 2, l, mid)
+  let nodes = seg_build(nodes, arr, (idx * 2) + 1, mid + 1, r)
+  return list_set(nodes, idx, combine_seg(nodes[idx * 2], nodes[(idx * 2) + 1]))
+}
+
+/// Construct a `LazySegTree` over `arr`.
+pub fn segtree_new(arr: List<Int>) : LazySegTree {
+  let n = arr.len()
+  if n == 0 {
+    return LazySegTree { n: 0, nodes: [] }
+  }
+  let cap = (4 * n) + 4
+  let nodes : List<SegNode> = []
+  for i in 0..cap {
+    let nodes = list_push(nodes, empty_seg_node())
+  }
+  let built = seg_build(nodes, arr, 1, 0, n - 1)
+  return LazySegTree { n: n, nodes: built }
+}
+
+fn seg_update_add(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int, delta: Int) : List<SegNode> {
+  if ql > r || qr < l {
+    return nodes
+  }
+  if ql <= l && r <= qr {
+    let next_nd = apply_add_to_node(nodes[idx], delta, r - l + 1)
+    return list_set(nodes, idx, next_nd)
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let nodes = seg_update_add(nodes, idx * 2, l, mid, ql, qr, delta)
+  let nodes = seg_update_add(nodes, (idx * 2) + 1, mid + 1, r, ql, qr, delta)
+  return list_set(nodes, idx, combine_seg(nodes[idx * 2], nodes[(idx * 2) + 1]))
+}
+
+fn seg_update_assign(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int, val: Int) : List<SegNode> {
+  if ql > r || qr < l {
+    return nodes
+  }
+  if ql <= l && r <= qr {
+    let next_nd = apply_assign_to_node(nodes[idx], val, r - l + 1)
+    return list_set(nodes, idx, next_nd)
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let nodes = seg_update_assign(nodes, idx * 2, l, mid, ql, qr, val)
+  let nodes = seg_update_assign(nodes, (idx * 2) + 1, mid + 1, r, ql, qr, val)
+  return list_set(nodes, idx, combine_seg(nodes[idx * 2], nodes[(idx * 2) + 1]))
+}
+
+/// Add `delta` to all elements in `[lo, hi]`.
+pub fn segtree_range_add(st: LazySegTree, lo: Int, hi: Int, delta: Int) : LazySegTree {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return st
+  }
+  let clo = max_int(0, lo)
+  let chi = min_int(st.n - 1, hi)
+  return LazySegTree {
+    n: st.n,
+    nodes: seg_update_add(st.nodes, 1, 0, st.n - 1, clo, chi, delta),
+  }
+}
+
+/// Assign `val` to all elements in `[lo, hi]`.
+pub fn segtree_range_assign(st: LazySegTree, lo: Int, hi: Int, val: Int) : LazySegTree {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return st
+  }
+  let clo = max_int(0, lo)
+  let chi = min_int(st.n - 1, hi)
+  return LazySegTree {
+    n: st.n,
+    nodes: seg_update_assign(st.nodes, 1, 0, st.n - 1, clo, chi, val),
+  }
+}
+
+fn seg_q_sum(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int) : (List<SegNode>, Int) {
+  if ql > r || qr < l {
+    return (nodes, 0)
+  }
+  if ql <= l && r <= qr {
+    return (nodes, nodes[idx].sum)
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let rl = seg_q_sum(nodes, idx * 2, l, mid, ql, qr)
+  let rr = seg_q_sum(rl[0], (idx * 2) + 1, mid + 1, r, ql, qr)
+  return (rr[0], rl[1] + rr[1])
+}
+
+fn seg_q_min(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int) : (List<SegNode>, Option<Int>) {
+  if ql > r || qr < l {
+    return (nodes, Option::None)
+  }
+  if ql <= l && r <= qr {
+    return (nodes, Option::Some(nodes[idx].min_v))
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let rl = seg_q_min(nodes, idx * 2, l, mid, ql, qr)
+  let rr = seg_q_min(rl[0], (idx * 2) + 1, mid + 1, r, ql, qr)
+  let res = match rl[1] {
+    Option::None => rr[1],
+    Option::Some(lv) => match rr[1] {
+      Option::None => Option::Some(lv),
+      Option::Some(rv) => Option::Some(min_int(lv, rv)),
+    },
+  }
+  return (rr[0], res)
+}
+
+fn seg_q_max(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int) : (List<SegNode>, Option<Int>) {
+  if ql > r || qr < l {
+    return (nodes, Option::None)
+  }
+  if ql <= l && r <= qr {
+    return (nodes, Option::Some(nodes[idx].max_v))
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let rl = seg_q_max(nodes, idx * 2, l, mid, ql, qr)
+  let rr = seg_q_max(rl[0], (idx * 2) + 1, mid + 1, r, ql, qr)
+  let res = match rl[1] {
+    Option::None => rr[1],
+    Option::Some(lv) => match rr[1] {
+      Option::None => Option::Some(lv),
+      Option::Some(rv) => Option::Some(max_int(lv, rv)),
+    },
+  }
+  return (rr[0], res)
+}
+
+fn seg_q_gcd(nodes: List<SegNode>, idx: Int, l: Int, r: Int, ql: Int, qr: Int) : (List<SegNode>, Int) {
+  if ql > r || qr < l {
+    return (nodes, 0)
+  }
+  let nd = nodes[idx]
+  if ql <= l && r <= qr {
+    if l == r || nd.min_v == nd.max_v {
+      return (nodes, abs_int(nd.min_v))
+    }
+    if nd.lazy_add == 0 && !nd.has_assign {
+      return (nodes, nd.gcd_v)
+    }
+  }
+  let nodes = push_down(nodes, idx, l, r)
+  let mid = l + ((r - l) / 2)
+  let rl = seg_q_gcd(nodes, idx * 2, l, mid, ql, qr)
+  let rr = seg_q_gcd(rl[0], (idx * 2) + 1, mid + 1, r, ql, qr)
+  return (rr[0], gcd(rl[1], rr[1]))
+}
+
+/// Query exact range sum on `[lo, hi]`.
+pub fn segtree_query_sum(st: LazySegTree, lo: Int, hi: Int) : Int {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return 0
+  }
+  let res = seg_q_sum(st.nodes, 1, 0, st.n - 1, max_int(0, lo), min_int(st.n - 1, hi))
+  return res[1]
+}
+
+/// Query exact range minimum on `[lo, hi]`.
+pub fn segtree_query_min(st: LazySegTree, lo: Int, hi: Int) : Option<Int> {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return Option::None
+  }
+  let res = seg_q_min(st.nodes, 1, 0, st.n - 1, max_int(0, lo), min_int(st.n - 1, hi))
+  return res[1]
+}
+
+/// Query exact range maximum on `[lo, hi]`.
+pub fn segtree_query_max(st: LazySegTree, lo: Int, hi: Int) : Option<Int> {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return Option::None
+  }
+  let res = seg_q_max(st.nodes, 1, 0, st.n - 1, max_int(0, lo), min_int(st.n - 1, hi))
+  return res[1]
+}
+
+/// Query exact range GCD on `[lo, hi]`.
+pub fn segtree_query_gcd(st: LazySegTree, lo: Int, hi: Int) : Int {
+  if st.n == 0 || hi < lo || hi < 0 || lo >= st.n {
+    return 0
+  }
+  let res = seg_q_gcd(st.nodes, 1, 0, st.n - 1, max_int(0, lo), min_int(st.n - 1, hi))
+  return res[1]
+}
+
+// ── 3. Persistent Path-Copied Segment Tree ─────────────────────────────────
+
+pub struct PSegNode {
+  left: Int,
+  right: Int,
+  sum: Int,
+  min_v: Int,
+  max_v: Int,
+  gcd_v: Int,
+}
+
+pub struct PersistentSegTree {
+  n: Int,
+  nodes: List<PSegNode>,
+  roots: List<Int>,
+}
+
+fn pseg_build(nodes: List<PSegNode>, arr: List<Int>, l: Int, r: Int) : (List<PSegNode>, Int) {
+  if l == r {
+    let v = arr[l]
+    let id = nodes.len()
+    let nd = PSegNode {
+      left: -1,
+      right: -1,
+      sum: v,
+      min_v: v,
+      max_v: v,
+      gcd_v: abs_int(v),
+    }
+    return (list_push(nodes, nd), id)
+  }
+  let mid = l + ((r - l) / 2)
+  let rl = pseg_build(nodes, arr, l, mid)
+  let rr = pseg_build(rl[0], arr, mid + 1, r)
+  let cur_nodes = rr[0]
+  let ln = cur_nodes[rl[1]]
+  let rn = cur_nodes[rr[1]]
+  let id = cur_nodes.len()
+  let nd = PSegNode {
+    left: rl[1],
+    right: rr[1],
+    sum: ln.sum + rn.sum,
+    min_v: min_int(ln.min_v, rn.min_v),
+    max_v: max_int(ln.max_v, rn.max_v),
+    gcd_v: gcd(ln.gcd_v, rn.gcd_v),
+  }
+  return (list_push(cur_nodes, nd), id)
+}
+
+/// Construct a `PersistentSegTree` from `arr` at tick `0`.
+pub fn pseg_new(arr: List<Int>) : PersistentSegTree {
+  let n = arr.len()
+  if n == 0 {
+    return PersistentSegTree { n: 0, nodes: [], roots: [-1] }
+  }
+  let res = pseg_build([], arr, 0, n - 1)
+  return PersistentSegTree { n: n, nodes: res[0], roots: [res[1]] }
+}
+
+fn pseg_set_node(nodes: List<PSegNode>, node_id: Int, l: Int, r: Int, pos: Int, val: Int) : (List<PSegNode>, Int) {
+  if l == r {
+    let id = nodes.len()
+    let nd = PSegNode {
+      left: -1,
+      right: -1,
+      sum: val,
+      min_v: val,
+      max_v: val,
+      gcd_v: abs_int(val),
+    }
+    return (list_push(nodes, nd), id)
+  }
+  let cur = nodes[node_id]
+  let mid = l + ((r - l) / 2)
+  let next_left = cur.left
+  let next_right = cur.right
+  let cur_nodes = nodes
+  if pos <= mid {
+    let res = pseg_set_node(cur_nodes, cur.left, l, mid, pos, val)
+    let cur_nodes = res[0]
+    let next_left = res[1]
+  } else {
+    let res = pseg_set_node(cur_nodes, cur.right, mid + 1, r, pos, val)
+    let cur_nodes = res[0]
+    let next_right = res[1]
+  }
+  let ln = cur_nodes[next_left]
+  let rn = cur_nodes[next_right]
+  let id = cur_nodes.len()
+  let nd = PSegNode {
+    left: next_left,
+    right: next_right,
+    sum: ln.sum + rn.sum,
+    min_v: min_int(ln.min_v, rn.min_v),
+    max_v: max_int(ln.max_v, rn.max_v),
+    gcd_v: gcd(ln.gcd_v, rn.gcd_v),
+  }
+  return (list_push(cur_nodes, nd), id)
+}
+
+/// Path-copy update `index -> val`, creating a new historical root tick.
+pub fn pseg_update(pst: PersistentSegTree, index: Int, val: Int) : Option<PersistentSegTree> {
+  if pst.n == 0 || index < 0 || index >= pst.n {
+    return Option::None
+  }
+  let latest_root = pst.roots[pst.roots.len() - 1]
+  let res = pseg_set_node(pst.nodes, latest_root, 0, pst.n - 1, index, val)
+  return Option::Some(PersistentSegTree {
+    n: pst.n,
+    nodes: res[0],
+    roots: list_push(pst.roots, res[1]),
+  })
+}
+
+fn pseg_q_sum(nodes: List<PSegNode>, node_id: Int, l: Int, r: Int, ql: Int, qr: Int) : Int {
+  if node_id < 0 || ql > r || qr < l {
+    return 0
+  }
+  if ql <= l && r <= qr {
+    return nodes[node_id].sum
+  }
+  let mid = l + ((r - l) / 2)
+  let nd = nodes[node_id]
+  return pseg_q_sum(nodes, nd.left, l, mid, ql, qr) + pseg_q_sum(nodes, nd.right, mid + 1, r, ql, qr)
+}
+
+fn pseg_q_min(nodes: List<PSegNode>, node_id: Int, l: Int, r: Int, ql: Int, qr: Int) : Option<Int> {
+  if node_id < 0 || ql > r || qr < l {
+    return Option::None
+  }
+  if ql <= l && r <= qr {
+    return Option::Some(nodes[node_id].min_v)
+  }
+  let mid = l + ((r - l) / 2)
+  let nd = nodes[node_id]
+  let lv = pseg_q_min(nodes, nd.left, l, mid, ql, qr)
+  let rv = pseg_q_min(nodes, nd.right, mid + 1, r, ql, qr)
+  return match lv {
+    Option::None => rv,
+    Option::Some(a) => match rv {
+      Option::None => Option::Some(a),
+      Option::Some(b) => Option::Some(min_int(a, b)),
+    },
+  }
+}
+
+fn pseg_q_gcd(nodes: List<PSegNode>, node_id: Int, l: Int, r: Int, ql: Int, qr: Int) : Int {
+  if node_id < 0 || ql > r || qr < l {
+    return 0
+  }
+  if ql <= l && r <= qr {
+    return nodes[node_id].gcd_v
+  }
+  let mid = l + ((r - l) / 2)
+  let nd = nodes[node_id]
+  return gcd(pseg_q_gcd(nodes, nd.left, l, mid, ql, qr), pseg_q_gcd(nodes, nd.right, mid + 1, r, ql, qr))
+}
+
+/// Query historical range sum `[lo, hi]` at `tick`.
+pub fn pseg_query_sum_at(pst: PersistentSegTree, lo: Int, hi: Int, tick: Int) : Option<Int> {
+  if tick < 0 || tick >= pst.roots.len() {
+    return Option::None
+  }
+  if pst.n == 0 || hi < lo || hi < 0 || lo >= pst.n {
+    return Option::Some(0)
+  }
+  return Option::Some(pseg_q_sum(pst.nodes, pst.roots[tick], 0, pst.n - 1, max_int(0, lo), min_int(pst.n - 1, hi)))
+}
+
+/// Query historical range min `[lo, hi]` at `tick`.
+pub fn pseg_query_min_at(pst: PersistentSegTree, lo: Int, hi: Int, tick: Int) : Option<Int> {
+  if tick < 0 || tick >= pst.roots.len() {
+    return Option::None
+  }
+  if pst.n == 0 || hi < lo || hi < 0 || lo >= pst.n {
+    return Option::None
+  }
+  return pseg_q_min(pst.nodes, pst.roots[tick], 0, pst.n - 1, max_int(0, lo), min_int(pst.n - 1, hi))
+}
+
+/// Query historical range GCD `[lo, hi]` at `tick`.
+pub fn pseg_query_gcd_at(pst: PersistentSegTree, lo: Int, hi: Int, tick: Int) : Option<Int> {
+  if tick < 0 || tick >= pst.roots.len() {
+    return Option::None
+  }
+  if pst.n == 0 || hi < lo || hi < 0 || lo >= pst.n {
+    return Option::Some(0)
+  }
+  return Option::Some(pseg_q_gcd(pst.nodes, pst.roots[tick], 0, pst.n - 1, max_int(0, lo), min_int(pst.n - 1, hi)))
+}
+
+/// Reversibly roll back `PersistentSegTree` to `target_tick`.
+pub fn pseg_rollback(pst: PersistentSegTree, target_tick: Int) : Option<PersistentSegTree> {
+  if target_tick < 0 || target_tick >= pst.roots.len() {
+    return Option::None
+  }
+  return Option::Some(PersistentSegTree {
+    n: pst.n,
+    nodes: pst.nodes,
+    roots: list_slice(pst.roots, 0, target_tick + 1),
+  })
+}

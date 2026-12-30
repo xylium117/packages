@@ -1,0 +1,107 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/deadline-rules`.
+
+use std::time
+use std::temporal
+use src::lib
+
+branch adversarial_hard_deadline_miss(finish: Int) {
+  commit ~> CompletionTick(t + 1) = finish
+  revert ~> CompletionTick(t + 1) = CompletionTick(t)
+}
+
+branch adversarial_edf_overload(util_bps: Int) {
+  commit ~> TotalUtilizationBps(t + 1) = util_bps
+  revert ~> TotalUtilizationBps(t + 1) = TotalUtilizationBps(t)
+}
+
+branch adversarial_wcet_overrun(exec: Int) {
+  commit ~> ObservedExecTicks(t + 1) = exec
+  revert ~> ObservedExecTicks(t + 1) = ObservedExecTicks(t)
+}
+
+test pruned_deadline_violations {
+  adversarial_hard_deadline_miss(25)
+  assert CompletionTick(1) == 10
+
+  adversarial_edf_overload(11000)
+  assert TotalUtilizationBps(2) == 7500
+
+  adversarial_wcet_overrun(12)
+  assert ObservedExecTicks(3) == 5
+}
+
+test counterexamples_schedulability_failures {
+  let overload = [
+    PeriodicTask {
+      task_id: 1,
+      wcet_ticks: 6,
+      period_ticks: 10,
+      relative_deadline_ticks: 10,
+      deadline_class: DeadlineClass::Hard,
+    },
+    PeriodicTask {
+      task_id: 2,
+      wcet_ticks: 5,
+      period_ticks: 10,
+      relative_deadline_ticks: 10,
+      deadline_class: DeadlineClass::Hard,
+    },
+  ]
+  assert !edf_utilization_schedulable(overload)
+  assert !rms_utilization_schedulable(overload)
+
+  let rms_above_bound = [
+    PeriodicTask {
+      task_id: 1,
+      wcet_ticks: 9,
+      period_ticks: 20,
+      relative_deadline_ticks: 20,
+      deadline_class: DeadlineClass::Hard,
+    },
+    PeriodicTask {
+      task_id: 2,
+      wcet_ticks: 9,
+      period_ticks: 20,
+      relative_deadline_ticks: 20,
+      deadline_class: DeadlineClass::Hard,
+    },
+  ]
+  assert edf_utilization_schedulable(rms_above_bound)
+  assert !rms_utilization_schedulable(rms_above_bound)
+}
+
+test counterexamples_jobs_jitter_wcet_pip_failures {
+  let missed_firm = JobExecution {
+    release_tick: 0,
+    start_tick: 2,
+    finish_tick: 11,
+    abs_deadline: 10,
+    grace_ticks: 5,
+    deadline_class: DeadlineClass::Firm,
+  }
+  assert !job_deadline_valid(missed_firm)
+
+  let exceeded_grace = JobExecution {
+    release_tick: 0,
+    start_tick: 2,
+    finish_tick: 16,
+    abs_deadline: 10,
+    grace_ticks: 5,
+    deadline_class: DeadlineClass::Soft,
+  }
+  assert !job_deadline_valid(exceeded_grace)
+
+  assert !wcet_with_margin_valid(12, 10, 1500)
+  assert !jitter_envelope_valid(JitterSample {
+    nominal_period: 20,
+    actual_deltas: [20, 24],
+    max_jitter: 3,
+  })
+  assert !priority_inheritance_valid(PipLockRecord {
+    waiter_priority: 8,
+    holder_effective_priority: 4,
+    holder_base_priority: 2,
+    blocking_ticks: 2,
+    max_blocking_ticks: 5,
+  })
+}

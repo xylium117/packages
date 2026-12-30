@@ -1,0 +1,253 @@
+/// `@veyll/interest-laws` — Formal Day-Count, Compounding & Amortization Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`
+/// and `std::time`.
+
+use std::decimal
+use std::time
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum DayCountConvention {
+  ACT_360,
+  ACT_365,
+  Thirty_360,
+  ACT_ACT,
+}
+
+pub struct DateYMD {
+  year: Int,
+  month: Int,
+  day: Int,
+}
+
+pub struct RateCapSpec {
+  min_negative_bps: Int,
+  max_usury_bps: Int,
+}
+
+pub struct AmortizationRow {
+  period_index: Int,
+  beginning_balance: Decimal,
+  scheduled_payment: Decimal,
+  interest_component: Decimal,
+  principal_component: Decimal,
+  ending_balance: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state PrincipalBalance(t) : Int = 100000
+state NominalRateBps(t) : Int = 500
+state MinNegativeRateBps(t) : Int = -100
+state MaxUsuryRateBps(t) : Int = 3600
+state CompoundBalance(t) : Int = 105127
+state SimpleBalance(t) : Int = 105000
+state RemainingPrincipal(t) : Int = 100000
+state OriginalPrincipal(t) : Int = 100000
+state ScheduledPayment(t) : Int = 2000
+state AccruedInterest(t) : Int = 417
+state MaxPeriodAccrual(t) : Int = 3000
+state YearFractionBps(t) : Int = 833
+state AccrualDays(t) : Int = 30
+state CumulativePrincipalPaid(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Principal balance must remain non-negative.
+constraint NonNegativePrincipal {
+  forall t: PrincipalBalance(t) >= 0
+}
+
+/// Nominal interest rate cannot fall below the contractual negative-rate floor.
+constraint RateFloorRespected {
+  forall t: NominalRateBps(t) >= MinNegativeRateBps(t)
+}
+
+/// Nominal interest rate cannot exceed the statutory usury ceiling.
+constraint RateCeilingRespected {
+  forall t: NominalRateBps(t) <= MaxUsuryRateBps(t)
+}
+
+/// Compounded balance must be at least simple-interest balance for non-negative rates.
+constraint CompoundingMonotonic {
+  forall t: CompoundBalance(t) >= SimpleBalance(t)
+}
+
+/// Remaining principal in an amortization schedule cannot exceed original principal.
+constraint AmortizationBalanceNonIncreasing {
+  forall t: RemainingPrincipal(t) <= OriginalPrincipal(t)
+}
+
+/// Scheduled payment must cover accrued interest to prevent negative amortization.
+constraint PaymentCoversInterest {
+  forall t: ScheduledPayment(t) >= AccruedInterest(t)
+}
+
+/// Accrued interest cannot exceed the period's maximum contractual accrual.
+constraint AccrualBoundedByPeriod {
+  forall t: AccruedInterest(t) <= MaxPeriodAccrual(t)
+}
+
+/// Day-count year fraction for a single sub-annual period lies in [0, 1].
+constraint DayCountFractionBounded {
+  forall t: YearFractionBps(t) >= 0 && YearFractionBps(t) <= 10000
+}
+
+/// Accrual day count must be non-negative.
+constraint ZeroPeriodZeroAccrual {
+  forall t: AccrualDays(t) >= 0
+}
+
+/// Amortization schedule conserves principal: cumulative principal paid + remaining == original.
+constraint ScheduleConservesPrincipal {
+  forall t: CumulativePrincipalPaid(t) + RemainingPrincipal(t) == OriginalPrincipal(t)
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+fn is_leap_year(y: Int) : Bool {
+  return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: Int, m: Int) : Int {
+  if m == 2 {
+    if is_leap_year(y) {
+      return 29
+    } else {
+      return 28
+    }
+  }
+  if m == 4 || m == 6 || m == 9 || m == 11 {
+    return 30
+  }
+  return 31
+}
+
+/// Convert `DateYMD` to a sequential day count (proleptic Gregorian) for exact ACT day differences.
+pub fn date_to_serial(d: DateYMD) : Int {
+  let total = 0
+  for yr in 1970..d.year {
+    let add_d = if is_leap_year(yr) { 366 } else { 365 }
+    let total = total + add_d
+  }
+  for mo in 1..d.month {
+    let total = total + days_in_month(d.year, mo)
+  }
+  return total + d.day
+}
+
+fn thirty_360_days(start: DateYMD, end: DateYMD) : Int {
+  let d1 = if start.day == 31 { 30 } else { start.day }
+  let d2 = if end.day == 31 && d1 == 30 { 30 } else { end.day }
+  return 360 * (end.year - start.year) + 30 * (end.month - start.month) + (d2 - d1)
+}
+
+/// Compute `(numerator_days, denominator_basis)` for the specified `DayCountConvention`.
+pub fn day_count_pair(conv: DayCountConvention, start: DateYMD, end: DateYMD) : List<Int> {
+  if end.year < start.year || (end.year == start.year && end.month < start.month) || (end.year == start.year && end.month == start.month && end.day < start.day) {
+    return [0, 365]
+  }
+  return match conv {
+    DayCountConvention::ACT_360 => [date_to_serial(end) - date_to_serial(start), 360],
+    DayCountConvention::ACT_365 => [date_to_serial(end) - date_to_serial(start), 365],
+    DayCountConvention::ACT_ACT => [
+    date_to_serial(end) - date_to_serial(start),
+    if is_leap_year(start.year) { 366 } else { 365 },
+    ],
+    DayCountConvention::Thirty_360 => [thirty_360_days(start, end), 360],
+  }
+}
+
+/// Compute simple interest accrual `principal * (rate_bps / 10000) * (days / basis)`.
+pub fn simple_interest_accrual(
+principal: Decimal,
+rate_bps: Int,
+conv: DayCountConvention,
+start: DateYMD,
+end: DateYMD
+) : Option<Decimal> {
+  if dec_is_negative(principal) {
+    return Option::None
+  }
+  let pair = day_count_pair(conv, start, end)
+  let days = pair[0]
+  let basis = pair[1]
+  if days < 0 || basis <= 0 {
+    return Option::None
+  }
+  let annual = match dec_percent_bps(principal, rate_bps, RoundingMode::HalfEven) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let num = dec_mul(annual, decimal_from_int(days))
+  return dec_checked_div(num, decimal_from_int(basis), principal.scale, RoundingMode::HalfEven)
+}
+
+/// Verify interest rate respects negative-rate floor and usury ceiling.
+pub fn rate_within_bounds(rate_bps: Int, spec: RateCapSpec) : Bool {
+  if spec.min_negative_bps > spec.max_usury_bps {
+    return false
+  }
+  return rate_bps >= spec.min_negative_bps && rate_bps <= spec.max_usury_bps
+}
+
+/// Verify compounding monotonicity: compounded balance >= simple interest balance for rate_bps >= 0.
+pub fn compounding_monotonic(principal: Decimal, rate_bps: Int, periods: Int) : Bool {
+  if dec_is_negative(principal) || rate_bps < 0 || periods < 0 {
+    return false
+  }
+  let compounded = dec_compound_bps(principal, rate_bps, periods)
+  let simple_rate = rate_bps * periods
+  let simple_interest = match dec_percent_bps(principal, simple_rate, RoundingMode::HalfEven) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let simple_total = dec_add(principal, simple_interest)
+  return dec_ge(compounded, simple_total)
+}
+
+/// Verify an entire amortization schedule:
+/// - contiguous period indices starting at 1
+/// - each row: scheduled_payment == interest + principal, ending == beginning - principal
+/// - non-negative balances, no negative amortization, and exact principal conservation.
+pub fn amortization_schedule_valid(
+original_principal: Decimal,
+rows: List<AmortizationRow>
+) : Bool {
+  let n = rows.len()
+  if n == 0 || !dec_is_positive(original_principal) {
+    return false
+  }
+  let expected_begin = original_principal
+  let cum_principal = decimal_zero()
+  for i in 0..n {
+    let r = rows[i]
+    if r.period_index != i + 1 {
+      return false
+    }
+    if dec_is_negative(r.beginning_balance) || dec_is_negative(r.ending_balance) {
+      return false
+    }
+    if dec_is_negative(r.interest_component) || dec_is_negative(r.principal_component) {
+      return false
+    }
+    if !dec_eq(r.beginning_balance, expected_begin) {
+      return false
+    }
+    if !dec_eq(r.scheduled_payment, dec_add(r.interest_component, r.principal_component)) {
+      return false
+    }
+    if !dec_eq(r.ending_balance, dec_sub(r.beginning_balance, r.principal_component)) {
+      return false
+    }
+    let expected_begin = r.ending_balance
+    let cum_principal = dec_add(cum_principal, r.principal_component)
+  }
+  return dec_eq(dec_add(cum_principal, expected_begin), original_principal)
+}
+
+/// Verify logical accrual window using `std::time::TimeRange` and `Duration`.
+pub fn accrual_window_valid(window: TimeRange, elapsed: Duration) : Bool {
+  return time_range_len(window) > 0 && elapsed.ticks <= time_range_len(window)
+}

@@ -1,0 +1,39 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/voting-tally`.
+
+use src::lib
+
+fn check_adversarial_ballots() : Bool {
+  let e0 = election_new("sec-vote", ["A", "B"], 16)
+  let b1 = cast_ballot(e0, "b1", "voter-1", ["A"], [4], 10)
+  if b1.is_none() { return false }
+  let e1 = match b1 { Option::Some(l) => l, Option::None => e0 }
+
+  let dup_voter = cast_ballot(e1, "b2", "voter-1", ["B"], [2], 11)
+  let over_budget = cast_ballot(e1, "b3", "voter-2", ["A", "B"], [4, 1], 12)
+  let unknown_cand = cast_ballot(e1, "b4", "voter-3", ["Z"], [], 13)
+  let dup_choice = cast_ballot(e1, "b5", "voter-4", ["A", "A"], [], 14)
+
+  let sealed = seal_election(e1)
+  let after_seal = cast_ballot(sealed, "b6", "voter-5", ["B"], [], 15)
+
+  return dup_voter.is_none() &&
+    over_budget.is_none() &&
+    unknown_cand.is_none() &&
+    dup_choice.is_none() &&
+    after_seal.is_none() &&
+    verify_recount_audit(sealed)
+}
+
+test pruned_duplicate_ballot_violation {
+  cast_ballot_branch(0)
+  assert BallotsCast(1) == 1
+  assert UniqueVoters(1) == 1
+
+  cast_ballot_branch(1)
+  assert BallotsCast(2) == 1
+  assert DuplicateBallots(2) == 0
+}
+
+test adversarial_double_vote_and_quadratic_overspend {
+  assert check_adversarial_ballots()
+}

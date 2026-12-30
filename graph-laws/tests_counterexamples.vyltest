@@ -1,0 +1,107 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/graph-laws`.
+
+use std::graph
+use src::lib
+
+branch adversarial_introduce_cycle() {
+  commit ~> CycleCount(t + 1) = CycleCount(t) + 1
+  revert ~> CycleCount(t + 1) = CycleCount(t)
+}
+
+branch adversarial_k5_nonplanar_edge() {
+  commit ~> PlanarVertices(t + 1) = 5
+  commit ~> PlanarEdges(t + 1) = 10
+  revert ~> PlanarVertices(t + 1) = PlanarVertices(t)
+  revert ~> PlanarEdges(t + 1) = PlanarEdges(t)
+}
+
+branch adversarial_same_partition_edge() {
+  commit ~> SamePartitionEdges(t + 1) = SamePartitionEdges(t) + 1
+  revert ~> SamePartitionEdges(t + 1) = SamePartitionEdges(t)
+}
+
+test pruned_cycle_nonplanar_and_odd_cycle_branches {
+  adversarial_introduce_cycle()
+  assert CycleCount(1) == 0
+  adversarial_k5_nonplanar_edge()
+  assert PlanarEdges(2) == 6
+  adversarial_same_partition_edge()
+  assert SamePartitionEdges(3) == 0
+}
+
+test counterexamples_cycles_and_self_loops {
+  let cyc = graph_new()
+  let cyc = graph_add_edge(cyc, "a", "b")
+  let cyc = graph_add_edge(cyc, "b", "c")
+  let cyc = graph_add_edge(cyc, "c", "a")
+  assert !is_dag(cyc)
+  assert !dag_topo_stable(cyc)
+
+  let self_loop = graph_new()
+  let self_loop = graph_add_edge(self_loop, "x", "x")
+  assert !is_dag(self_loop)
+
+  let dag = graph_new()
+  let dag = graph_add_edge(dag, "a", "b")
+  let dag = graph_add_edge(dag, "b", "c")
+  assert !topo_order_valid(dag, ["a", "c", "b"])
+  assert !topo_order_valid(dag, ["a", "b"])
+}
+
+test counterexamples_nonplanar_bipartite_and_connectivity {
+  let k5 = PlanarGraphMetrics {
+    vertices: 5,
+    edges: 10,
+    faces: 7,
+    components: 1,
+    is_simple: true,
+    is_triangle_free: false,
+  }
+  assert !planar_metrics_valid(k5)
+
+  let k33 = PlanarGraphMetrics {
+    vertices: 6,
+    edges: 9,
+    faces: 5,
+    components: 1,
+    is_simple: true,
+    is_triangle_free: true,
+  }
+  assert !planar_metrics_valid(k33)
+
+  let bad_euler = PlanarGraphMetrics {
+    vertices: 4,
+    edges: 5,
+    faces: 4,
+    components: 1,
+    is_simple: true,
+    is_triangle_free: false,
+  }
+  assert !planar_metrics_valid(bad_euler)
+
+  let odd_cyc = [
+    ColoredEdge { u: "a", v: "b", color_u: PartitionColor::Left, color_v: PartitionColor::Right },
+    ColoredEdge { u: "b", v: "c", color_u: PartitionColor::Right, color_v: PartitionColor::Left },
+    ColoredEdge { u: "c", v: "a", color_u: PartitionColor::Left, color_v: PartitionColor::Left },
+  ]
+  assert !bipartite_coloring_valid(odd_cyc)
+
+  let bridge_g = graph_new()
+  let bridge_g = graph_add_edge(bridge_g, "entry", "cut")
+  let bridge_g = graph_add_edge(bridge_g, "cut", "leaf")
+  assert !is_2_connected_from_root(bridge_g, "entry")
+}
+
+test counterexamples_degree_bounds {
+  let star = graph_new()
+  let star = graph_add_edge(star, "hub", "n1")
+  let star = graph_add_edge(star, "hub", "n2")
+  let star = graph_add_edge(star, "hub", "n3")
+  let tight = DegreeSpec {
+    min_in_degree: 0,
+    max_in_degree: 2,
+    min_out_degree: 0,
+    max_out_degree: 2,
+  }
+  assert !degrees_within_bounds(star, tight)
+}

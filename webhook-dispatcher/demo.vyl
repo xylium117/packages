@@ -1,0 +1,41 @@
+/// End-to-end demonstration of `@veyll/webhook-dispatcher`.
+
+use src::lib
+
+fn run_webhook_demo() : Bool {
+  let disp = dispatcher_new()
+  let cfg = EndpointConfig {
+    endpoint_id: "ep-billing",
+    url: "https://hooks.example.com/billing",
+    secret: "whsec_live_12345",
+    failure_threshold: 2,
+    cooldown_ticks: 10,
+    max_attempts: 3,
+    base_backoff_ticks: 2,
+    max_payload_bytes: 4096,
+  }
+  let disp = register_endpoint(disp, cfg)
+
+  let eq1 = enqueue_event(disp, "ep-billing", "invoice.paid", "{\"id\":1}", 1)
+  let disp = eq1[0]
+  let s1_opt = eq1[1]
+  let eq2 = enqueue_event(disp, "ep-billing", "invoice.finalized", "{\"id\":2}", 2)
+  let disp = eq2[0]
+  let s2_opt = eq2[1]
+  if s1_opt.is_none() || s2_opt.is_none() { return false }
+
+  let ready = poll_ready_deliveries(disp, 5, 10)
+  if ready.len() != 1 { return false }
+
+  let s1 = match s1_opt { Option::Some(v) => v, Option::None => 0 }
+  let disp = record_delivery_attempt(disp, s1, 200, 5)
+  let ready2 = poll_ready_deliveries(disp, 5, 10)
+  if ready2.len() != 1 { return false }
+
+  let feed = build_replay_feed(disp, "ep-billing", 0)
+  return feed.len() == 2 && dispatcher_invariants_hold(disp)
+}
+
+test demo_webhook_dispatcher {
+  assert run_webhook_demo()
+}

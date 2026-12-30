@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/robotics-bounds"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Joint position/velocity/acceleration/jerk limits, torque envelopes, workspace collision-clearance margins, singularity avoidance, and e-stop laws."
+license = "MIT OR Apache-2.0"
+keywords = ["robotics", "kinematics", "jacobian", "singularity", "e-stop", "torque", "safety"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+JointPosWithinLimits = "forall t: JointPosMrad(t) >= JointMinMrad(t) && JointPosMrad(t) <= JointMaxMrad(t)"
+JointVelBounded = "forall t: JointSpeedMradS(t) <= JointMaxSpeedMradS(t)"
+JointAccelBounded = "forall t: JointAccelMradS2(t) <= JointMaxAccelMradS2(t)"
+JointJerkBounded = "forall t: JointJerkMradS3(t) <= JointMaxJerkMradS3(t)"
+TorqueEnvelopeRespected = "forall t: JointTorqueMnm(t) <= JointMaxTorqueMnm(t)"
+WorkspaceClearanceSafe = "forall t: ObstacleClearanceMm(t) >= MinClearanceMm(t)"
+SingularityMarginSafe = "forall t: ManipulabilityDetScaled(t) >= MinManipulabilityScaled(t)"
+EStopZeroVelocity = "forall t: EStopEngaged(t) == 0 || JointSpeedMradS(t) == 0"
+EStopZeroTorque = "forall t: EStopEngaged(t) == 0 || JointTorqueMnm(t) == 0"
+StoppingDistanceSafe = "forall t: BrakingDistanceMm(t) <= ObstacleClearanceMm(t)"

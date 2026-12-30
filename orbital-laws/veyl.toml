@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/orbital-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Kepler area law, vis-viva energy bounds, escape-velocity thresholds, safe periapsis/atmospheric corridors, and delta-v budget invariants."
+license = "MIT OR Apache-2.0"
+keywords = ["orbital", "kepler", "vis-viva", "astrophysics", "aerospace", "delta-v", "escape-velocity"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+ArealVelocityConserved = "forall t: SpecificAngMom(t) == InitialAngMom(t)"
+BoundOrbitNegativeEnergy = "forall t: SpecificEnergyJkg(t) < 0"
+EscapeThresholdCheck = "forall t: EscapeSpeedMps(t) > CircularSpeedMps(t)"
+PeriapsisAboveAtmosphere = "forall t: PeriapsisAltKm(t) >= MinSafeAltKm(t)"
+EccentricityBound = "forall t: EccentricityBps(t) >= 0"
+EllipseEccentricitySubUnity = "forall t: EccentricityBps(t) < 10000"
+DeltaVBudgetRespected = "forall t: DeltaVUsedMps(t) <= DeltaVBudgetMps(t)"
+PropellantMassPositive = "forall t: PropellantMassKg(t) >= 0"
+VisVivaResidualZero = "forall t: VisVivaErrorM2s2(t) <= VisVivaTolM2s2(t)"
+SemiMajorAxisPositive = "forall t: SemiMajorAxisKm(t) > 0"

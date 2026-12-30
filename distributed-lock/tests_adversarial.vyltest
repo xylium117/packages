@@ -1,0 +1,34 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/distributed-lock`.
+
+use src::lib
+
+test pruned_mutual_exclusion_or_deadlock_violation {
+  // 2 holders in critical section violates MutualExclusion -> pruned
+  acquire_mutex_branch(2, 1)
+  assert HoldersInCritical(1) == 0
+
+  // Decreasing fencing token violates FencingMonotonic -> pruned
+  acquire_mutex_branch(1, 5)
+  acquire_mutex_branch(1, 3)
+  assert FencingToken(2) == 5
+
+  // WaitGraphCycles > 0 violates DeadlockFreedom -> pruned
+  record_wait_graph(1)
+  assert WaitGraphCycles(3) == 0
+
+  // SemaphoreUsed > SemaphoreCapacity violates SemaphoreBounded -> pruned
+  acquire_sem_branch(5, 4, 6)
+  assert SemaphoreUsed(4) == 0
+}
+
+test adversarial_stale_fencing_and_invalid_requests {
+  let s0 = lock_service_new()
+  let r1 = lock_acquire(s0, "r1", "c1", 10)
+  // Stale fencing token release or renew must fail
+  assert lock_release(r1.service, "r1", "c1", 999).is_none()
+  assert lock_renew(r1.service, "r1", "c1", 999, 10).is_none()
+  assert lock_renew(r1.service, "r1", "c1", r1.fencing_token, 0).is_none()
+  assert lock_register_resource(s0, "", 1).is_none()
+  assert lock_register_resource(s0, "r", 0).is_none()
+  assert lock_advance_tick(s0, -1).is_none()
+}

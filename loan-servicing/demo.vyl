@@ -1,0 +1,27 @@
+/// Runnable example for `@veyll/loan-servicing` — Origination, payment waterfall, escrow, and payoff.
+
+use src::lib
+
+fn main() : Int {
+  let p0 = portfolio_new()
+  // $200,000 mortgage at 6.00% (600 bps) for 360 months, $400/mo escrow
+  let p1 = match originate_new_loan(p0, 1001, 55, 20000000, 600, 360, 40000, 120000, 15) {
+    Option::Some(x) => x,
+    Option::None => p0,
+  }
+  let pmt = p1.loans[0].monthly_pi_cents + p1.loans[0].monthly_escrow_cents
+  let p2 = match service_monthly_payment(p1, 1001, pmt) {
+    Option::Some(x) => x,
+    Option::None => p1,
+  }
+  let p3 = match disburse_escrow_bill(p2, 1001, 100000) {
+    Option::Some(x) => x,
+    Option::None => p2,
+  }
+  let quote = match compute_payoff_quote(p3, 1001, 10) {
+    Option::Some(q) => q,
+    Option::None => PayoffQuote { loan_id: 0, principal_cents: 0, accrued_interest_cents: 0, unpaid_fees_cents: 0, escrow_credit_cents: 0, total_payoff_cents: 0 },
+  }
+  assert quote.total_payoff_cents > 0
+  return 0
+}

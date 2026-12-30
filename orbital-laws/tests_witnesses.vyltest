@@ -1,0 +1,61 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/orbital-laws`.
+
+use std::linalg
+use std::math
+use std::physics
+use src::lib
+
+branch execute_hohmann_burn(dv: Int, prop_used: Int) {
+  commit ~> DeltaVUsedMps(t + 1) = DeltaVUsedMps(t) + dv
+  commit ~> PropellantMassKg(t + 1) = PropellantMassKg(t) - prop_used
+  commit ~> PeriapsisAltKm(t + 1) = PeriapsisAltKm(t) + 50
+  revert ~> DeltaVUsedMps(t + 1) = DeltaVUsedMps(t)
+  revert ~> PropellantMassKg(t + 1) = PropellantMassKg(t)
+  revert ~> PeriapsisAltKm(t + 1) = PeriapsisAltKm(t)
+}
+
+test witness_temporal_orbital_burn {
+  execute_hohmann_burn(1200, 450)
+  assert DeltaVUsedMps(1) <= DeltaVBudgetMps(1)
+  assert PropellantMassKg(1) == 1050
+  assert PeriapsisAltKm(1) >= MinSafeAltKm(1)
+}
+
+test witness_kepler_vis_viva_and_escape {
+  let mu_earth = 398600.4418
+  // Circular LEO at r = 6778 km, v = sqrt(mu / r) ~= 7.6686 km/s
+  let r = 6778.0
+  let v_circ = sqrt_f(mu_earth / r)
+  let s0 = OrbitalState {
+    pos_km: vec3(r, 0.0, 0.0),
+    vel_kms: vec3(0.0, v_circ, 0.0),
+    mu_km3_s2: mu_earth,
+  }
+  let s1 = OrbitalState {
+    pos_km: vec3(0.0, r, 0.0),
+    vel_kms: vec3(-v_circ, 0.0, 0.0),
+    mu_km3_s2: mu_earth,
+  }
+  assert kepler_area_law_holds(s0, s1, 0.001)
+  assert vis_viva_valid(s0, r, 0.001)
+  assert is_bound_orbit(s0)
+  assert orbital_plane_rotation_preserves_norm(vec2(r, 0.0), 1.0472, 0.001)
+}
+
+test witness_periapsis_corridor_and_tsiolkovsky {
+  let iss = OrbitElements {
+    semi_major_axis_km: 6778.0,
+    eccentricity: 0.001,
+    body_radius_km: 6371.0,
+    min_atm_alt_km: 160.0,
+  }
+  assert safe_periapsis_corridor(iss)
+
+  let burn = ManeuverBurn {
+    isp_s: 320.0,
+    dry_mass_kg: 1000.0,
+    propellant_mass_kg: 1500.0,
+    planned_dv_mps: 2500.0,
+  }
+  assert delta_v_budget_valid(burn)
+}

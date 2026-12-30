@@ -1,0 +1,58 @@
+use std::collections
+use src::lib
+
+fn run_demo() : Bool {
+  let reg = new_jwks_registry(1)
+  let key1 = JwkKey {
+    kid: "kid-2026-01",
+    alg: "EdDSA",
+    kty: "OKP",
+    status: "active",
+    not_before_sec: 1700000000,
+    expires_sec: 1800000000,
+  }
+  let reg = register_jwk(reg, key1)
+
+  let policy = ValidationPolicy {
+    expected_iss: "https://auth.veyll.dev",
+    expected_aud: "api.veyll.dev",
+    max_skew_sec: 30,
+    max_ttl_sec: 3600,
+    require_jti: true,
+    allow_paseto: true,
+    reject_alg_none: true,
+  }
+
+  let rev = new_revocation_list()
+  let env = TokenEnvelope {
+    format: "JWT",
+    alg: "EdDSA",
+    kid: "kid-2026-01",
+    typ: "JWT",
+    signature_present: true,
+  }
+  let claims = JwtClaims {
+    iss: "https://auth.veyll.dev",
+    sub: "user_42",
+    aud: "api.veyll.dev",
+    exp: 1750003600,
+    nbf: 1750000000,
+    iat: 1750000000,
+    jti: "jti-abc-001",
+    scope: "read:claims",
+  }
+
+  let res = validate_token(env, claims, reg, policy, rev, 1750000100)
+  if !res.valid {
+    return false
+  }
+
+  // Rotate key to retired and verify replay is blocked
+  let replay_res = validate_token(env, claims, reg, policy, res.updated_revocations, 1750000105)
+  return !replay_res.valid
+}
+
+fn main() {
+  let ok = run_demo()
+  assert(ok)
+}

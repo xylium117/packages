@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/invoice-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Line-item/tax/discount exact summation, credit-note linkage, partial payment allocation, currency lock invariants, duplicate detection, and immutability after issue."
+license = "MIT OR Apache-2.0"
+keywords = ["invoice", "billing", "credit-note", "payments", "tax", "immutability"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+InvoiceTotalExact = "forall t: InvoiceSubtotal(t) - InvoiceDiscount(t) + InvoiceTax(t) == InvoiceTotal(t)"
+NonNegativeInvoiceAmounts = "forall t: InvoiceSubtotal(t) >= 0 && InvoiceDiscount(t) >= 0 && InvoiceTax(t) >= 0 && InvoiceTotal(t) >= 0"
+PaymentAllocationBounded = "forall t: PaidAmount(t) + CreditApplied(t) <= InvoiceTotal(t)"
+CreditNoteBounded = "forall t: CreditApplied(t) <= InvoiceTotal(t)"
+CurrencyLocked = "forall t: CurrencyMismatchCount(t) == 0"
+NoDuplicateInvoices = "forall t: DuplicateInvoiceCount(t) == 0"
+IssuedInvoiceImmutable = "forall t: IsIssued(t) == 0 || LineEditDelta(t) == 0"
+DiscountBoundedBySubtotal = "forall t: InvoiceDiscount(t) <= InvoiceSubtotal(t)"

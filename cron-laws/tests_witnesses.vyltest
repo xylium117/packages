@@ -1,0 +1,69 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/cron-laws`.
+
+use std::time
+use src::lib
+
+branch fire_leap_second_slot() {
+  commit ~> SlotRuns(t + 1) = 1
+  commit ~> Month(t + 1) = 12
+  commit ~> DayOfMonth(t + 1) = 31
+  commit ~> Hour(t + 1) = 23
+  commit ~> Minute(t + 1) = 59
+  commit ~> Second(t + 1) = 60
+  commit ~> DstAmbiguousUnresolved(t + 1) = 0
+  commit ~> CatchupBacklog(t + 1) = 2
+  revert ~> SlotRuns(t + 1) = SlotRuns(t)
+  revert ~> Month(t + 1) = Month(t)
+  revert ~> DayOfMonth(t + 1) = DayOfMonth(t)
+  revert ~> Hour(t + 1) = Hour(t)
+  revert ~> Minute(t + 1) = Minute(t)
+  revert ~> Second(t + 1) = Second(t)
+  revert ~> DstAmbiguousUnresolved(t + 1) = DstAmbiguousUnresolved(t)
+  revert ~> CatchupBacklog(t + 1) = CatchupBacklog(t)
+}
+
+test witness_temporal_cron_slot {
+  fire_leap_second_slot()
+  assert SlotRuns(1) == 1
+  assert Second(1) == 60
+  assert DstAmbiguousUnresolved(1) == 0
+}
+
+test witness_calendar_dst_and_catchup {
+  assert is_leap_year(2024)
+  assert is_leap_year(2000)
+  assert !is_leap_year(1900)
+  assert days_in_month(2024, 2) == 29
+  assert days_in_month(2026, 2) == 28
+
+  let leap_dt = CalendarDateTime {
+    year: 2026,
+    month: 12,
+    day: 31,
+    hour: 23,
+    minute: 59,
+    second: 60,
+    is_leap_second: true,
+  }
+  assert calendar_datetime_valid(leap_dt)
+
+  let fold_slot = CronSlot {
+    slot_epoch_sec: 1762066800,
+    run_count: 1,
+    in_dst_gap: false,
+    in_dst_fold: true,
+    fold_pass: 1,
+  }
+  assert dst_slot_deterministic(fold_slot, DstPolicy::FoldFirstOnly)
+
+  let gap_skip = CronSlot {
+    slot_epoch_sec: 1741507200,
+    run_count: 0,
+    in_dst_gap: true,
+    in_dst_fold: false,
+    fold_pass: 0,
+  }
+  assert dst_slot_deterministic(gap_skip, DstPolicy::SkipGapRunNext)
+  assert catchup_runs_allowed(12, CatchupPolicy::CatchupBounded, 5) == 5
+  assert recurrence_window_valid(0, 3600, 60)
+}

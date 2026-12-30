@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/crdt-maps"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Nested AWORMap/LWWMap with recursive dot-kernel convergence, tombstoning, garbage collection, and JSON-patch export."
+license = "MIT OR Apache-2.0"
+keywords = ["crdt", "awormap", "lwwmap", "dot-kernel", "tombstone", "gc", "json-patch"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeMapEntries = "forall t: LiveEntries(t) >= 0"
+NonNegativeTombstones = "forall t: TombstoneCount(t) >= 0"
+PositiveGcEpoch = "forall t: GcEpoch(t) >= 1"
+MapIntegrity = "forall t: MapKernelValid(t) == 1"

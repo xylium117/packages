@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/cdc-stream"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Row-level change-data-capture encoder and decoder emitting Insert, Update, Delete, and Snapshot frames with schema-version headers"
+license = "MIT OR Apache-2.0"
+keywords = ["cdc", "streaming", "json", "schema", "replication", "strand"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+MonotonicLsn = "forall t: LastLsn(t) >= 0"
+PositiveSchemaVersion = "forall t: ActiveSchemaVersion(t) >= 1"
+NonNegativeFrames = "forall t: EmittedFrames(t) >= 0"
+ValidTxCounter = "forall t: TxCounter(t) >= 0"

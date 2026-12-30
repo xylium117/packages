@@ -1,0 +1,238 @@
+/// `@veyll/hlc-clock` — Hybrid Logical Clock Engine (Strand).
+///
+/// Implements the Kulkarni et al. Hybrid Logical Clock (HLC) with bounded
+/// physical clock drift guards, strict causal ordering, 64/128-bit packing,
+/// `std::time::LamportClock` mirroring, and monotonicity audits.
+
+use std::math
+use std::time
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state HlcPhysical(t) : Int = 0
+state HlcLogical(t) : Int = 0
+state MaxDriftTicks(t) : Int = 1000
+state DriftViolations(t) : Int = 0
+
+constraint NonNegativePhysical {
+  forall t: HlcPhysical(t) >= 0
+}
+
+constraint NonNegativeLogical {
+  forall t: HlcLogical(t) >= 0
+}
+
+constraint PositiveMaxDrift {
+  forall t: MaxDriftTicks(t) >= 1
+}
+
+constraint NonNegativeDriftViolations {
+  forall t: DriftViolations(t) >= 0
+}
+
+branch hlc_advance(next_pt: Int, next_lc: Int) {
+  commit ~> HlcPhysical(t + 1) = next_pt
+  commit ~> HlcLogical(t + 1) = next_lc
+  revert ~> HlcPhysical(t + 1) = HlcPhysical(t)
+  revert ~> HlcLogical(t + 1) = HlcLogical(t)
+}
+
+branch record_drift_violation(delta: Int) {
+  commit ~> DriftViolations(t + 1) = DriftViolations(t) + delta
+  revert ~> DriftViolations(t + 1) = DriftViolations(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub struct HlcTimestamp {
+  physical: Int,
+  logical: Int,
+  node_id: Int,
+}
+
+pub struct Hlc128 {
+  hi_physical: Int,
+  lo_logical_node: Int,
+}
+
+pub struct HlcClock {
+  node_id: Int,
+  last: HlcTimestamp,
+  max_drift: Int,
+  drift_violations: Int,
+  lamport_mirror: LamportClock,
+}
+
+pub enum HlcError {
+  NegativePhysicalTime,
+  ExcessiveDrift,
+}
+
+// ── Core HLC Operations ────────────────────────────────────────────────────
+
+/// Construct a new `HlcClock` for `node_id` at `init_physical` with `max_drift` guard.
+pub fn hlc_new(node_id: Int, init_physical: Int, max_drift: Int) : HlcClock {
+  let pt = max(0, init_physical)
+  let nid = max(0, node_id)
+  return HlcClock {
+    node_id: nid,
+    last: HlcTimestamp { physical: pt, logical: 0, node_id: nid },
+    max_drift: max(1, max_drift),
+    drift_violations: 0,
+    lamport_mirror: lamport_new(),
+  }
+}
+
+/// Generate a local/send HLC timestamp given current `wall_time`.
+pub fn hlc_now(c: HlcClock, wall_time: Int) : Result<(HlcClock, HlcTimestamp), HlcError> {
+  if wall_time < 0 {
+    return Result::Err(HlcError::NegativePhysicalTime)
+  }
+  let l_prev = c.last.physical
+  let l_next = max(l_prev, wall_time)
+  if l_next - wall_time > c.max_drift {
+    return Result::Err(HlcError::ExcessiveDrift)
+  }
+  let c_next = if l_next == l_prev { c.last.logical + 1 } else { 0 }
+  let ts = HlcTimestamp { physical: l_next, logical: c_next, node_id: c.node_id }
+  let next_clock = HlcClock {
+    node_id: c.node_id,
+    last: ts,
+    max_drift: c.max_drift,
+    drift_violations: c.drift_violations,
+    lamport_mirror: lamport_tick(c.lamport_mirror),
+  }
+  return Result::Ok((next_clock, ts))
+}
+
+/// Merge a local `HlcClock` with a received `remote` timestamp at `wall_time`.
+pub fn hlc_receive(
+c: HlcClock,
+wall_time: Int,
+remote: HlcTimestamp
+) : Result<(HlcClock, HlcTimestamp), HlcError> {
+  if wall_time < 0 || remote.physical < 0 || remote.logical < 0 {
+    return Result::Err(HlcError::NegativePhysicalTime)
+  }
+  if remote.physical - wall_time > c.max_drift {
+    return Result::Err(HlcError::ExcessiveDrift)
+  }
+
+  let l_prev = c.last.physical
+  let l_next = max(max(l_prev, remote.physical), wall_time)
+  if l_next - wall_time > c.max_drift {
+    return Result::Err(HlcError::ExcessiveDrift)
+  }
+
+  let c_next = if l_next == l_prev && l_next == remote.physical {
+    max(c.last.logical, remote.logical) + 1
+  } else {
+    if l_next == l_prev {
+      c.last.logical + 1
+    } else {
+      if l_next == remote.physical {
+        remote.logical + 1
+      } else {
+        0
+      }
+    }
+  }
+
+  let ts = HlcTimestamp { physical: l_next, logical: c_next, node_id: c.node_id }
+  let next_clock = HlcClock {
+    node_id: c.node_id,
+    last: ts,
+    max_drift: c.max_drift,
+    drift_violations: c.drift_violations,
+    lamport_mirror: lamport_merge(c.lamport_mirror, remote.physical + remote.logical),
+  }
+  return Result::Ok((next_clock, ts))
+}
+
+/// Total order comparison on `(physical, logical, node_id)`, returning `-1`, `0`, or `1`.
+pub fn hlc_compare(a: HlcTimestamp, b: HlcTimestamp) : Int {
+  if a.physical < b.physical {
+    return -1
+  }
+  if a.physical > b.physical {
+    return 1
+  }
+  if a.logical < b.logical {
+    return -1
+  }
+  if a.logical > b.logical {
+    return 1
+  }
+  if a.node_id < b.node_id {
+    return -1
+  }
+  if a.node_id > b.node_id {
+    return 1
+  }
+  return 0
+}
+
+/// Return `true` if `a` strictly precedes `b` (`hlc_compare(a, b) < 0`).
+pub fn hlc_happens_before(a: HlcTimestamp, b: HlcTimestamp) : Bool {
+  return hlc_compare(a, b) < 0
+}
+
+/// Pack `(physical, logical)` into a compact 64-bit integer (`48-bit physical | 16-bit logical`).
+pub fn hlc_pack_64(ts: HlcTimestamp) : Int {
+  let pt = max(0, ts.physical)
+  let lc = clamp(ts.logical, 0, 65535)
+  return (pt * 65536) + lc
+}
+
+/// Unpack a 64-bit packed integer into an `HlcTimestamp` with `node_id`.
+pub fn hlc_unpack_64(packed: Int, node_id: Int) : HlcTimestamp {
+  let safe = max(0, packed)
+  return HlcTimestamp {
+    physical: safe / 65536,
+    logical: safe % 65536,
+    node_id: max(0, node_id),
+  }
+}
+
+/// Pack `(physical, logical, node_id)` into a 128-bit pair `(hi_physical, lo_logical_node)`.
+pub fn hlc_pack_128(ts: HlcTimestamp) : Hlc128 {
+  let pt = max(0, ts.physical)
+  let lc = max(0, ts.logical)
+  let nid = clamp(ts.node_id, 0, 65535)
+  return Hlc128 {
+    hi_physical: pt,
+    lo_logical_node: (lc * 65536) + nid,
+  }
+}
+
+/// Unpack a 128-bit `Hlc128` back into an `HlcTimestamp`.
+pub fn hlc_unpack_128(p: Hlc128) : HlcTimestamp {
+  let lo = max(0, p.lo_logical_node)
+  return HlcTimestamp {
+    physical: max(0, p.hi_physical),
+    logical: lo / 65536,
+    node_id: lo % 65536,
+  }
+}
+
+/// Audit a trace of HLC timestamps for strict monotonicity (`trace[i-1] < trace[i]`).
+pub fn hlc_audit_monotonicity(trace: List<HlcTimestamp>) : Bool {
+  let n = trace.len()
+  for i in 1..n {
+    if !hlc_happens_before(trace[i - 1], trace[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify structural invariants of `HlcClock`.
+pub fn hlc_invariants_hold(c: HlcClock) : Bool {
+  if c.last.physical < 0 || c.last.logical < 0 || c.last.node_id < 0 {
+    return false
+  }
+  if c.max_drift < 1 || c.drift_violations < 0 {
+    return false
+  }
+  return true
+}

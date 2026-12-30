@@ -1,0 +1,102 @@
+use src::lib
+
+fn verify_matching_disjoint(res: MatchingResult, n_left: Int, n_right: Int) : Bool {
+  let count = 0
+  for u in 0..n_left {
+    let v = res.match_left[u]
+    if v != -1 {
+      if v < 0 || v >= n_right {
+        return false
+      }
+      if res.match_right[v] != u {
+        return false
+      }
+      let count = count + 1
+    }
+  }
+  return count == res.cardinality
+}
+
+fn check_assignment_bijection(res: AssignmentResult, n: Int) : Bool {
+  let seen = []
+  for _j in 0..n {
+    let seen = list_push(seen, false)
+  }
+  for i in 0..n {
+    let c = res.row_to_col[i]
+    if c < 0 || c >= n {
+      return false
+    }
+    if seen[c] {
+      return false
+    }
+    let seen = list_set(seen, c, true)
+    if res.col_to_row[c] != i {
+      return false
+    }
+  }
+  return true
+}
+
+test property_hopcroft_karp_maximum_cardinality {
+  let g = new_bipartite_graph(4, 4)
+  let g = add_bipartite_edge(g, 0, 0)
+  let g = add_bipartite_edge(g, 0, 1)
+  let g = add_bipartite_edge(g, 1, 0)
+  let g = add_bipartite_edge(g, 2, 1)
+  let g = add_bipartite_edge(g, 2, 2)
+  let g = add_bipartite_edge(g, 3, 2)
+  let g = add_bipartite_edge(g, 3, 3)
+  let res = hopcroft_karp(g)
+  assert res.cardinality == 4
+  assert verify_matching_disjoint(res, 4, 4)
+}
+
+test property_hungarian_min_and_max_optimal {
+  let cost = [
+    [4.0, 1.0, 3.0],
+    [2.0, 0.0, 5.0],
+    [3.0, 2.0, 2.0],
+  ]
+  let min_res = hungarian_min_cost(cost)
+  assert check_assignment_bijection(min_res, 3)
+  assert abs(min_res.total_cost - 5.0) < 0.0000000010
+
+  let max_res = hungarian_max_weight(cost)
+  assert check_assignment_bijection(max_res, 3)
+  assert abs(max_res.total_cost - 11.0) < 0.0000000010
+}
+
+test property_gale_shapley_stable_matching {
+  let p_prefs = [
+    [0, 1, 2],
+    [1, 0, 2],
+    [0, 1, 2],
+  ]
+  let r_prefs = [
+    [1, 0, 2],
+    [0, 1, 2],
+    [0, 1, 2],
+  ]
+  let res = gale_shapley(p_prefs, r_prefs)
+  assert is_stable_matching(p_prefs, r_prefs, res)
+}
+
+test property_weighted_matroid_intersection {
+  let edges = [
+    MatroidEdge { id: 0, left_part: 0, right_part: 0, weight: 10.0 },
+    MatroidEdge { id: 1, left_part: 0, right_part: 1, weight: 6.0 },
+    MatroidEdge { id: 2, left_part: 1, right_part: 0, weight: 7.0 },
+    MatroidEdge { id: 3, left_part: 1, right_part: 1, weight: 1.0 },
+  ]
+  let res = weighted_partition_matroid_intersection(edges, [1, 1], [1, 1])
+  assert res.cardinality == 2
+  assert abs(res.total_weight - 13.0) < 0.0000000010
+}
+
+test witness_reversible_matching_branches {
+  record_matching_step(3)
+  record_stable_step(2)
+  assert MatchCardinality(1) == 3
+  assert StablePairsCount(2) == 2
+}

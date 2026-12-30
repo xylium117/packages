@@ -1,0 +1,46 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/canary-controller`.
+
+use src::lib
+
+fn test_holds_on_insufficient_samples() : Bool {
+  let gate = SloGate {
+    max_error_rate: 0.01,
+    max_p99_latency_ms: 100.0,
+    min_sample_size: 500,
+    z_threshold: 2.0,
+    consecutive_breaches_limit: 1,
+  }
+  let ctrl = controller_new("auth", "v1", "v2", DeliveryStrategy::Canary, [10, 50], gate)
+  let base = CohortMetrics { requests: 1000, errors: 1, p99_latency_ms: 50.0, }
+  let tiny_cand = CohortMetrics { requests: 20, errors: 5, p99_latency_ms: 50.0, }
+  let st_tiny = step_rollout(ctrl, base, tiny_cand)
+  let next_ctrl = st_tiny[0]
+  let eval = st_tiny[1]
+  return !eval.should_advance && !eval.should_rollback && next_ctrl.traffic_pct == 10
+}
+
+fn test_latency_slo_triggers_rollback() : Bool {
+  let gate = SloGate {
+    max_error_rate: 0.05,
+    max_p99_latency_ms: 120.0,
+    min_sample_size: 100,
+    z_threshold: 3.0,
+    consecutive_breaches_limit: 2,
+  }
+  let ctrl = controller_new("feed", "v1", "v2", DeliveryStrategy::Canary, [10, 50], gate)
+  let base = CohortMetrics { requests: 500, errors: 1, p99_latency_ms: 60.0, }
+  let slow_cand = CohortMetrics { requests: 150, errors: 0, p99_latency_ms: 250.0, }
+
+  let st1 = step_rollout(ctrl, base, slow_cand)
+  let ctrl = st1[0]
+  let is_paused = match ctrl.status { RolloutStatus::Paused => true, _ => false }
+  let st2 = step_rollout(ctrl, base, slow_cand)
+  let ctrl = st2[0]
+  let is_rb = match ctrl.status { RolloutStatus::RolledBack => true, _ => false }
+  return is_paused && is_rb && ctrl.traffic_pct == 0
+}
+
+test adversarial_sample_guard_and_latency_rollback {
+  assert test_holds_on_insufficient_samples()
+  assert test_latency_slo_triggers_rollback()
+}

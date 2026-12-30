@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/workflow-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Durable execution and saga orchestrator supporting timers, signals, compensation graphs, versioning, and deterministic replay."
+license = "MIT OR Apache-2.0"
+keywords = ["workflow", "saga", "durable-execution", "replay", "timers", "signals"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/saga-laws" = { version = "1.0.0", path = "../saga-laws" }
+
+[constraints]
+ValidPhase = "forall t: WorkflowPhase(t) >= 0"
+MaxPhase = "forall t: WorkflowPhase(t) <= 4"
+NonNegativeExecuted = "forall t: ExecutedSteps(t) >= 0"
+NonNegativeCompensated = "forall t: CompensatedSteps(t) >= 0"
+CompensatedBound = "forall t: CompensatedSteps(t) <= ExecutedSteps(t)"
+NonNegativeTimers = "forall t: ActiveTimers(t) >= 0"
+NonNegativeSignals = "forall t: PendingSignals(t) >= 0"
+NonNegativeCursor = "forall t: ReplayCursor(t) >= 0"

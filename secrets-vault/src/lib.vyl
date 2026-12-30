@@ -1,0 +1,437 @@
+/// `@veyll/secrets-vault` — Dynamic Secrets Leasing, Versioned KV,
+/// Seal/Unseal Shamir Policies, Lease Revocation Cascades, and Access Audit (Weave).
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state SealedState(t) : Int = 1
+state UnsealSharesValid(t) : Int = 0
+state ActiveLeases(t) : Int = 0
+state AuditEvents(t) : Int = 0
+
+constraint ValidSealFlag {
+  forall t: SealedState(t) >= 0 && SealedState(t) <= 1
+}
+
+constraint NonNegativeActiveLeases {
+  forall t: ActiveLeases(t) >= 0
+}
+
+constraint NoLeasesWhileSealed {
+  forall t: !(SealedState(t) == 1 && ActiveLeases(t) > 0)
+}
+
+constraint AuditCoversLeases {
+  forall t: AuditEvents(t) >= ActiveLeases(t)
+}
+
+branch unseal_vault_branch(shares: Int, threshold: Int) {
+  commit ~> UnsealSharesValid(t + 1) = shares
+  commit ~> SealedState(t + 1) = if shares >= threshold { 0 } else { 1 }
+  commit ~> AuditEvents(t + 1) = AuditEvents(t) + 1
+  revert ~> UnsealSharesValid(t + 1) = UnsealSharesValid(t)
+  revert ~> SealedState(t + 1) = SealedState(t)
+  revert ~> AuditEvents(t + 1) = AuditEvents(t)
+}
+
+branch issue_lease_branch() {
+  commit ~> ActiveLeases(t + 1) = ActiveLeases(t) + 1
+  commit ~> AuditEvents(t + 1) = AuditEvents(t) + 1
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+  revert ~> AuditEvents(t + 1) = AuditEvents(t)
+}
+
+branch seal_vault_branch() {
+  commit ~> SealedState(t + 1) = 1
+  commit ~> ActiveLeases(t + 1) = 0
+  commit ~> UnsealSharesValid(t + 1) = 0
+  commit ~> AuditEvents(t + 1) = AuditEvents(t) + 1
+  revert ~> SealedState(t + 1) = SealedState(t)
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+  revert ~> UnsealSharesValid(t + 1) = UnsealSharesValid(t)
+  revert ~> AuditEvents(t + 1) = AuditEvents(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum LeaseStatus {
+  Active,
+  Revoked,
+  Expired,
+}
+
+pub struct SecretVersion {
+  version: Int,
+  ciphertext: String,
+  created_by: String,
+  created_ms: Int,
+}
+
+pub struct SecretLease {
+  lease_id: String,
+  role: String,
+  parent_lease_id: String,
+  issued_ms: Int,
+  expires_ms: Int,
+  status: LeaseStatus,
+}
+
+pub struct VaultAuditEntry {
+  seq: Int,
+  op: String,
+  target: String,
+  actor: String,
+  ts_ms: Int,
+  prev_hash: String,
+  entry_hash: String,
+}
+
+pub struct VaultState {
+  sealed: Bool,
+  unseal_threshold: Int,
+  valid_shares: Map<String, Bool>,
+  submitted_shares: List<String>,
+  kv_store: Map<String, List<SecretVersion>>,
+  leases: Map<String, SecretLease>,
+  lease_ids: List<String>,
+  audit_log: List<VaultAuditEntry>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn vault_hash(prev: String, op: String, target: String, seq: Int) : String {
+  return prev + "|" + op + ":" + target + "#" + fmt_int(seq)
+}
+
+fn append_vault_audit(
+log: List<VaultAuditEntry>,
+op: String,
+target: String,
+actor: String,
+ts_ms: Int
+) : List<VaultAuditEntry> {
+  let seq = len(log)
+  let prev = if seq == 0 { "GENESIS" } else { log[seq - 1].entry_hash }
+  let entry = VaultAuditEntry {
+    seq: seq,
+    op: op,
+    target: target,
+    actor: actor,
+    ts_ms: ts_ms,
+    prev_hash: prev,
+    entry_hash: vault_hash(prev, op, target, seq),
+  }
+  return push(log, entry)
+}
+
+fn contains_share(xs: List<String>, s: String) : Bool {
+  let found = false
+  for i in 0..len(xs) {
+    if xs[i] == s {
+      let found = true
+    }
+  }
+  return found
+}
+
+fn is_lease_active(st: LeaseStatus) : Bool {
+  return match st {
+    LeaseStatus::Active => true,
+    LeaseStatus::Revoked => false,
+    LeaseStatus::Expired => false,
+  }
+}
+
+// ── Vault Operations ──────────────────────────────────────────────────────
+
+pub fn vault_new(unseal_threshold: Int, share_ids: List<String>) : VaultState {
+  let valid = map_empty()
+  for i in 0..len(share_ids) {
+    let valid = map_insert(valid, share_ids[i], true)
+  }
+  return VaultState {
+    sealed: true,
+    unseal_threshold: unseal_threshold,
+    valid_shares: valid,
+    submitted_shares: [],
+    kv_store: map_empty(),
+    leases: map_empty(),
+    lease_ids: [],
+    audit_log: [],
+  }
+}
+
+pub fn submit_unseal_share(
+vault: VaultState,
+share_id: String,
+actor: String,
+now_ms: Int
+) : Option<VaultState> {
+  let is_valid = match map_get(vault.valid_shares, share_id) {
+    Option::Some(v) => v,
+    Option::None => false,
+  }
+  if !is_valid || contains_share(vault.submitted_shares, share_id) {
+    return Option::None
+  }
+  let shares = push(vault.submitted_shares, share_id)
+  let still_sealed = len(shares) < vault.unseal_threshold
+  return Option::Some(VaultState {
+    sealed: still_sealed,
+    unseal_threshold: vault.unseal_threshold,
+    valid_shares: vault.valid_shares,
+    submitted_shares: shares,
+    kv_store: vault.kv_store,
+    leases: vault.leases,
+    lease_ids: vault.lease_ids,
+    audit_log: append_vault_audit(vault.audit_log, "UNSEAL_SHARE", share_id, actor, now_ms),
+  })
+}
+
+pub fn seal_vault(vault: VaultState, actor: String, now_ms: Int) : VaultState {
+  let cur_leases = vault.leases
+  for i in 0..len(vault.lease_ids) {
+    let lid = vault.lease_ids[i]
+    let l_opt = map_get(cur_leases, lid)
+    if l_opt.is_some() {
+      let l = match l_opt {
+        Option::Some(x) => x,
+        Option::None => SecretLease {
+          lease_id: "",
+          role: "",
+          parent_lease_id: "",
+          issued_ms: 0,
+          expires_ms: 0,
+          status: LeaseStatus::Revoked,
+        },
+      }
+      if is_lease_active(l.status) {
+        let rev = SecretLease {
+          lease_id: l.lease_id,
+          role: l.role,
+          parent_lease_id: l.parent_lease_id,
+          issued_ms: l.issued_ms,
+          expires_ms: l.expires_ms,
+          status: LeaseStatus::Revoked,
+        }
+        let cur_leases = map_insert(cur_leases, lid, rev)
+      }
+    }
+  }
+  return VaultState {
+    sealed: true,
+    unseal_threshold: vault.unseal_threshold,
+    valid_shares: vault.valid_shares,
+    submitted_shares: [],
+    kv_store: vault.kv_store,
+    leases: cur_leases,
+    lease_ids: vault.lease_ids,
+    audit_log: append_vault_audit(vault.audit_log, "SEAL", "VAULT", actor, now_ms),
+  }
+}
+
+pub fn kv_put(
+vault: VaultState,
+path: String,
+ciphertext: String,
+actor: String,
+now_ms: Int
+) : Option<VaultState> {
+  if vault.sealed || path == "" || ciphertext == "" {
+    return Option::None
+  }
+  let existing = match map_get(vault.kv_store, path) {
+    Option::Some(vs) => vs,
+    Option::None => [],
+  }
+  let ver = SecretVersion {
+    version: len(existing) + 1,
+    ciphertext: ciphertext,
+    created_by: actor,
+    created_ms: now_ms,
+  }
+  let updated_vs = push(existing, ver)
+  return Option::Some(VaultState {
+    sealed: vault.sealed,
+    unseal_threshold: vault.unseal_threshold,
+    valid_shares: vault.valid_shares,
+    submitted_shares: vault.submitted_shares,
+    kv_store: map_insert(vault.kv_store, path, updated_vs),
+    leases: vault.leases,
+    lease_ids: vault.lease_ids,
+    audit_log: append_vault_audit(vault.audit_log, "KV_PUT", path, actor, now_ms),
+  })
+}
+
+pub fn kv_get(vault: VaultState, path: String, version: Int) : Option<SecretVersion> {
+  if vault.sealed {
+    return Option::None
+  }
+  return match map_get(vault.kv_store, path) {
+    Option::Some(vs) => {
+      if len(vs) == 0 {
+        Option::None
+      } else if version <= 0 {
+        Option::Some(vs[len(vs) - 1])
+      } else if version > len(vs) {
+        Option::None
+      } else {
+        Option::Some(vs[version - 1])
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn issue_dynamic_lease(
+vault: VaultState,
+lease_id: String,
+role: String,
+parent_lease_id: String,
+ttl_ms: Int,
+actor: String,
+now_ms: Int
+) : Option<VaultState> {
+  if vault.sealed || ttl_ms <= 0 || map_get(vault.leases, lease_id).is_some() {
+    return Option::None
+  }
+  if parent_lease_id != "" {
+    let parent_ok = match map_get(vault.leases, parent_lease_id) {
+      Option::Some(p) => is_lease_active(p.status) && now_ms < p.expires_ms,
+      Option::None => false,
+    }
+    if !parent_ok {
+      return Option::None
+    }
+  }
+  let lease = SecretLease {
+    lease_id: lease_id,
+    role: role,
+    parent_lease_id: parent_lease_id,
+    issued_ms: now_ms,
+    expires_ms: now_ms + ttl_ms,
+    status: LeaseStatus::Active,
+  }
+  return Option::Some(VaultState {
+    sealed: vault.sealed,
+    unseal_threshold: vault.unseal_threshold,
+    valid_shares: vault.valid_shares,
+    submitted_shares: vault.submitted_shares,
+    kv_store: vault.kv_store,
+    leases: map_insert(vault.leases, lease_id, lease),
+    lease_ids: push(vault.lease_ids, lease_id),
+    audit_log: append_vault_audit(vault.audit_log, "LEASE_ISSUE", lease_id, actor, now_ms),
+  })
+}
+
+pub fn revoke_lease_cascade(
+vault: VaultState,
+root_lease_id: String,
+actor: String,
+now_ms: Int
+) : Option<VaultState> {
+  if vault.sealed || !map_get(vault.leases, root_lease_id).is_some() {
+    return Option::None
+  }
+  let queue = [root_lease_id]
+  let visited = map_insert(map_empty(), root_lease_id, true)
+  let cur_leases = vault.leases
+  let head = 0
+
+  while head < len(queue) {
+    let target = queue[head]
+    let head = head + 1
+    let t_opt = map_get(cur_leases, target)
+    if t_opt.is_some() {
+      let l = match t_opt {
+        Option::Some(x) => x,
+        Option::None => SecretLease {
+          lease_id: "",
+          role: "",
+          parent_lease_id: "",
+          issued_ms: 0,
+          expires_ms: 0,
+          status: LeaseStatus::Revoked,
+        },
+      }
+      let rev = SecretLease {
+        lease_id: l.lease_id,
+        role: l.role,
+        parent_lease_id: l.parent_lease_id,
+        issued_ms: l.issued_ms,
+        expires_ms: l.expires_ms,
+        status: LeaseStatus::Revoked,
+      }
+      let cur_leases = map_insert(cur_leases, target, rev)
+    }
+    for i in 0..len(vault.lease_ids) {
+      let cid = vault.lease_ids[i]
+      let c_opt = map_get(cur_leases, cid)
+      if c_opt.is_some() {
+        let cl = match c_opt {
+          Option::Some(x) => x,
+          Option::None => SecretLease {
+            lease_id: "",
+            role: "",
+            parent_lease_id: "",
+            issued_ms: 0,
+            expires_ms: 0,
+            status: LeaseStatus::Revoked,
+          },
+        }
+        if cl.parent_lease_id == target && !map_get(visited, cid).is_some() {
+          let visited = map_insert(visited, cid, true)
+          let queue = push(queue, cid)
+        }
+      }
+    }
+  }
+
+  return Option::Some(VaultState {
+    sealed: vault.sealed,
+    unseal_threshold: vault.unseal_threshold,
+    valid_shares: vault.valid_shares,
+    submitted_shares: vault.submitted_shares,
+    kv_store: vault.kv_store,
+    leases: cur_leases,
+    lease_ids: vault.lease_ids,
+    audit_log: append_vault_audit(vault.audit_log, "LEASE_REVOKE_CASCADE", root_lease_id, actor, now_ms),
+  })
+}
+
+pub fn verify_vault_audit(vault: VaultState) : Bool {
+  if len(vault.audit_log) == 0 {
+    return true
+  }
+  let ok = vault.audit_log[0].seq == 0 && vault.audit_log[0].prev_hash == "GENESIS"
+  for i in 1..len(vault.audit_log) {
+    let prev = vault.audit_log[i - 1]
+    let curr = vault.audit_log[i]
+    if curr.seq != prev.seq + 1 || curr.prev_hash != prev.entry_hash {
+      let ok = false
+    }
+  }
+  return ok
+}

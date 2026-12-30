@@ -1,0 +1,419 @@
+/// `@veyll/billing-engine` — High-Volume Metering, Multi-Model Rating, Proration, Invoicing, Dunning & ASC 606 Revenue Recognition.
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state MeteredEvents(t) : Int = 0
+state TotalBilledCents(t) : Int = 0
+state TotalRecognizedCents(t) : Int = 0
+state DeferredRevCents(t) : Int = 0
+state OpenInvoices(t) : Int = 0
+state DunningAccounts(t) : Int = 0
+
+constraint RevenueConservation {
+  forall t: TotalRecognizedCents(t) + DeferredRevCents(t) == TotalBilledCents(t)
+}
+
+constraint NonNegativeBilling {
+  forall t: MeteredEvents(t) >= 0 && TotalBilledCents(t) >= 0 && TotalRecognizedCents(t) >= 0 && DeferredRevCents(t) >= 0
+}
+
+constraint NonNegativeCounts {
+  forall t: OpenInvoices(t) >= 0 && DunningAccounts(t) >= 0
+}
+
+branch billing_meter_tx(events_delta: Int) {
+  commit ~> MeteredEvents(t + 1) = MeteredEvents(t) + events_delta
+  revert ~> MeteredEvents(t + 1) = MeteredEvents(t)
+}
+
+branch billing_issue_invoice_tx(billed_cents: Int, inv_delta: Int) {
+  commit ~> TotalBilledCents(t + 1) = TotalBilledCents(t) + billed_cents
+  commit ~> DeferredRevCents(t + 1) = DeferredRevCents(t) + billed_cents
+  commit ~> OpenInvoices(t + 1) = OpenInvoices(t) + inv_delta
+  revert ~> TotalBilledCents(t + 1) = TotalBilledCents(t)
+  revert ~> DeferredRevCents(t + 1) = DeferredRevCents(t)
+  revert ~> OpenInvoices(t + 1) = OpenInvoices(t)
+}
+
+branch billing_recognize_rev_tx(rec_cents: Int) {
+  commit ~> TotalRecognizedCents(t + 1) = TotalRecognizedCents(t) + rec_cents
+  commit ~> DeferredRevCents(t + 1) = DeferredRevCents(t) - rec_cents
+  revert ~> TotalRecognizedCents(t + 1) = TotalRecognizedCents(t)
+  revert ~> DeferredRevCents(t + 1) = DeferredRevCents(t)
+}
+
+branch billing_dunning_tx(dunning_delta: Int) {
+  commit ~> DunningAccounts(t + 1) = DunningAccounts(t) + dunning_delta
+  revert ~> DunningAccounts(t + 1) = DunningAccounts(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum PricingModel {
+  GraduatedTiered,
+  VolumeDiscount,
+  PrepayDrawdown,
+}
+
+pub enum DunningStage {
+  Current,
+  Reminder1,
+  Reminder2,
+  FinalNotice,
+  Suspended,
+}
+
+pub enum InvoiceStatus {
+  Draft,
+  Issued,
+  Paid,
+  PastDue,
+  Voided,
+}
+
+pub struct PriceTier {
+  up_to_units: Int,
+  unit_price_cents: Int,
+}
+
+pub struct UsageEvent {
+  event_id: String,
+  customer_id: String,
+  metric: String,
+  units: Int,
+  event_tick: Int,
+  tx_tick: Int,
+}
+
+pub struct Subscription {
+  sub_id: String,
+  customer_id: String,
+  model: PricingModel,
+  tiers: List<PriceTier>,
+  prepay_cents: Int,
+  prepay_remaining_cents: Int,
+  cycle_start_tick: Int,
+  cycle_end_tick: Int,
+  dunning_stage: DunningStage,
+}
+
+pub struct InvoiceLine {
+  description: String,
+  units: Int,
+  amount_cents: Int,
+}
+
+pub struct Invoice {
+  invoice_id: String,
+  customer_id: String,
+  period_start: Int,
+  period_end: Int,
+  lines: List<InvoiceLine>,
+  subtotal_cents: Int,
+  tax_bps: Int,
+  tax_cents: Int,
+  total_cents: Int,
+  status: InvoiceStatus,
+  recognized_cents: Int,
+  deferred_cents: Int,
+}
+
+pub struct BillingEngine {
+  subscriptions: List<Subscription>,
+  events: List<UsageEvent>,
+  seen_event_ids: Map<String, Bool>,
+  invoices: List<Invoice>,
+  tax_bps: Int,
+}
+
+// ── Constructors & Metering ───────────────────────────────────────────────
+
+pub fn billing_new(tax_bps: Int) : BillingEngine {
+  return BillingEngine {
+    subscriptions: [],
+    events: [],
+    seen_event_ids: map_new(),
+    invoices: [],
+    tax_bps: if tax_bps >= 0 { tax_bps } else { 0 },
+  }
+}
+
+pub fn billing_add_subscription(engine: BillingEngine, sub: Subscription) : BillingEngine {
+  let next_subs = engine.subscriptions
+  let next_subs = push(next_subs, sub)
+  return BillingEngine {
+    subscriptions: next_subs,
+    events: engine.events,
+    seen_event_ids: engine.seen_event_ids,
+    invoices: engine.invoices,
+    tax_bps: engine.tax_bps,
+  }
+}
+
+pub fn billing_ingest_event(engine: BillingEngine, ev: UsageEvent) : BillingEngine {
+  if ev.units <= 0 || map_get(engine.seen_event_ids, ev.event_id).is_some() {
+    return engine
+  }
+  let next_seen = map_set(engine.seen_event_ids, ev.event_id, true)
+  let next_events = engine.events
+  let next_events = push(next_events, ev)
+  return BillingEngine {
+    subscriptions: engine.subscriptions,
+    events: next_events,
+    seen_event_ids: next_seen,
+    invoices: engine.invoices,
+    tax_bps: engine.tax_bps,
+  }
+}
+
+pub fn billing_aggregate_window_units(
+events: List<UsageEvent>,
+customer_id: String,
+window_start: Int,
+window_end: Int,
+) : Int {
+  let total = 0
+  let n = events.len()
+  for i in 0..n {
+    let ev = events[i]
+    if ev.customer_id == customer_id && ev.event_tick >= window_start && ev.event_tick < window_end {
+      let total = total + ev.units
+    }
+  }
+  return total
+}
+
+// ── Rating Engines (Graduated, Volume, Prepay Drawdown & Proration) ───────
+
+pub fn billing_rate_graduated(tiers: List<PriceTier>, units: Int) : Int {
+  if units <= 0 {
+    return 0
+  }
+  let rem = units
+  let prev_cap = 0
+  let total_cents = 0
+  let n = tiers.len()
+  for i in 0..n {
+    if rem > 0 {
+      let t = tiers[i]
+      let span = if t.up_to_units < 0 { rem } else { t.up_to_units - prev_cap }
+      let billable = if span < rem { span } else { rem }
+      if billable > 0 {
+        let total_cents = total_cents + billable * t.unit_price_cents
+        let rem = rem - billable
+      }
+      if t.up_to_units >= 0 {
+        let prev_cap = t.up_to_units
+      }
+    }
+  }
+  return total_cents
+}
+
+pub fn billing_rate_volume(tiers: List<PriceTier>, units: Int) : Int {
+  if units <= 0 || tiers.len() == 0 {
+    return 0
+  }
+  let chosen_price = tiers[tiers.len() - 1].unit_price_cents
+  let found = false
+  let n = tiers.len()
+  for i in 0..n {
+    if !found {
+      let t = tiers[i]
+      if t.up_to_units < 0 || units <= t.up_to_units {
+        let chosen_price = t.unit_price_cents
+        let found = true
+      }
+    }
+  }
+  return units * chosen_price
+}
+
+pub fn billing_prorate_amount(amount_cents: Int, active_ticks: Int, total_ticks: Int) : Int {
+  if amount_cents <= 0 || active_ticks <= 0 || total_ticks <= 0 {
+    return 0
+  }
+  let clamped = if active_ticks > total_ticks { total_ticks } else { active_ticks }
+  return amount_cents * clamped / total_ticks
+}
+
+// ── Invoicing, Revenue Recognition & Dunning ──────────────────────────────
+
+pub fn billing_generate_invoice(
+engine: BillingEngine,
+sub_id: String,
+invoice_id: String,
+period_start: Int,
+period_end: Int,
+) : BillingEngine {
+  let next_subs : List<Subscription> = []
+  let created_inv : Option<Invoice> = Option::None
+  let sn = engine.subscriptions.len()
+
+  for i in 0..sn {
+    let sub = engine.subscriptions[i]
+    if sub.sub_id == sub_id {
+      let units = billing_aggregate_window_units(engine.events, sub.customer_id, period_start, period_end)
+      let raw_charge = match sub.model {
+        PricingModel::GraduatedTiered => billing_rate_graduated(sub.tiers, units),
+        PricingModel::VolumeDiscount => billing_rate_volume(sub.tiers, units),
+        PricingModel::PrepayDrawdown => billing_rate_graduated(sub.tiers, units),
+      }
+      let active_ticks = period_end - period_start
+      let cycle_ticks = sub.cycle_end_tick - sub.cycle_start_tick
+      let prorated_charge = if cycle_ticks > 0 && active_ticks < cycle_ticks {
+        billing_prorate_amount(raw_charge, active_ticks, cycle_ticks)
+      } else {
+        raw_charge
+      }
+
+      let net_charge = prorated_charge
+      let next_prepay = sub.prepay_remaining_cents
+      let is_prepay = match sub.model { PricingModel::PrepayDrawdown => true, _ => false }
+      if is_prepay && next_prepay > 0 {
+        let drawn = if prorated_charge < next_prepay { prorated_charge } else { next_prepay }
+        let next_prepay = next_prepay - drawn
+        let net_charge = prorated_charge - drawn
+      }
+
+      let tax_cents = net_charge * engine.tax_bps / 10000
+      let total_cents = net_charge + tax_cents
+      let line = InvoiceLine {
+        description: "Usage charge (" + sub.sub_id + ")",
+        units: units,
+        amount_cents: net_charge,
+      }
+      let created_inv = Option::Some(Invoice {
+        invoice_id: invoice_id,
+        customer_id: sub.customer_id,
+        period_start: period_start,
+        period_end: period_end,
+        lines: [line],
+        subtotal_cents: net_charge,
+        tax_bps: engine.tax_bps,
+        tax_cents: tax_cents,
+        total_cents: total_cents,
+        status: InvoiceStatus::Issued,
+        recognized_cents: 0,
+        deferred_cents: total_cents,
+      })
+      let next_subs = push(next_subs, Subscription {
+        sub_id: sub.sub_id,
+        customer_id: sub.customer_id,
+        model: sub.model,
+        tiers: sub.tiers,
+        prepay_cents: sub.prepay_cents,
+        prepay_remaining_cents: next_prepay,
+        cycle_start_tick: sub.cycle_start_tick,
+        cycle_end_tick: sub.cycle_end_tick,
+        dunning_stage: sub.dunning_stage,
+      })
+    } else {
+      let next_subs = push(next_subs, sub)
+    }
+  }
+
+  let next_invs = match created_inv {
+    Option::Some(inv) => push(engine.invoices, inv),
+    Option::None => engine.invoices,
+  }
+
+  return BillingEngine {
+    subscriptions: next_subs,
+    events: engine.events,
+    seen_event_ids: engine.seen_event_ids,
+    invoices: next_invs,
+    tax_bps: engine.tax_bps,
+  }
+}
+
+pub fn billing_recognize_revenue(inv: Invoice, elapsed_ticks: Int, total_ticks: Int) : Invoice {
+  if total_ticks <= 0 || elapsed_ticks <= 0 {
+    return inv
+  }
+  let target_rec = billing_prorate_amount(inv.total_cents, elapsed_ticks, total_ticks)
+  let rec = if target_rec > inv.recognized_cents { target_rec } else { inv.recognized_cents }
+  if rec > inv.total_cents {
+    let rec = inv.total_cents
+  }
+  return Invoice {
+    invoice_id: inv.invoice_id,
+    customer_id: inv.customer_id,
+    period_start: inv.period_start,
+    period_end: inv.period_end,
+    lines: inv.lines,
+    subtotal_cents: inv.subtotal_cents,
+    tax_bps: inv.tax_bps,
+    tax_cents: inv.tax_cents,
+    total_cents: inv.total_cents,
+    status: inv.status,
+    recognized_cents: rec,
+    deferred_cents: inv.total_cents - rec,
+  }
+}
+
+pub fn billing_advance_dunning(sub: Subscription, days_overdue: Int) : Subscription {
+  let next_stage = if days_overdue <= 0 {
+    DunningStage::Current
+  } else {
+    if days_overdue <= 7 {
+      DunningStage::Reminder1
+    } else {
+      if days_overdue <= 15 {
+        DunningStage::Reminder2
+      } else {
+        if days_overdue <= 30 {
+          DunningStage::FinalNotice
+        } else {
+          DunningStage::Suspended
+        }
+      }
+    }
+  }
+  return Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    model: sub.model,
+    tiers: sub.tiers,
+    prepay_cents: sub.prepay_cents,
+    prepay_remaining_cents: sub.prepay_remaining_cents,
+    cycle_start_tick: sub.cycle_start_tick,
+    cycle_end_tick: sub.cycle_end_tick,
+    dunning_stage: next_stage,
+  }
+}
+
+pub fn billing_pay_invoice(engine: BillingEngine, invoice_id: String) : BillingEngine {
+  let next_invs : List<Invoice> = []
+  let n = engine.invoices.len()
+  for i in 0..n {
+    let inv = engine.invoices[i]
+    if inv.invoice_id == invoice_id {
+      let next_invs = push(next_invs, Invoice {
+        invoice_id: inv.invoice_id,
+        customer_id: inv.customer_id,
+        period_start: inv.period_start,
+        period_end: inv.period_end,
+        lines: inv.lines,
+        subtotal_cents: inv.subtotal_cents,
+        tax_bps: inv.tax_bps,
+        tax_cents: inv.tax_cents,
+        total_cents: inv.total_cents,
+        status: InvoiceStatus::Paid,
+        recognized_cents: inv.recognized_cents,
+        deferred_cents: inv.deferred_cents,
+      })
+    } else {
+      let next_invs = push(next_invs, inv)
+    }
+  }
+  return BillingEngine {
+    subscriptions: engine.subscriptions,
+    events: engine.events,
+    seen_event_ids: engine.seen_event_ids,
+    invoices: next_invs,
+    tax_bps: engine.tax_bps,
+  }
+}

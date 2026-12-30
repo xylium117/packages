@@ -1,0 +1,30 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/loan-servicing`.
+
+use src::lib
+
+test pruned_negative_principal_and_escrow_overdraft {
+  originate_loan(500000, 50000)
+  // Paying more principal than outstanding violates NonNegativePrincipal -> pruned
+  apply_payment(600000, 1000, 0)
+  assert PrincipalOutstandingCents(2) == 500000
+
+  // Disbursing more than escrow balance violates NonNegativeEscrow -> pruned
+  disburse_escrow(100000)
+  assert EscrowBalanceCents(3) == 50000
+}
+
+test adversarial_escrow_shortage_and_invalid_forbearance_exit {
+  let p0 = portfolio_new()
+  let p1 = match originate_new_loan(p0, 10, 1, 1000000, 500, 60, 10000, 20000, 10) {
+    Option::Some(x) => x,
+    Option::None => p0,
+  }
+  // Escrow disbursement exceeding balance rejected
+  assert disburse_escrow_bill(p1, 10, 25000).is_none()
+
+  // Exiting forbearance when loan is Current rejected
+  assert exit_forbearance_capitalize(p1, 10).is_none()
+
+  // Zero or negative payment rejected
+  assert service_monthly_payment(p1, 10, 0).is_none()
+}

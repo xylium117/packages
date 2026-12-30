@@ -1,0 +1,63 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/container-sched`.
+
+use src::lib
+
+fn test_rejects_untolerated_taint_and_quota_overflow() : Bool {
+  let nodes = [
+    ClusterNode {
+      node_id: "tainted", zone: "z1", cpu_cap_mc: 4000, mem_cap_mb: 4096,
+      cpu_used_mc: 0, mem_used_mb: 0, taints: ["dedicated=gpu"], labels: [],
+    },
+  ]
+  let sched = scheduler_new(nodes)
+  let quota = NamespaceQuota {
+    namespace: "dev", max_cpu_mc: 500, max_mem_mb: 1024, max_pods: 2,
+    used_cpu_mc: 0, used_mem_mb: 0, used_pods: 0,
+  }
+  let sched = set_namespace_quota(sched, quota)
+
+  let untolerated = PodSpec {
+    pod_id: "p1", namespace: "prod", app_label: "a",
+    cpu_req_mc: 500, mem_req_mb: 512, priority: 10,
+    tolerations: [], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let over_quota = PodSpec {
+    pod_id: "p2", namespace: "dev", app_label: "b",
+    cpu_req_mc: 1000, mem_req_mb: 512, priority: 10,
+    tolerations: ["dedicated=gpu"], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let r1 = schedule_pod(sched, untolerated)
+  let o1 = r1[1]
+  let r2 = schedule_pod(sched, over_quota)
+  let o2 = r2[1]
+  return !o1.scheduled && !o2.scheduled
+}
+
+fn test_gang_rollback_on_partial_failure() : Bool {
+  let nodes = [
+    ClusterNode {
+      node_id: "n1", zone: "z1", cpu_cap_mc: 1000, mem_cap_mb: 1024,
+      cpu_used_mc: 0, mem_used_mb: 0, taints: [], labels: [],
+    },
+  ]
+  let sched = scheduler_new(nodes)
+  let g1 = PodSpec {
+    pod_id: "g1", namespace: "ml", app_label: "g",
+    cpu_req_mc: 600, mem_req_mb: 512, priority: 50,
+    tolerations: [], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let g2 = PodSpec {
+    pod_id: "g2", namespace: "ml", app_label: "g",
+    cpu_req_mc: 600, mem_req_mb: 512, priority: 50,
+    tolerations: [], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let gang_res = schedule_gang(sched, [g1, g2])
+  let after_sched = gang_res[0]
+  let ok = gang_res[1]
+  return !ok && after_sched.placements.len() == 0 && scheduler_invariants_hold(after_sched)
+}
+
+test adversarial_taints_quota_and_gang_atomicity {
+  assert test_rejects_untolerated_taint_and_quota_overflow()
+  assert test_gang_rollback_on_partial_failure()
+}

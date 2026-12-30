@@ -1,0 +1,38 @@
+/// End-to-end demonstration of `@veyll/supply-chain`.
+
+use src::lib
+
+fn unwrap_sc(opt: Option<SupplyLedger>, fb: SupplyLedger) : SupplyLedger {
+  return match opt {
+    Option::Some(l) => l,
+    Option::None => fb,
+  }
+}
+
+fn run_supply_chain_demo() : Bool {
+  let s0 = supply_ledger_new(2, 8)
+  let s1 = unwrap_sc(register_lot(s0, "LOT-API-1", "API-CELL", 100, "Lab-A", 100), s0)
+  let s2 = unwrap_sc(register_lot(s1, "LOT-VIAL-1", "GLASS-VIAL", 100, "GlassCo", 110), s1)
+  let s3 = unwrap_sc(assemble_bom(
+  s2,
+  "LOT-VAX-99",
+  "VAX-DOSE",
+  50,
+  ["LOT-API-1", "LOT-VIAL-1"],
+  [50, 50],
+  "FillPlant",
+  200
+  ), s2)
+  let s4 = unwrap_sc(transfer_custody(s3, "LOT-VAX-99", "FillPlant", "ColdCarrier", 300), s3)
+  let s5 = unwrap_sc(record_temperature(s4, "LOT-VAX-99", 5, 350), s4)
+
+  let rep = trace_upstream_lineage(s5, "LOT-VAX-99")
+  return rep.custody_verified &&
+  !rep.has_quarantined_ancestor &&
+  len(rep.ancestor_lots) == 2 &&
+  len(s5.excursions) == 0
+}
+
+test demo_supply_chain_traceability {
+  assert run_supply_chain_demo()
+}

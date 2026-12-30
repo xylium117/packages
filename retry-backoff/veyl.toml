@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/retry-backoff"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic exponential and Fibonacci backoff engines with full, equal, and decorrelated SplitMix64 jitter, retry budgets, and hedging timers."
+license = "MIT OR Apache-2.0"
+keywords = ["retry", "backoff", "jitter", "splitmix64", "hedging", "budget", "resilience"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeAttempts = "forall t: RetryAttempt(t) >= 0"
+AttemptsWithinMax = "forall t: RetryAttempt(t) <= MaxRetries(t)"
+NonNegativeBudget = "forall t: RetryBudgetTokens(t) >= 0"
+NonNegativeHedges = "forall t: HedgeCount(t) >= 0"

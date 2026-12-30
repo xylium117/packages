@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/pbft-core"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "PBFT and HotStuff-style Byzantine consensus with view changes, quorum certificates, checkpoint proofs, and equivocation slashing."
+license = "MIT OR Apache-2.0"
+keywords = ["pbft", "hotstuff", "bft", "byzantine", "qc", "view-change", "checkpoint", "slashing"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/quorum-rules" = { version = "1.0.0", path = "../quorum-rules" }
+"@core/merkle-tree" = { version = "1.0.0", path = "../merkle-tree" }
+
+[constraints]
+ByzantineQuorumBound = "forall t: PbftClusterSize(t) >= 3 * PbftFaultBound(t) + 1 && PbftQuorumSize(t) >= 2 * PbftFaultBound(t) + 1"
+MonotonicView = "forall t: PbftView(t) >= PbftPrevView(t)"
+CheckpointWithinSequence = "forall t: PbftCheckpointSeq(t) <= PbftCommitSeq(t)"
+SlashedNodesBounded = "forall t: PbftSlashedCount(t) <= PbftFaultBound(t)"
+MonotonicPbftTick = "forall t: PbftTick(t) >= 0"

@@ -1,0 +1,610 @@
+/// `@veyll/crdt-graphs` — Add/Remove-Wins General Graph & DAG CRDTs (Strand).
+///
+/// Implements:
+/// - `CrdtGraph`: General directed graph CRDT with `GraphBias::AddWins` or `GraphBias::RemoveWins`
+/// - `CrdtDag`: DAG CRDT with local cycle rejection, deterministic cycle-breaking on merge,
+///   and topological ordering preservation via `std::graph::graph_topo_sort`
+/// - `cgraph_diff`: Structural vertex/edge merge diffs
+
+use std::collections
+use std::graph
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state VertexCount(t) : Int = 0
+state EdgeCount(t) : Int = 0
+state IsAcyclic(t) : Int = 1
+state GraphEpoch(t) : Int = 1
+
+constraint NonNegativeVertices {
+  forall t: VertexCount(t) >= 0
+}
+
+constraint NonNegativeEdges {
+  forall t: EdgeCount(t) >= 0
+}
+
+constraint DagAcyclic {
+  forall t: IsAcyclic(t) == 1
+}
+
+constraint PositiveGraphEpoch {
+  forall t: GraphEpoch(t) >= 1
+}
+
+branch graph_mutate(v_delta: Int, e_delta: Int, acyclic: Int) {
+  commit ~> VertexCount(t + 1) = VertexCount(t) + v_delta
+  commit ~> EdgeCount(t + 1) = EdgeCount(t) + e_delta
+  commit ~> IsAcyclic(t + 1) = acyclic
+  commit ~> GraphEpoch(t + 1) = GraphEpoch(t) + 1
+  revert ~> VertexCount(t + 1) = VertexCount(t)
+  revert ~> EdgeCount(t + 1) = EdgeCount(t)
+  revert ~> IsAcyclic(t + 1) = IsAcyclic(t)
+  revert ~> GraphEpoch(t + 1) = GraphEpoch(t)
+}
+
+// ── Bias, Dots & Causal Context ────────────────────────────────────────────
+
+pub enum GraphBias {
+  AddWins,
+  RemoveWins,
+}
+
+pub struct GDot {
+  replica: String,
+  seq: Int,
+}
+
+pub struct GraphCausalCtx {
+  vv: Map<String, Int>,
+  cloud: List<GDot>,
+}
+
+fn gdot_eq(a: GDot, b: GDot) : Bool {
+  if a.seq != b.seq {
+    return false
+  }
+  return a.replica == b.replica
+}
+
+fn gdot_in(xs: List<GDot>, d: GDot) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if gdot_eq(xs[i], d) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn gcc_new() : GraphCausalCtx {
+  return GraphCausalCtx { vv: map_empty(), cloud: [] }
+}
+
+pub fn gcc_contains(cc: GraphCausalCtx, d: GDot) : Bool {
+  let base = map_get_or_int(cc.vv, d.replica, 0)
+  if d.seq <= base {
+    return d.seq >= 1
+  }
+  return gdot_in(cc.cloud, d)
+}
+
+fn gcc_compress(cc: GraphCausalCtx) : GraphCausalCtx {
+  let vv = cc.vv
+  let cloud = cc.cloud
+  let changed = true
+  for iter in 0..1000 {
+    if changed {
+      let changed = false
+      let next_cloud : List<GDot> = []
+      let n = cloud.len()
+      for i in 0..n {
+        let d = cloud[i]
+        let cur = map_get_or_int(vv, d.replica, 0)
+        if d.seq == cur + 1 {
+          let vv = map_insert(vv, d.replica, cur + 1)
+          let changed = true
+        } else {
+          if d.seq > cur + 1 {
+            if !gdot_in(next_cloud, d) {
+              let next_cloud = list_push(next_cloud, d)
+            }
+          }
+        }
+      }
+      let cloud = next_cloud
+    }
+  }
+  return GraphCausalCtx { vv: vv, cloud: cloud }
+}
+
+fn gcc_next_dot(cc: GraphCausalCtx, replica: String) : (GraphCausalCtx, GDot) {
+  let m = map_get_or_int(cc.vv, replica, 0)
+  let n = cc.cloud.len()
+  for i in 0..n {
+    if cc.cloud[i].replica == replica {
+      if cc.cloud[i].seq > m {
+        let m = cc.cloud[i].seq
+      }
+    }
+  }
+  let d = GDot { replica: replica, seq: m + 1 }
+  let next = gcc_compress(GraphCausalCtx { vv: cc.vv, cloud: list_push(cc.cloud, d) })
+  return (next, d)
+}
+
+fn gcc_merge(a: GraphCausalCtx, b: GraphCausalCtx) : GraphCausalCtx {
+  let vv = a.vv
+  let bkeys = map_keys(b.vv)
+  let nb = bkeys.len()
+  for i in 0..nb {
+    let k = bkeys[i]
+    let va = map_get_or_int(vv, k, 0)
+    let vb = map_get_or_int(b.vv, k, 0)
+    if vb > va {
+      let vv = map_insert(vv, k, vb)
+    }
+  }
+  let cloud : List<GDot> = []
+  let na = a.cloud.len()
+  for i in 0..na {
+    let d = a.cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !gdot_in(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  let nc = b.cloud.len()
+  for i in 0..nc {
+    let d = b.cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !gdot_in(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  return gcc_compress(GraphCausalCtx { vv: vv, cloud: cloud })
+}
+
+// ── General Graph CRDT (Add-Wins / Remove-Wins) ────────────────────────────
+
+pub struct CrdtGraph {
+  bias: GraphBias,
+  vertices: Map<String, List<GDot>>,
+  rem_vertices: Map<String, List<GDot>>,
+  edges: Map<String, List<GDot>>,
+  rem_edges: Map<String, List<GDot>>,
+  ctx: GraphCausalCtx,
+}
+
+fn edge_key(u: String, v: String) : String {
+  return u + "->" + v
+}
+
+fn str_dedup_sorted(xs: List<String>) : List<String> {
+  let sorted = list_sort_str(xs)
+  let out : List<String> = []
+  let n = sorted.len()
+  for i in 0..n {
+    if i == 0 {
+      let out = list_push(out, sorted[i])
+    } else {
+      if sorted[i] != sorted[i - 1] {
+        let out = list_push(out, sorted[i])
+      }
+    }
+  }
+  return out
+}
+
+pub fn cgraph_new(bias: GraphBias) : CrdtGraph {
+  return CrdtGraph {
+    bias: bias,
+    vertices: map_empty(),
+    rem_vertices: map_empty(),
+    edges: map_empty(),
+    rem_edges: map_empty(),
+    ctx: gcc_new(),
+  }
+}
+
+pub fn cgraph_add_vertex(g: CrdtGraph, v: String, replica: String) : CrdtGraph {
+  let step = gcc_next_dot(g.ctx, replica)
+  let d = step[1]
+  let cur = match map_lookup(g.vertices, v) { Option::Some(ds) => ds, Option::None => [] }
+  return CrdtGraph {
+    bias: g.bias,
+    vertices: map_insert(g.vertices, v, list_push(cur, d)),
+    rem_vertices: g.rem_vertices,
+    edges: g.edges,
+    rem_edges: g.rem_edges,
+    ctx: step[0],
+  }
+}
+
+pub fn cgraph_remove_vertex(g: CrdtGraph, v: String, replica: String) : CrdtGraph {
+  let step = gcc_next_dot(g.ctx, replica)
+  let d = step[1]
+  let next_rem = match g.bias {
+    GraphBias::AddWins => g.rem_vertices,
+    GraphBias::RemoveWins => {
+      let prev = match map_lookup(g.rem_vertices, v) { Option::Some(ds) => ds, Option::None => [] }
+      map_insert(g.rem_vertices, v, list_push(prev, d))
+    },
+  }
+  return CrdtGraph {
+    bias: g.bias,
+    vertices: map_remove(g.vertices, v),
+    rem_vertices: next_rem,
+    edges: g.edges,
+    rem_edges: g.rem_edges,
+    ctx: step[0],
+  }
+}
+
+pub fn cgraph_add_edge(g: CrdtGraph, u: String, v: String, replica: String) : CrdtGraph {
+  let g1 = if !cgraph_has_vertex(g, u) { cgraph_add_vertex(g, u, replica) } else { g }
+  let g2 = if !cgraph_has_vertex(g1, v) { cgraph_add_vertex(g1, v, replica) } else { g1 }
+  let step = gcc_next_dot(g2.ctx, replica)
+  let d = step[1]
+  let ek = edge_key(u, v)
+  let cur = match map_lookup(g2.edges, ek) { Option::Some(ds) => ds, Option::None => [] }
+  return CrdtGraph {
+    bias: g2.bias,
+    vertices: g2.vertices,
+    rem_vertices: g2.rem_vertices,
+    edges: map_insert(g2.edges, ek, list_push(cur, d)),
+    rem_edges: g2.rem_edges,
+    ctx: step[0],
+  }
+}
+
+pub fn cgraph_remove_edge(g: CrdtGraph, u: String, v: String, replica: String) : CrdtGraph {
+  let ek = edge_key(u, v)
+  let step = gcc_next_dot(g.ctx, replica)
+  let d = step[1]
+  let next_rem = match g.bias {
+    GraphBias::AddWins => g.rem_edges,
+    GraphBias::RemoveWins => {
+      let prev = match map_lookup(g.rem_edges, ek) { Option::Some(ds) => ds, Option::None => [] }
+      map_insert(g.rem_edges, ek, list_push(prev, d))
+    },
+  }
+  return CrdtGraph {
+    bias: g.bias,
+    vertices: g.vertices,
+    rem_vertices: g.rem_vertices,
+    edges: map_remove(g.edges, ek),
+    rem_edges: next_rem,
+    ctx: step[0],
+  }
+}
+
+pub fn cgraph_has_vertex(g: CrdtGraph, v: String) : Bool {
+  let add_ds = match map_lookup(g.vertices, v) { Option::Some(ds) => ds, Option::None => [] }
+  if add_ds.len() == 0 {
+    return false
+  }
+  return match g.bias {
+    GraphBias::AddWins => true,
+    GraphBias::RemoveWins => {
+      let rem_ds = match map_lookup(g.rem_vertices, v) { Option::Some(ds) => ds, Option::None => [] }
+      rem_ds.len() == 0
+    },
+  }
+}
+
+pub fn cgraph_has_edge(g: CrdtGraph, u: String, v: String) : Bool {
+  if !cgraph_has_vertex(g, u) || !cgraph_has_vertex(g, v) {
+    return false
+  }
+  let ek = edge_key(u, v)
+  let add_ds = match map_lookup(g.edges, ek) { Option::Some(ds) => ds, Option::None => [] }
+  if add_ds.len() == 0 {
+    return false
+  }
+  return match g.bias {
+    GraphBias::AddWins => true,
+    GraphBias::RemoveWins => {
+      let rem_ds = match map_lookup(g.rem_edges, ek) { Option::Some(ds) => ds, Option::None => [] }
+      rem_ds.len() == 0
+    },
+  }
+}
+
+fn merge_dot_map_add_wins(
+ma: Map<String, List<GDot>>,
+mb: Map<String, List<GDot>>,
+ca: GraphCausalCtx,
+cb: GraphCausalCtx
+) : Map<String, List<GDot>> {
+  let keys = str_dedup_sorted(list_concat(map_keys(ma), map_keys(mb)))
+  let out : Map<String, List<GDot>> = map_empty()
+  let nk = keys.len()
+  for i in 0..nk {
+    let k = keys[i]
+    let da = match map_lookup(ma, k) { Option::Some(v) => v, Option::None => [] }
+    let db = match map_lookup(mb, k) { Option::Some(v) => v, Option::None => [] }
+    let keep : List<GDot> = []
+    let na = da.len()
+    for j in 0..na {
+      let d = da[j]
+      if gdot_in(db, d) || !gcc_contains(cb, d) {
+        if !gdot_in(keep, d) {
+          let keep = list_push(keep, d)
+        }
+      }
+    }
+    let nb = db.len()
+    for j in 0..nb {
+      let d = db[j]
+      if !gcc_contains(ca, d) {
+        if !gdot_in(keep, d) {
+          let keep = list_push(keep, d)
+        }
+      }
+    }
+    if keep.len() > 0 {
+      let out = map_insert(out, k, keep)
+    }
+  }
+  return out
+}
+
+fn merge_dot_map_union(
+ma: Map<String, List<GDot>>,
+mb: Map<String, List<GDot>>
+) : Map<String, List<GDot>> {
+  let keys = str_dedup_sorted(list_concat(map_keys(ma), map_keys(mb)))
+  let out : Map<String, List<GDot>> = map_empty()
+  let nk = keys.len()
+  for i in 0..nk {
+    let k = keys[i]
+    let da = match map_lookup(ma, k) { Option::Some(v) => v, Option::None => [] }
+    let db = match map_lookup(mb, k) { Option::Some(v) => v, Option::None => [] }
+    let keep = da
+    let nb = db.len()
+    for j in 0..nb {
+      if !gdot_in(keep, db[j]) {
+        let keep = list_push(keep, db[j])
+      }
+    }
+    if keep.len() > 0 {
+      let out = map_insert(out, k, keep)
+    }
+  }
+  return out
+}
+
+pub fn cgraph_merge(a: CrdtGraph, b: CrdtGraph) : CrdtGraph {
+  return CrdtGraph {
+    bias: a.bias,
+    vertices: merge_dot_map_add_wins(a.vertices, b.vertices, a.ctx, b.ctx),
+    rem_vertices: merge_dot_map_union(a.rem_vertices, b.rem_vertices),
+    edges: merge_dot_map_add_wins(a.edges, b.edges, a.ctx, b.ctx),
+    rem_edges: merge_dot_map_union(a.rem_edges, b.rem_edges),
+    ctx: gcc_merge(a.ctx, b.ctx),
+  }
+}
+
+pub fn cgraph_vertices(g: CrdtGraph) : List<String> {
+  let keys = map_keys(g.vertices)
+  let out : List<String> = []
+  let n = keys.len()
+  for i in 0..n {
+    if cgraph_has_vertex(g, keys[i]) {
+      let out = list_push(out, keys[i])
+    }
+  }
+  return out
+}
+
+pub fn cgraph_edge_list(g: CrdtGraph) : List<(String, String)> {
+  let vs = cgraph_vertices(g)
+  let n = vs.len()
+  let out : List<(String, String)> = []
+  for i in 0..n {
+    for j in 0..n {
+      if cgraph_has_edge(g, vs[i], vs[j]) {
+        let out = list_push(out, (vs[i], vs[j]))
+      }
+    }
+  }
+  return out
+}
+
+/// Materialize a `CrdtGraph` into a `std::graph::Graph`.
+pub fn cgraph_to_std_graph(g: CrdtGraph) : Graph {
+  let sg = graph_new()
+  let vs = cgraph_vertices(g)
+  let nv = vs.len()
+  for i in 0..nv {
+    let sg = graph_add_node(sg, vs[i])
+  }
+  let es = cgraph_edge_list(g)
+  let ne = es.len()
+  for i in 0..ne {
+    let sg = graph_add_edge(sg, es[i][0], es[i][1])
+  }
+  return sg
+}
+
+// ── Merge Diffs ────────────────────────────────────────────────────────────
+
+pub enum GraphDiffKind {
+  VertexAdded,
+  VertexRemoved,
+  EdgeAdded,
+  EdgeRemoved,
+}
+
+pub struct GraphDiffEntry {
+  kind: GraphDiffKind,
+  u: String,
+  v: String,
+}
+
+pub fn cgraph_diff(before: CrdtGraph, after: CrdtGraph) : List<GraphDiffEntry> {
+  let out : List<GraphDiffEntry> = []
+  let va = cgraph_vertices(before)
+  let vb = cgraph_vertices(after)
+  let all_v = str_dedup_sorted(list_concat(va, vb))
+  let nv = all_v.len()
+  for i in 0..nv {
+    let v = all_v[i]
+    let in_a = cgraph_has_vertex(before, v)
+    let in_b = cgraph_has_vertex(after, v)
+    if !in_a && in_b {
+      let out = list_push(out, GraphDiffEntry { kind: GraphDiffKind::VertexAdded, u: v, v: "" })
+    }
+    if in_a && !in_b {
+      let out = list_push(out, GraphDiffEntry { kind: GraphDiffKind::VertexRemoved, u: v, v: "" })
+    }
+  }
+  for i in 0..nv {
+    for j in 0..nv {
+      let u = all_v[i]
+      let v = all_v[j]
+      let e_a = cgraph_has_edge(before, u, v)
+      let e_b = cgraph_has_edge(after, u, v)
+      if !e_a && e_b {
+        let out = list_push(out, GraphDiffEntry { kind: GraphDiffKind::EdgeAdded, u: u, v: v })
+      }
+      if e_a && !e_b {
+        let out = list_push(out, GraphDiffEntry { kind: GraphDiffKind::EdgeRemoved, u: u, v: v })
+      }
+    }
+  }
+  return out
+}
+
+// ── DAG CRDT with Deterministic Cycle-Breaking & Topological Order ─────────
+
+pub struct CrdtDag {
+  graph: CrdtGraph,
+}
+
+pub fn cdag_new(bias: GraphBias) : CrdtDag {
+  return CrdtDag { graph: cgraph_new(bias) }
+}
+
+pub fn cdag_add_vertex(d: CrdtDag, v: String, replica: String) : CrdtDag {
+  return CrdtDag { graph: cgraph_add_vertex(d.graph, v, replica) }
+}
+
+pub fn cdag_remove_edge(d: CrdtDag, u: String, v: String, replica: String) : CrdtDag {
+  return CrdtDag { graph: cgraph_remove_edge(d.graph, u, v, replica) }
+}
+
+/// Add directed edge `u -> v` if it does not create a cycle; returns `Option::None` on cycle.
+pub fn cdag_add_edge(d: CrdtDag, u: String, v: String, replica: String) : Option<CrdtDag> {
+  if u == v {
+    return Option::None
+  }
+  let sg = cgraph_to_std_graph(d.graph)
+  if graph_has_path(sg, v, u) {
+    return Option::None
+  }
+  return Option::Some(CrdtDag { graph: cgraph_add_edge(d.graph, u, v, replica) })
+}
+
+pub fn cdag_is_acyclic(d: CrdtDag) : Bool {
+  let sg = cgraph_to_std_graph(d.graph)
+  return match graph_topo_sort(sg) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+pub fn cdag_topo_order(d: CrdtDag) : Result<List<String>, String> {
+  return graph_topo_sort(cgraph_to_std_graph(d.graph))
+}
+
+fn edge_min_dot_score(g: CrdtGraph, u: String, v: String) : (Int, String) {
+  let ds = match map_lookup(g.edges, edge_key(u, v)) {
+    Option::Some(xs) => xs,
+    Option::None => [],
+  }
+  if ds.len() == 0 {
+    return (0, "")
+  }
+  let best_seq = ds[0].seq
+  let best_rep = ds[0].replica
+  let n = ds.len()
+  for i in 1..n {
+    if ds[i].seq < best_seq {
+      let best_seq = ds[i].seq
+      let best_rep = ds[i].replica
+    } else {
+      if ds[i].seq == best_seq {
+        if ds[i].replica < best_rep {
+          let best_rep = ds[i].replica
+        }
+      }
+    }
+  }
+  return (best_seq, best_rep)
+}
+
+/// Merge two DAG CRDTs and deterministically break any concurrent cycles so topological order is preserved.
+pub fn cdag_merge(a: CrdtDag, b: CrdtDag, resolver_replica: String) : CrdtDag {
+  let merged = cgraph_merge(a.graph, b.graph)
+  for step in 0..500 {
+    let sg = cgraph_to_std_graph(merged)
+    let is_ok = match graph_topo_sort(sg) {
+      Result::Ok(_) => true,
+      Result::Err(_) => false,
+    }
+    if is_ok {
+      return CrdtDag { graph: merged }
+    }
+    // Find an edge (u, v) participating in a cycle (v can reach u) with lowest deterministic priority
+    let es = cgraph_edge_list(merged)
+    let ne = es.len()
+    let victim_u = ""
+    let victim_v = ""
+    let has_victim = false
+    let best_seq = 0
+    let best_rep = ""
+    for i in 0..ne {
+      let u = es[i][0]
+      let v = es[i][1]
+      if graph_has_path(sg, v, u) {
+        let sc = edge_min_dot_score(merged, u, v)
+        if !has_victim {
+          let has_victim = true
+          let victim_u = u
+          let victim_v = v
+          let best_seq = sc[0]
+          let best_rep = sc[1]
+        } else {
+          let better = if sc[0] < best_seq {
+            true
+          } else {
+            if sc[0] == best_seq {
+              if sc[1] < best_rep {
+                true
+              } else {
+                if sc[1] == best_rep { edge_key(u, v) < edge_key(victim_u, victim_v) } else { false }
+              }
+            } else {
+              false
+            }
+          }
+          if better {
+            let victim_u = u
+            let victim_v = v
+            let best_seq = sc[0]
+            let best_rep = sc[1]
+          }
+        }
+      }
+    }
+    if !has_victim {
+      return CrdtDag { graph: merged }
+    }
+    let merged = cgraph_remove_edge(merged, victim_u, victim_v, resolver_replica)
+  }
+  return CrdtDag { graph: merged }
+}

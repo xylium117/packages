@@ -1,0 +1,7 @@
+.veyll-cache/
+*.vyltrace
+*.log
+*.tmp
+target/
+.DS_Store
+Thumbs.db

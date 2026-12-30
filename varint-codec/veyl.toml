@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/varint-codec"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "LEB128, ZigZag, Protobuf-wire, CBOR, and canonical binary codecs with strict length/nesting bounds and fuzz-grade decoders."
+license = "MIT OR Apache-2.0"
+keywords = ["varint", "leb128", "zigzag", "protobuf", "cbor", "codec", "binary"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: CodecTick(t) >= 0"
+NonNegativeBytes = "forall t: BytesProcessed(t) >= 0"
+DepthWithinBounds = "forall t: NestingDepth(t) >= 0 && NestingDepth(t) <= MaxNestingLimit(t)"
+ValidMaxLimit = "forall t: MaxNestingLimit(t) > 0"

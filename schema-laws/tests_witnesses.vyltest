@@ -1,0 +1,69 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/schema-laws`.
+
+use std::collections
+use std::json
+use src::lib
+
+branch valid_schema_evolution() {
+  commit ~> BackwardBreaks(t + 1) = 0
+  commit ~> ForwardBreaks(t + 1) = 0
+  commit ~> DroppedRequiredFields(t + 1) = 0
+  commit ~> IllegalTypeNarrowing(t + 1) = 0
+  commit ~> RemovedEnumVariants(t + 1) = 0
+  commit ~> ContractViolations(t + 1) = 0
+  revert ~> BackwardBreaks(t + 1) = BackwardBreaks(t)
+  revert ~> ForwardBreaks(t + 1) = ForwardBreaks(t)
+  revert ~> DroppedRequiredFields(t + 1) = DroppedRequiredFields(t)
+  revert ~> IllegalTypeNarrowing(t + 1) = IllegalTypeNarrowing(t)
+  revert ~> RemovedEnumVariants(t + 1) = RemovedEnumVariants(t)
+  revert ~> ContractViolations(t + 1) = ContractViolations(t)
+}
+
+test witness_temporal_schema_laws {
+  valid_schema_evolution()
+  assert BackwardBreaks(1) == 0
+  assert ForwardBreaks(1) == 0
+  assert ContractViolations(1) == 0
+}
+
+test witness_backward_widening_and_enum_evolution {
+  let st_v1 = strset_insert(strset_insert(strset_new(), "OPEN"), "CLOSED")
+  let st_v2 = strset_insert(st_v1, "ARCHIVED")
+
+  let s1 = SchemaSpec {
+    name: "Order",
+    version: 1,
+    additional_properties: true,
+    fields: [
+      FieldSpec { name: "id", field_type: FieldType::IntType, required: true, has_default: false, enum_values: strset_new() },
+      FieldSpec { name: "status", field_type: FieldType::StringType, required: true, has_default: false, enum_values: st_v1 },
+    ],
+  }
+  let s2 = SchemaSpec {
+    name: "Order",
+    version: 2,
+    additional_properties: true,
+    fields: [
+      FieldSpec { name: "id", field_type: FieldType::NumberType, required: true, has_default: false, enum_values: strset_new() },
+      FieldSpec { name: "status", field_type: FieldType::StringType, required: true, has_default: false, enum_values: st_v2 },
+      FieldSpec { name: "note", field_type: FieldType::StringType, required: false, has_default: true, enum_values: strset_new() },
+    ],
+  }
+  assert schema_evolution_compatible(s1, s2, CompatMode::Backward)
+  assert type_widening_legal(FieldType::IntType, FieldType::NumberType)
+  assert enum_evolution_legal(st_v1, st_v2, CompatMode::Backward)
+}
+
+test witness_strict_json_contract {
+  let roles = strset_insert(strset_insert(strset_new(), "ADMIN"), "USER")
+  let s = SchemaSpec {
+    name: "User",
+    version: 1,
+    additional_properties: false,
+    fields: [
+      FieldSpec { name: "name", field_type: FieldType::StringType, required: true, has_default: false, enum_values: strset_new() },
+      FieldSpec { name: "role", field_type: FieldType::StringType, required: true, has_default: false, enum_values: roles },
+    ],
+  }
+  assert validate_json_payload(s, "{\"name\":\"Alice\",\"role\":\"ADMIN\"}")
+}

@@ -1,0 +1,66 @@
+use src::lib
+
+fn is_infeasible(s: LpStatus) : Bool {
+  return match s {
+    LpStatus::Optimal => false,
+    LpStatus::Infeasible => true,
+    LpStatus::Unbounded => false,
+  }
+}
+
+fn is_unbounded(s: LpStatus) : Bool {
+  return match s {
+    LpStatus::Optimal => false,
+    LpStatus::Infeasible => false,
+    LpStatus::Unbounded => true,
+  }
+}
+
+fn is_optimal_adv(s: LpStatus) : Bool {
+  return match s {
+    LpStatus::Optimal => true,
+    LpStatus::Infeasible => false,
+    LpStatus::Unbounded => false,
+  }
+}
+
+test pruned_negative_pivots_branch {
+  pivot_step(-3, 1)
+  assert SimplexPivots(1) == 0
+}
+
+test adversarial_infeasible_lp_farkas {
+  let a = [
+    [1.0, 1.0],
+    [1.0, 1.0],
+  ]
+  let b = [1.0, 3.0]
+  let c = [1.0, 1.0]
+  let sol = solve_standard_lp(a, b, c)
+  assert is_infeasible(sol.status)
+}
+
+test adversarial_unbounded_lp_ray {
+  let a = [
+    [1.0, -1.0, 1.0],
+  ]
+  let b = [1.0]
+  let c = [-1.0, -1.0, 0.0]
+  let sol = solve_standard_lp(a, b, c)
+  assert is_unbounded(sol.status)
+  assert sol.unbounded_ray.len() == 3
+}
+
+test adversarial_degenerate_blands_rule {
+  let a = [
+    [0.25, -8.0, -1.0, 9.0, 1.0, 0.0, 0.0],
+    [0.5, -12.0, -0.5, 3.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+  ]
+  let b = [0.0, 0.0, 1.0]
+  let c = [-0.75, 20.0, -0.5, 6.0, 0.0, 0.0, 0.0]
+  let sol = solve_standard_lp(a, b, c)
+  assert is_optimal_adv(sol.status)
+  assert sol.pivots < 50
+  assert sol.duality_gap < 0.00000010
+}

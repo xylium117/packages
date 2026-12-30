@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/autodiff"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Forward-mode dual numbers and reverse-mode tape-based automatic differentiation with checkpointing and gradient checks"
+license = "MIT OR Apache-2.0"
+keywords = ["autodiff", "dual-numbers", "tape", "backpropagation", "gradient", "checkpointing"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NodesNonNeg = "forall t: TapeNodesCount(t) >= 0"
+PassesNonNeg = "forall t: BackwardPasses(t) >= 0"
+CheckpointsNonNeg = "forall t: CheckpointsActive(t) >= 0"

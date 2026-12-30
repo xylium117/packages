@@ -1,0 +1,60 @@
+/// Integration tests for `@veyll/reconciliation`.
+
+use src::lib
+
+test two_way_reconciliation_exact_and_fuzzy {
+  let left: List<ReconEntry> = [
+    ReconEntry { entry_id: "L1", source: SourceKind::InternalLedger, amount_cents: 10000, currency: "USD", day_idx: 1, ref_code: "R1" },
+    ReconEntry { entry_id: "L2", source: SourceKind::InternalLedger, amount_cents: 20000, currency: "USD", day_idx: 1, ref_code: "R2" },
+  ]
+  let right: List<ReconEntry> = [
+    ReconEntry { entry_id: "B1", source: SourceKind::BankStatement, amount_cents: 10000, currency: "USD", day_idx: 1, ref_code: "R1" },
+    ReconEntry { entry_id: "B2", source: SourceKind::BankStatement, amount_cents: 19995, currency: "USD", day_idx: 2, ref_code: "R2" },
+  ]
+  let tol = MatchTolerance { amount_tol_cents: 10, date_window_days: 2, require_ref_on_fuzzy: true }
+  let res = reconcile_two_way(left, right, tol)
+  assert res.clean
+  assert res.matches.len() == 2
+  assert res.exceptions.len() == 0
+  assert res.net_break_cents == 0
+  assert res.audit_events.len() == 2
+}
+
+test three_way_reconciliation_detects_unmatched {
+  let ledger: List<ReconEntry> = [
+    ReconEntry { entry_id: "L1", source: SourceKind::InternalLedger, amount_cents: 5000, currency: "EUR", day_idx: 5, ref_code: "A" },
+  ]
+  let psp: List<ReconEntry> = [
+    ReconEntry { entry_id: "P1", source: SourceKind::PSPSettlement, amount_cents: 5000, currency: "EUR", day_idx: 5, ref_code: "A" },
+  ]
+  let bank: List<ReconEntry> = [
+    ReconEntry { entry_id: "B1", source: SourceKind::BankStatement, amount_cents: 5000, currency: "EUR", day_idx: 5, ref_code: "A" },
+    ReconEntry { entry_id: "B2", source: SourceKind::BankStatement, amount_cents: 1200, currency: "EUR", day_idx: 5, ref_code: "FEE" },
+  ]
+  let tol = MatchTolerance { amount_tol_cents: 5, date_window_days: 1, require_ref_on_fuzzy: true }
+  let res = reconcile_three_way(ledger, psp, bank, tol)
+  assert !res.clean
+  assert res.exceptions.len() == 1
+  assert res.net_break_cents == -1200
+}
+
+test exception_resolution_branch_writeoff_and_escalate {
+  let small_exc = ReconException { entry_id: "E1", source: SourceKind::BankStatement, amount_cents: 5, exc_status: ExceptionStatus::Open, reason: "FX_ROUNDING" }
+  let large_exc = ReconException { entry_id: "E2", source: SourceKind::BankStatement, amount_cents: 50000, exc_status: ExceptionStatus::Open, reason: "MISSING_WIRE" }
+
+  let s1 = eval_resolve_exception(small_exc, 100)
+  let ok1 = match s1 {
+    ExceptionStatus::ApprovedWriteOff => true,
+    _ => false,
+  }
+  assert ok1
+
+  let s2 = eval_resolve_exception(large_exc, 100)
+  let ok2 = match s2 {
+    ExceptionStatus::Escalated => true,
+    _ => false,
+  }
+  assert ok2
+  resolve_exception_tx(5, 100)
+  revert_exception_tx()
+}

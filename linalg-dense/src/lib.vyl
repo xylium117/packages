@@ -1,0 +1,715 @@
+/// `@veyll/linalg-dense` — General N x M Dense Linear Algebra (LU, Cholesky, QR, Jacobi Eigen, SVD, Pinv).
+
+use std::linalg
+use std::collections
+use std::math
+
+state FactorizationsDone(t) : Int = 0
+state IllConditionedWarnings(t) : Int = 0
+
+constraint NonNegativeFactorizations {
+  forall t: FactorizationsDone(t) >= 0
+}
+
+constraint NonNegativeWarnings {
+  forall t: IllConditionedWarnings(t) >= 0
+}
+
+branch record_factorization(is_ill: Int) {
+  commit ~> FactorizationsDone(t + 1) = FactorizationsDone(t) + 1
+  commit ~> IllConditionedWarnings(t + 1) = IllConditionedWarnings(t) + is_ill
+  revert ~> FactorizationsDone(t + 1) = FactorizationsDone(t)
+  revert ~> IllConditionedWarnings(t + 1) = IllConditionedWarnings(t)
+}
+
+pub struct DenseMat {
+  rows: Int,
+  cols: Int,
+  data: List<Float>,
+}
+
+pub struct LuResult {
+  l: DenseMat,
+  u: DenseMat,
+  perm: List<Int>,
+  sign: Float,
+  singular: Bool,
+}
+
+pub struct CholResult {
+  l: DenseMat,
+  is_spd: Bool,
+}
+
+pub struct QrResult {
+  q: DenseMat,
+  r: DenseMat,
+}
+
+pub struct EigenResult {
+  values: List<Float>,
+  vectors: DenseMat,
+}
+
+pub struct SvdResult {
+  u: DenseMat,
+  s: List<Float>,
+  vt: DenseMat,
+  cond: Float,
+  rank: Int,
+}
+
+fn newton_sqrt(x: Float) : Float {
+  if x <= 0.0 {
+    return 0.0
+  }
+  let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+  for _i in 0..45 {
+    let g = 0.5 * (g + x / g)
+  }
+  return g
+}
+
+pub fn mat_zeros(rows: Int, cols: Int) : DenseMat {
+  let data = []
+  let n = rows * cols
+  for _i in 0..n {
+    let data = list_push(data, 0.0)
+  }
+  return DenseMat { rows: rows, cols: cols, data: data }
+}
+
+pub fn mat_eye(n: Int) : DenseMat {
+  let d = []
+  for i in 0..n {
+    for j in 0..n {
+      if i == j {
+        let d = list_push(d, 1.0)
+      } else {
+        let d = list_push(d, 0.0)
+      }
+    }
+  }
+  return DenseMat { rows: n, cols: n, data: d }
+}
+
+pub fn mat_from_rows(rows_data: List<List<Float>>) : DenseMat {
+  let r = rows_data.len()
+  if r == 0 {
+    return mat_zeros(0, 0)
+  }
+  let c = rows_data[0].len()
+  let data = []
+  for i in 0..r {
+    for j in 0..c {
+      let data = list_push(data, rows_data[i][j])
+    }
+  }
+  return DenseMat { rows: r, cols: c, data: data }
+}
+
+pub fn mat_get(m: DenseMat, r: Int, c: Int) : Float {
+  return m.data[r * m.cols + c]
+}
+
+pub fn mat_set(m: DenseMat, r: Int, c: Int, val: Float) : DenseMat {
+  let d = list_set(m.data, r * m.cols + c, val)
+  return DenseMat { rows: m.rows, cols: m.cols, data: d }
+}
+
+pub fn mat_transpose(m: DenseMat) : DenseMat {
+  let d = []
+  for j in 0..m.cols {
+    for i in 0..m.rows {
+      let d = list_push(d, m.data[i * m.cols + j])
+    }
+  }
+  return DenseMat { rows: m.cols, cols: m.rows, data: d }
+}
+
+pub fn mat_add(a: DenseMat, b: DenseMat) : DenseMat {
+  let d = []
+  for i in 0..a.data.len() {
+    let d = list_push(d, a.data[i] + b.data[i])
+  }
+  return DenseMat { rows: a.rows, cols: a.cols, data: d }
+}
+
+pub fn mat_sub(a: DenseMat, b: DenseMat) : DenseMat {
+  let d = []
+  for i in 0..a.data.len() {
+    let d = list_push(d, a.data[i] - b.data[i])
+  }
+  return DenseMat { rows: a.rows, cols: a.cols, data: d }
+}
+
+pub fn mat_mul(a: DenseMat, b: DenseMat) : DenseMat {
+  let out = mat_zeros(a.rows, b.cols)
+  let d = out.data
+  for i in 0..a.rows {
+    for k in 0..a.cols {
+      let aik = a.data[i * a.cols + k]
+      if abs(aik) > 0.0 {
+        for j in 0..b.cols {
+          let idx = i * b.cols + j
+          let d = list_set(d, idx, d[idx] + aik * b.data[k * b.cols + j])
+        }
+      }
+    }
+  }
+  return DenseMat { rows: a.rows, cols: b.cols, data: d }
+}
+
+pub fn mat_vec(a: DenseMat, x: List<Float>) : List<Float> {
+  let out = []
+  for i in 0..a.rows {
+    let s = 0.0
+    for j in 0..a.cols {
+      let s = s + a.data[i * a.cols + j] * x[j]
+    }
+    let out = list_push(out, s)
+  }
+  return out
+}
+
+pub fn mat_norm_fro(a: DenseMat) : Float {
+  let s = 0.0
+  for i in 0..a.data.len() {
+    let s = s + a.data[i] * a.data[i]
+  }
+  return newton_sqrt(s)
+}
+
+// ── LU Decomposition with Partial Pivoting ─────────────────────────────────
+
+pub fn lu_decompose(a: DenseMat) : LuResult {
+  let n = a.rows
+  let u_data = a.data
+  let l_data = mat_eye(n).data
+  let perm = []
+  for i in 0..n {
+    let perm = list_push(perm, i)
+  }
+  let sgn = 1.0
+  let singular = false
+
+  for k in 0..n {
+    let piv_row = k
+    let max_val = abs(u_data[k * n + k])
+    for i in (k + 1)..n {
+      let v = abs(u_data[i * n + k])
+      if v > max_val {
+        let max_val = v
+        let piv_row = i
+      }
+    }
+    if max_val < 0.000000000000010 {
+      let singular = true
+    }
+    if piv_row != k {
+      let sgn = 0.0 - sgn
+      let tmp_p = perm[k]
+      let perm = list_set(perm, k, perm[piv_row])
+      let perm = list_set(perm, piv_row, tmp_p)
+      for j in 0..n {
+        let tmp_u = u_data[k * n + j]
+        let u_data = list_set(u_data, k * n + j, u_data[piv_row * n + j])
+        let u_data = list_set(u_data, piv_row * n + j, tmp_u)
+      }
+      for j in 0..k {
+        let tmp_l = l_data[k * n + j]
+        let l_data = list_set(l_data, k * n + j, l_data[piv_row * n + j])
+        let l_data = list_set(l_data, piv_row * n + j, tmp_l)
+      }
+    }
+    let diag = u_data[k * n + k]
+    if abs(diag) >= 0.000000000000010 {
+      for i in (k + 1)..n {
+        let factor = u_data[i * n + k] / diag
+        let l_data = list_set(l_data, i * n + k, factor)
+        let u_data = list_set(u_data, i * n + k, 0.0)
+        for j in (k + 1)..n {
+          let u_data = list_set(u_data, i * n + j, u_data[i * n + j] - factor * u_data[k * n + j])
+        }
+      }
+    }
+  }
+
+  return LuResult {
+    l: DenseMat { rows: n, cols: n, data: l_data },
+    u: DenseMat { rows: n, cols: n, data: u_data },
+    perm: perm,
+    sign: sgn,
+    singular: singular,
+  }
+}
+
+pub fn lu_solve(lu: LuResult, b: List<Float>) : List<Float> {
+  let n = lu.u.rows
+  let pb = []
+  for i in 0..n {
+    let pb = list_push(pb, b[lu.perm[i]])
+  }
+  let y = []
+  for i in 0..n {
+    let s = pb[i]
+    for j in 0..i {
+      let s = s - lu.l.data[i * n + j] * y[j]
+    }
+    let y = list_push(y, s)
+  }
+  let x = []
+  for _i in 0..n {
+    let x = list_push(x, 0.0)
+  }
+  let i = n - 1
+  while i >= 0 {
+    let s = y[i]
+    for j in (i + 1)..n {
+      let s = s - lu.u.data[i * n + j] * x[j]
+    }
+    let diag = lu.u.data[i * n + i]
+    if abs(diag) > 0.0000000000000010 {
+      let x = list_set(x, i, s / diag)
+    }
+    let i = i - 1
+  }
+  return x
+}
+
+pub fn lu_det(lu: LuResult) : Float {
+  let n = lu.u.rows
+  let prod = lu.sign
+  for i in 0..n {
+    let prod = prod * lu.u.data[i * n + i]
+  }
+  return prod
+}
+
+pub fn lu_inv(a: DenseMat) : (Bool, DenseMat) {
+  let n = a.rows
+  let lu = lu_decompose(a)
+  if lu.singular {
+    return (false, mat_zeros(n, n))
+  }
+  let inv_d = mat_zeros(n, n).data
+  for j in 0..n {
+    let e = []
+    for i in 0..n {
+      if i == j {
+        let e = list_push(e, 1.0)
+      } else {
+        let e = list_push(e, 0.0)
+      }
+    }
+    let col = lu_solve(lu, e)
+    for i in 0..n {
+      let inv_d = list_set(inv_d, i * n + j, col[i])
+    }
+  }
+  return (true, DenseMat { rows: n, cols: n, data: inv_d })
+}
+
+// ── Cholesky Decomposition (Symmetric Positive Definite) ───────────────────
+
+pub fn cholesky_decompose(a: DenseMat) : CholResult {
+  let n = a.rows
+  let l_d = mat_zeros(n, n).data
+  let is_spd = true
+
+  for i in 0..n {
+    for j in 0..(i + 1) {
+      let s = a.data[i * n + j]
+      for k in 0..j {
+        let s = s - l_d[i * n + k] * l_d[j * n + k]
+      }
+      if i == j {
+        if s <= 0.0000000000000010 {
+          let is_spd = false
+          let l_d = list_set(l_d, i * n + j, 0.0)
+        } else {
+          let l_d = list_set(l_d, i * n + j, newton_sqrt(s))
+        }
+      } else {
+        let diag = l_d[j * n + j]
+        if abs(diag) > 0.0000000000000010 {
+          let l_d = list_set(l_d, i * n + j, s / diag)
+        }
+      }
+    }
+  }
+  return CholResult {
+    l: DenseMat { rows: n, cols: n, data: l_d },
+    is_spd: is_spd,
+  }
+}
+
+pub fn cholesky_solve(chol: CholResult, b: List<Float>) : List<Float> {
+  let n = chol.l.rows
+  let y = []
+  for i in 0..n {
+    let s = b[i]
+    for j in 0..i {
+      let s = s - chol.l.data[i * n + j] * y[j]
+    }
+    let diag = chol.l.data[i * n + i]
+    let val = if abs(diag) > 0.0000000000000010 { s / diag } else { 0.0 }
+    let y = list_push(y, val)
+  }
+  let x = []
+  for _i in 0..n {
+    let x = list_push(x, 0.0)
+  }
+  let i = n - 1
+  while i >= 0 {
+    let s = y[i]
+    for j in (i + 1)..n {
+      let s = s - chol.l.data[j * n + i] * x[j]
+    }
+    let diag = chol.l.data[i * n + i]
+    if abs(diag) > 0.0000000000000010 {
+      let x = list_set(x, i, s / diag)
+    }
+    let i = i - 1
+  }
+  return x
+}
+
+// ── Householder QR Decomposition (N x M, N >= M) ───────────────────────────
+
+pub fn qr_decompose(a: DenseMat) : QrResult {
+  let m = a.rows
+  let n = a.cols
+  let r_d = a.data
+  let q_d = mat_eye(m).data
+  let k_lim = min(m, n)
+
+  for k in 0..k_lim {
+    let norm_sq = 0.0
+    for i in k..m {
+      let v = r_d[i * n + k]
+      let norm_sq = norm_sq + v * v
+    }
+    let norm_x = newton_sqrt(norm_sq)
+    if norm_x > 0.0000000000000010 {
+      let x0 = r_d[k * n + k]
+      let alpha = if x0 >= 0.0 { 0.0 - norm_x } else { norm_x }
+      let v = []
+      for i in k..m {
+        let v = list_push(v, r_d[i * n + k])
+      }
+      let v = list_set(v, 0, v[0] - alpha)
+      let v_sq = 0.0
+      for idx in 0..v.len() {
+        let v_sq = v_sq + v[idx] * v[idx]
+      }
+      if v_sq > 0.0000000000000000010 {
+        for j in k..n {
+          let dot = 0.0
+          for i in k..m {
+            let dot = dot + v[i - k] * r_d[i * n + j]
+          }
+          let scale = 2.0 * dot / v_sq
+          for i in k..m {
+            let r_d = list_set(r_d, i * n + j, r_d[i * n + j] - scale * v[i - k])
+          }
+        }
+        for i in 0..m {
+          let dot = 0.0
+          for j in k..m {
+            let dot = dot + q_d[i * m + j] * v[j - k]
+          }
+          let scale = 2.0 * dot / v_sq
+          for j in k..m {
+            let q_d = list_set(q_d, i * m + j, q_d[i * m + j] - scale * v[j - k])
+          }
+        }
+      }
+    }
+  }
+  return QrResult {
+    q: DenseMat { rows: m, cols: m, data: q_d },
+    r: DenseMat { rows: m, cols: n, data: r_d },
+  }
+}
+
+pub fn qr_solve(qr: QrResult, b: List<Float>) : List<Float> {
+  let m = qr.r.rows
+  let n = qr.r.cols
+  let y = []
+  for j in 0..n {
+    let s = 0.0
+    for i in 0..m {
+      let s = s + qr.q.data[i * m + j] * b[i]
+    }
+    let y = list_push(y, s)
+  }
+  let x = []
+  for _j in 0..n {
+    let x = list_push(x, 0.0)
+  }
+  let i = n - 1
+  while i >= 0 {
+    let s = y[i]
+    for j in (i + 1)..n {
+      let s = s - qr.r.data[i * n + j] * x[j]
+    }
+    let diag = qr.r.data[i * n + i]
+    if abs(diag) > 0.0000000000000010 {
+      let x = list_set(x, i, s / diag)
+    }
+    let i = i - 1
+  }
+  return x
+}
+
+// ── Symmetric Jacobi Eigen-Decomposition ───────────────────────────────────
+
+pub fn jacobi_eigen(a: DenseMat) : EigenResult {
+  let n = a.rows
+  let d = a.data
+  let v_d = mat_eye(n).data
+  let sweep = 0
+  let running = true
+
+  while sweep < 60 && running {
+    let max_off = 0.0
+    let p = 0
+    let q = 1
+    for i in 0..n {
+      for j in (i + 1)..n {
+        let val = abs(d[i * n + j])
+        if val > max_off {
+          let max_off = val
+          let p = i
+          let q = j
+        }
+      }
+    }
+    if max_off < 0.00000000000010 {
+      let running = false
+    } else {
+      let app = d[p * n + p]
+      let aqq = d[q * n + q]
+      let apq = d[p * n + q]
+      let tau = (aqq - app) / (2.0 * apq)
+      let t = if tau >= 0.0 {
+        1.0 / (tau + newton_sqrt(1.0 + tau * tau))
+      } else {
+        -1.0 / ((0.0 - tau) + newton_sqrt(1.0 + tau * tau))
+      }
+      let c = 1.0 / newton_sqrt(1.0 + t * t)
+      let s = t * c
+
+      let d = list_set(d, p * n + p, app - t * apq)
+      let d = list_set(d, q * n + q, aqq + t * apq)
+      let d = list_set(d, p * n + q, 0.0)
+      let d = list_set(d, q * n + p, 0.0)
+
+      for r in 0..n {
+        if r != p && r != q {
+          let drp = d[r * n + p]
+          let drq = d[r * n + q]
+          let nrp = c * drp - s * drq
+          let nrq = s * drp + c * drq
+          let d = list_set(d, r * n + p, nrp)
+          let d = list_set(d, p * n + r, nrp)
+          let d = list_set(d, r * n + q, nrq)
+          let d = list_set(d, q * n + r, nrq)
+        }
+      }
+      for r in 0..n {
+        let vrp = v_d[r * n + p]
+        let vrq = v_d[r * n + q]
+        let v_d = list_set(v_d, r * n + p, c * vrp - s * vrq)
+        let v_d = list_set(v_d, r * n + q, s * vrp + c * vrq)
+      }
+    }
+    let sweep = sweep + 1
+  }
+
+  let vals = []
+  for i in 0..n {
+    let vals = list_push(vals, d[i * n + i])
+  }
+  for i in 0..n {
+    let best = i
+    for j in (i + 1)..n {
+      if vals[j] > vals[best] {
+        let best = j
+      }
+    }
+    if best != i {
+      let tmp_val = vals[i]
+      let vals = list_set(vals, i, vals[best])
+      let vals = list_set(vals, best, tmp_val)
+      for r in 0..n {
+        let tmp_v = v_d[r * n + i]
+        let v_d = list_set(v_d, r * n + i, v_d[r * n + best])
+        let v_d = list_set(v_d, r * n + best, tmp_v)
+      }
+    }
+  }
+
+  return EigenResult {
+    values: vals,
+    vectors: DenseMat { rows: n, cols: n, data: v_d },
+  }
+}
+
+// ── One-Sided Jacobi SVD, Pseudo-Inverse, and Condition Number ─────────────
+
+pub fn svd_decompose(a: DenseMat) : SvdResult {
+  let m = a.rows
+  let n = a.cols
+  if m < n {
+    let svd_t = svd_decompose(mat_transpose(a))
+    return SvdResult {
+      u: mat_transpose(svd_t.vt),
+      s: svd_t.s,
+      vt: mat_transpose(svd_t.u),
+      cond: svd_t.cond,
+      rank: svd_t.rank,
+    }
+  }
+
+  let u_d = a.data
+  let v_d = mat_eye(n).data
+  let sweep = 0
+  let running = true
+
+  while sweep < 40 && running {
+    let converged = true
+    for p in 0..n {
+      for q in (p + 1)..n {
+        let alpha = 0.0
+        let beta = 0.0
+        let gamma = 0.0
+        for i in 0..m {
+          let uip = u_d[i * n + p]
+          let uiq = u_d[i * n + q]
+          let alpha = alpha + uip * uip
+          let beta = beta + uiq * uiq
+          let gamma = gamma + uip * uiq
+        }
+        let denom = newton_sqrt(alpha * beta)
+        if denom > 0.0000000000000000010 {
+          if abs(gamma) > 0.00000000000010 * denom {
+            let converged = false
+            let zeta = (beta - alpha) / (2.0 * gamma)
+            let t = if zeta >= 0.0 {
+              1.0 / (zeta + newton_sqrt(1.0 + zeta * zeta))
+            } else {
+              -1.0 / ((0.0 - zeta) + newton_sqrt(1.0 + zeta * zeta))
+            }
+            let c = 1.0 / newton_sqrt(1.0 + t * t)
+            let s = t * c
+
+            for i in 0..m {
+              let uip = u_d[i * n + p]
+              let uiq = u_d[i * n + q]
+              let u_d = list_set(u_d, i * n + p, c * uip - s * uiq)
+              let u_d = list_set(u_d, i * n + q, s * uip + c * uiq)
+            }
+            for i in 0..n {
+              let vip = v_d[i * n + p]
+              let viq = v_d[i * n + q]
+              let v_d = list_set(v_d, i * n + p, c * vip - s * viq)
+              let v_d = list_set(v_d, i * n + q, s * vip + c * viq)
+            }
+          }
+        }
+      }
+    }
+    if converged {
+      let running = false
+    }
+    let sweep = sweep + 1
+  }
+
+  let sigma = []
+  for j in 0..n {
+    let sq = 0.0
+    for i in 0..m {
+      let val = u_d[i * n + j]
+      let sq = sq + val * val
+    }
+    let s_j = newton_sqrt(sq)
+    let sigma = list_push(sigma, s_j)
+    if s_j > 0.0000000000000010 {
+      for i in 0..m {
+        let u_d = list_set(u_d, i * n + j, u_d[i * n + j] / s_j)
+      }
+    }
+  }
+
+  for i in 0..n {
+    let best = i
+    for j in (i + 1)..n {
+      if sigma[j] > sigma[best] {
+        let best = j
+      }
+    }
+    if best != i {
+      let tmp_s = sigma[i]
+      let sigma = list_set(sigma, i, sigma[best])
+      let sigma = list_set(sigma, best, tmp_s)
+      for r in 0..m {
+        let tmp_u = u_d[r * n + i]
+        let u_d = list_set(u_d, r * n + i, u_d[r * n + best])
+        let u_d = list_set(u_d, r * n + best, tmp_u)
+      }
+      for r in 0..n {
+        let tmp_v = v_d[r * n + i]
+        let v_d = list_set(v_d, r * n + i, v_d[r * n + best])
+        let v_d = list_set(v_d, r * n + best, tmp_v)
+      }
+    }
+  }
+
+  let s_max = if n > 0 { sigma[0] } else { 0.0 }
+  let s_min = if n > 0 { sigma[n - 1] } else { 0.0 }
+  let tol = 0.0000000000010 * int_to_float(max(m, n)) * s_max
+  let rank = 0
+  for j in 0..n {
+    if sigma[j] > tol {
+      let rank = rank + 1
+    }
+  }
+  let cond = if s_min > 0.0000000000000010 { s_max / s_min } else { 1000000000000000000000000000000.0 }
+
+  return SvdResult {
+    u: DenseMat { rows: m, cols: n, data: u_d },
+    s: sigma,
+    vt: mat_transpose(DenseMat { rows: n, cols: n, data: v_d }),
+    cond: cond,
+    rank: rank,
+  }
+}
+
+pub fn pinv(a: DenseMat, rcond: Float) : DenseMat {
+  let svd = svd_decompose(a)
+  let k = svd.s.len()
+  let n = a.cols
+  let s_max = if k > 0 { svd.s[0] } else { 0.0 }
+  let thresh = rcond * s_max
+
+  let vs_d = mat_zeros(n, k).data
+  for i in 0..n {
+    for j in 0..k {
+      if svd.s[j] > thresh {
+        let vs_d = list_set(vs_d, i * k + j, svd.vt.data[j * n + i] / svd.s[j])
+      }
+    }
+  }
+  let vs = DenseMat { rows: n, cols: k, data: vs_d }
+  return mat_mul(vs, mat_transpose(svd.u))
+}
+
+pub fn cond_2(a: DenseMat) : Float {
+  return svd_decompose(a).cond
+}
+
+pub fn is_well_conditioned(a: DenseMat, max_cond: Float) : Bool {
+  return cond_2(a) <= max_cond
+}

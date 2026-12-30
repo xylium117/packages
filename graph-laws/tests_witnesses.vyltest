@@ -1,0 +1,94 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/graph-laws`.
+
+use std::graph
+use src::lib
+
+branch add_planar_subdivision() {
+  commit ~> PlanarVertices(t + 1) = PlanarVertices(t) + 1
+  commit ~> PlanarEdges(t + 1) = PlanarEdges(t) + 2
+  commit ~> PlanarFaces(t + 1) = PlanarFaces(t) + 1
+  commit ~> DegreeSum(t + 1) = DegreeSum(t) + 4
+  commit ~> UndirectedEdges(t + 1) = UndirectedEdges(t) + 2
+  revert ~> PlanarVertices(t + 1) = PlanarVertices(t)
+  revert ~> PlanarEdges(t + 1) = PlanarEdges(t)
+  revert ~> PlanarFaces(t + 1) = PlanarFaces(t)
+  revert ~> DegreeSum(t + 1) = DegreeSum(t)
+  revert ~> UndirectedEdges(t + 1) = UndirectedEdges(t)
+}
+
+test witness_temporal_planar_verified {
+  add_planar_subdivision()
+  assert PlanarVertices(1) - PlanarEdges(1) + PlanarFaces(1) == 2
+  assert PlanarEdges(1) <= 3 * PlanarVertices(1) - 6
+  assert DegreeSum(1) == 2 * UndirectedEdges(1)
+}
+
+test witness_dag_and_topo_stability {
+  let g = graph_new()
+  let g = graph_add_edge(g, "entry", "a")
+  let g = graph_add_edge(g, "entry", "b")
+  let g = graph_add_edge(g, "a", "exit")
+  let g = graph_add_edge(g, "b", "exit")
+  assert is_dag(g)
+  assert dag_topo_stable(g)
+  assert all_reachable_from(g, "entry")
+  assert is_2_connected_from_root(g, "entry")
+  assert directed_handshaking_holds(g)
+}
+
+test witness_dominators_and_post_dominators {
+  let g = graph_new()
+  let g = graph_add_edge(g, "entry", "guard")
+  let g = graph_add_edge(g, "guard", "then")
+  let g = graph_add_edge(g, "guard", "else")
+  let g = graph_add_edge(g, "then", "join")
+  let g = graph_add_edge(g, "else", "join")
+  let g = graph_add_edge(g, "join", "exit")
+
+  assert dominates(g, "entry", "guard", "then")
+  assert dominates(g, "entry", "guard", "join")
+  assert !dominates(g, "entry", "then", "join")
+  assert post_dominates(g, "exit", "join", "guard")
+  assert post_dominates(g, "exit", "join", "then")
+  assert !post_dominates(g, "exit", "then", "guard")
+}
+
+test witness_planarity_bipartite_and_degrees {
+  let k4 = PlanarGraphMetrics {
+    vertices: 4,
+    edges: 6,
+    faces: 4,
+    components: 1,
+    is_simple: true,
+    is_triangle_free: false,
+  }
+  assert planar_metrics_valid(k4)
+
+  let c4 = PlanarGraphMetrics {
+    vertices: 4,
+    edges: 4,
+    faces: 2,
+    components: 1,
+    is_simple: true,
+    is_triangle_free: true,
+  }
+  assert planar_metrics_valid(c4)
+
+  let edges = [
+    ColoredEdge { u: "u1", v: "v1", color_u: PartitionColor::Left, color_v: PartitionColor::Right },
+    ColoredEdge { u: "u1", v: "v2", color_u: PartitionColor::Left, color_v: PartitionColor::Right },
+    ColoredEdge { u: "u2", v: "v1", color_u: PartitionColor::Left, color_v: PartitionColor::Right },
+  ]
+  assert bipartite_coloring_valid(edges)
+
+  let g = graph_new()
+  let g = graph_add_edge(g, "a", "b")
+  let g = graph_add_edge(g, "b", "c")
+  let spec = DegreeSpec {
+    min_in_degree: 0,
+    max_in_degree: 1,
+    min_out_degree: 0,
+    max_out_degree: 1,
+  }
+  assert degrees_within_bounds(g, spec)
+}

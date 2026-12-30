@@ -1,0 +1,54 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/fem-solver`.
+
+use src::lib
+
+test pruned_mesh_and_energy_residual_violations {
+  // Energy residual exceeding MaxEnergyResidualMicro (1000) violates EnergyResidualBounded -> pruned
+  record_fem_solve(4, 2, 5000, 1)
+  assert MeshNodes(1) == 0
+
+  // Negative node count violates MeshNodesNonNeg -> pruned
+  record_fem_solve(-2, 2, 10, 1)
+  assert MeshNodes(2) == 0
+
+  // Negative element count violates MeshElementsNonNeg -> pruned
+  record_fem_solve(4, -1, 10, 1)
+  assert MeshElements(3) == 0
+
+  // Negative converged flag violates SolverConvergedFlag -> pruned
+  record_fem_solve(4, 2, 10, -1)
+  assert SolverConverged(4) == 1
+}
+
+test adversarial_degenerate_fem_inputs {
+  // Zero-length 1D element rejected
+  let bad_coords = [0.0, 0.0]
+  let bad_elems = [BarElement1D { n0: 0, n1: 1, youngs_modulus: 1000.0, area: 1.0 }]
+  assert solve_fem_1d(bad_coords, bad_elems, [0.0, 10.0], [DirichletBc { dof_idx: 0, value: 0.0 }]).is_none()
+
+  // Missing boundary conditions rejected
+  assert solve_fem_1d([0.0, 1.0], bad_elems, [0.0, 10.0], []).is_none()
+
+  // Degenerate zero-area 2D triangle rejected
+  let colinear = [
+    Node2D { x: 0.0, y: 0.0 },
+    Node2D { x: 1.0, y: 0.0 },
+    Node2D { x: 2.0, y: 0.0 },
+  ]
+  let tri = [TriElement2D { n0: 0, n1: 1, n2: 2, youngs_modulus: 1000.0, poisson_ratio: 0.3, thickness: 1.0 }]
+  let bcs = [
+    DirichletBc { dof_idx: 0, value: 0.0 },
+    DirichletBc { dof_idx: 1, value: 0.0 },
+    DirichletBc { dof_idx: 2, value: 0.0 },
+  ]
+  assert solve_fem_2d_cst(colinear, tri, [0.0, 0.0, 0.0, 0.0, 10.0, 0.0], bcs).is_none()
+
+  // Invalid Poisson ratio >= 0.5 rejected
+  let nodes = [
+    Node2D { x: 0.0, y: 0.0 },
+    Node2D { x: 1.0, y: 0.0 },
+    Node2D { x: 0.0, y: 1.0 },
+  ]
+  let bad_nu = [TriElement2D { n0: 0, n1: 1, n2: 2, youngs_modulus: 1000.0, poisson_ratio: 0.5, thickness: 1.0 }]
+  assert solve_fem_2d_cst(nodes, bad_nu, [0.0, 0.0, 0.0, 0.0, 10.0, 0.0], bcs).is_none()
+}

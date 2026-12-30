@@ -1,0 +1,708 @@
+/// `@veyll/iac-planner` — Infrastructure-as-Code Dependency Graph Planner.
+///
+/// Provides DAG topological planning, attribute-level drift detection,
+/// fencing-token distributed state locking, transitive blast-radius analysis,
+/// and snapshot-backed rollbacks.
+
+use std::collections
+
+// ── Temporal Signals & Formal Constraints ─────────────────────────────────
+
+state CycleCount(t) : Int = 0
+state ActiveLockOwners(t) : Int = 0
+state BlastRadiusCount(t) : Int = 0
+state MaxBlastRadius(t) : Int = 10
+state UnrestoredRollbacks(t) : Int = 0
+state UnplannedApplies(t) : Int = 0
+
+constraint AcyclicDependencyGraph {
+  forall t: CycleCount(t) == 0
+}
+
+constraint SingleActiveStateLock {
+  forall t: ActiveLockOwners(t) <= 1
+}
+
+constraint BlastRadiusBounded {
+  forall t: BlastRadiusCount(t) <= MaxBlastRadius(t)
+}
+
+constraint RollbackRestoresSnapshot {
+  forall t: UnrestoredRollbacks(t) == 0
+}
+
+constraint ZeroUnplannedApply {
+  forall t: UnplannedApplies(t) == 0
+}
+
+branch lock_acquire_branch(t: Int) {
+  commit ~> ActiveLockOwners(t + 1) = 1
+  revert ~> ActiveLockOwners(t + 1) = 0
+}
+
+branch blast_check_branch(t: Int, radius: Int) {
+  commit ~> BlastRadiusCount(t + 1) = radius
+  revert ~> BlastRadiusCount(t + 1) = BlastRadiusCount(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct InfraResource {
+  id: String,
+  kind: String,
+  attr_keys: List<String>,
+  attrs: Map<String, String>,
+  deps: List<String>,
+  version: Int,
+  protected: Bool,
+}
+
+pub struct LockLease {
+  locked: Bool,
+  owner: String,
+  lock_token: String,
+  expires_at_ms: Int,
+  fencing_token: Int,
+}
+
+pub struct IacWorkspace {
+  current_resources: Map<String, InfraResource>,
+  resource_ids: List<String>,
+  lock_lease: LockLease,
+  snapshots: List<Map<String, InfraResource>>,
+  snapshot_ids: List<List<String>>,
+  apply_count: Int,
+}
+
+pub struct LockResult {
+  workspace: IacWorkspace,
+  ok: Bool,
+  fencing_token: Int,
+  reason: String,
+}
+
+pub struct PlanAction {
+  resource_id: String,
+  action_kind: String,
+  reason: String,
+  diff_keys: List<String>,
+  blast_radius: Int,
+}
+
+pub struct ExecutionPlan {
+  actions: List<PlanAction>,
+  ordered_ids: List<String>,
+  has_cycle: Bool,
+  drift_detected: List<String>,
+  max_blast_radius: Int,
+  ok: Bool,
+  error_msg: String,
+}
+
+pub struct ApplyResult {
+  workspace: IacWorkspace,
+  ok: Bool,
+  applied_actions: Int,
+  reason: String,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  if n < 0 {
+    return "-" + fmt_pos_int(0 - n)
+  }
+  return fmt_pos_int(n)
+}
+
+fn fmt_pos_int(n: Int) : String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = n
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  return out
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let i = 0
+  while i < xs.len() {
+    if xs[i] == target {
+      return true
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+pub fn make_resource(
+id: String,
+kind: String,
+attr_keys: List<String>,
+attrs: Map<String, String>,
+deps: List<String>,
+protected: Bool
+) : InfraResource {
+  return InfraResource {
+    id: id,
+    kind: kind,
+    attr_keys: attr_keys,
+    attrs: attrs,
+    deps: deps,
+    version: 1,
+    protected: protected,
+  }
+}
+
+pub fn new_workspace() : IacWorkspace {
+  return IacWorkspace {
+    current_resources: map_new(),
+    resource_ids: [],
+    lock_lease: LockLease {
+      locked: false,
+      owner: "",
+      lock_token: "",
+      expires_at_ms: 0,
+      fencing_token: 0,
+    },
+    snapshots: [],
+    snapshot_ids: [],
+    apply_count: 0,
+  }
+}
+
+// ── Distributed State Locking ─────────────────────────────────────────────
+
+pub fn acquire_lock(
+ws: IacWorkspace,
+owner: String,
+token: String,
+now_ms: Int,
+ttl_ms: Int
+) : LockResult {
+  if ttl_ms <= 0 {
+    return LockResult {
+      workspace: ws,
+      ok: false,
+      fencing_token: ws.lock_lease.fencing_token,
+      reason: "invalid_ttl",
+    }
+  }
+  let cur = ws.lock_lease
+  if cur.locked && now_ms < cur.expires_at_ms && cur.owner != owner {
+    return LockResult {
+      workspace: ws,
+      ok: false,
+      fencing_token: cur.fencing_token,
+      reason: "lock_held_by_other",
+    }
+  }
+  let next_fence = cur.fencing_token + 1
+  let next_lease = LockLease {
+    locked: true,
+    owner: owner,
+    lock_token: token,
+    expires_at_ms: now_ms + ttl_ms,
+    fencing_token: next_fence,
+  }
+  let next_ws = IacWorkspace {
+    current_resources: ws.current_resources,
+    resource_ids: ws.resource_ids,
+    lock_lease: next_lease,
+    snapshots: ws.snapshots,
+    snapshot_ids: ws.snapshot_ids,
+    apply_count: ws.apply_count,
+  }
+  return LockResult {
+    workspace: next_ws,
+    ok: true,
+    fencing_token: next_fence,
+    reason: "locked",
+  }
+}
+
+pub fn release_lock(ws: IacWorkspace, owner: String, token: String) : LockResult {
+  let cur = ws.lock_lease
+  if !cur.locked {
+    return LockResult {
+      workspace: ws,
+      ok: false,
+      fencing_token: cur.fencing_token,
+      reason: "not_locked",
+    }
+  }
+  if cur.owner != owner || cur.lock_token != token {
+    return LockResult {
+      workspace: ws,
+      ok: false,
+      fencing_token: cur.fencing_token,
+      reason: "lock_owner_mismatch",
+    }
+  }
+  let next_lease = LockLease {
+    locked: false,
+    owner: "",
+    lock_token: "",
+    expires_at_ms: 0,
+    fencing_token: cur.fencing_token,
+  }
+  let next_ws = IacWorkspace {
+    current_resources: ws.current_resources,
+    resource_ids: ws.resource_ids,
+    lock_lease: next_lease,
+    snapshots: ws.snapshots,
+    snapshot_ids: ws.snapshot_ids,
+    apply_count: ws.apply_count,
+  }
+  return LockResult {
+    workspace: next_ws,
+    ok: true,
+    fencing_token: cur.fencing_token,
+    reason: "released",
+  }
+}
+
+fn validate_lock(ws: IacWorkspace, owner: String, token: String, now_ms: Int) : Bool {
+  let cur = ws.lock_lease
+  if !cur.locked {
+    return false
+  }
+  if cur.owner != owner || cur.lock_token != token {
+    return false
+  }
+  if now_ms >= cur.expires_at_ms {
+    return false
+  }
+  return true
+}
+
+// ── DAG Cycle Detection, Topological Sort & Blast Radius ──────────────────
+
+pub fn toposort_resources(resources: Map<String, InfraResource>, ids: List<String>) : List<String> {
+  let in_deg: Map<String, Int> = map_new()
+  let rev_adj: Map<String, List<String>> = map_new()
+  let i = 0
+  while i < ids.len() {
+    let rid = ids[i]
+    let in_deg = map_set(in_deg, rid, 0)
+    let rev_adj = map_set(rev_adj, rid, [])
+    let i = i + 1
+  }
+  let j = 0
+  while j < ids.len() {
+    let rid = ids[j]
+    if map_get(resources, rid).is_some() {
+      let res_deps = match map_get(resources, rid) {
+        Option::Some(res) => res.deps,
+        Option::None => [],
+      }
+      let valid_deps = 0
+      let k = 0
+      while k < res_deps.len() {
+        let dep_id = res_deps[k]
+        if map_get(resources, dep_id).is_some() {
+          let valid_deps = valid_deps + 1
+          let cur_children = match map_get(rev_adj, dep_id) {
+            Option::Some(children) => children,
+            Option::None => [],
+          }
+          let rev_adj = map_set(rev_adj, dep_id, push(cur_children, rid))
+        }
+        let k = k + 1
+      }
+      let in_deg = map_set(in_deg, rid, valid_deps)
+    }
+    let j = j + 1
+  }
+  let queue: List<String> = []
+  let q_idx = 0
+  let m = 0
+  while m < ids.len() {
+    let rid = ids[m]
+    let d = match map_get(in_deg, rid) {
+      Option::Some(val) => val,
+      Option::None => -1,
+    }
+    if d == 0 {
+      let queue = push(queue, rid)
+    }
+    let m = m + 1
+  }
+  let order: List<String> = []
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    let order = push(order, cur)
+    let children = match map_get(rev_adj, cur) {
+      Option::Some(ch) => ch,
+      Option::None => [],
+    }
+    let ci = 0
+    while ci < children.len() {
+      let child = children[ci]
+      let cd = match map_get(in_deg, child) {
+        Option::Some(val) => val,
+        Option::None => -1,
+      }
+      if cd >= 0 {
+        let nd = cd - 1
+        let in_deg = map_set(in_deg, child, nd)
+        if nd == 0 {
+          let queue = push(queue, child)
+        }
+      }
+      let ci = ci + 1
+    }
+  }
+  return order
+}
+
+pub fn has_dependency_cycle(resources: Map<String, InfraResource>, ids: List<String>) : Bool {
+  let order = toposort_resources(resources, ids)
+  return order.len() < ids.len()
+}
+
+pub fn compute_blast_radius(
+resources: Map<String, InfraResource>,
+ids: List<String>,
+target_id: String
+) : Int {
+  let rev_adj: Map<String, List<String>> = map_new()
+  let i = 0
+  while i < ids.len() {
+    let rid = ids[i]
+    let res_deps = match map_get(resources, rid) {
+      Option::Some(res) => res.deps,
+      Option::None => [],
+    }
+    let k = 0
+    while k < res_deps.len() {
+      let dep = res_deps[k]
+      let existing = match map_get(rev_adj, dep) {
+        Option::Some(ch) => ch,
+        Option::None => [],
+      }
+      let rev_adj = map_set(rev_adj, dep, push(existing, rid))
+      let k = k + 1
+    }
+    let i = i + 1
+  }
+  let visited: Map<String, Bool> = map_new()
+  let visited = map_set(visited, target_id, true)
+  let queue: List<String> = [target_id]
+  let q_idx = 0
+  let impacted = 0
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    let children = match map_get(rev_adj, cur) {
+      Option::Some(ch) => ch,
+      Option::None => [],
+    }
+    let ci = 0
+    while ci < children.len() {
+      let ch = children[ci]
+      if !map_get(visited, ch).is_some() {
+        let visited = map_set(visited, ch, true)
+        let queue = push(queue, ch)
+        let impacted = impacted + 1
+      }
+      let ci = ci + 1
+    }
+  }
+  return impacted
+}
+
+// ── Drift Detection & Planning ────────────────────────────────────────────
+
+fn diff_resource_attrs(a: InfraResource, b: InfraResource) : List<String> {
+  let diffs: List<String> = []
+  let i = 0
+  while i < a.attr_keys.len() {
+    let k = a.attr_keys[i]
+    let va = map_get(a.attrs, k)
+    let vb = map_get(b.attrs, k)
+    if va != vb {
+      let diffs = push(diffs, k)
+    }
+    let i = i + 1
+  }
+  let j = 0
+  while j < b.attr_keys.len() {
+    let k = b.attr_keys[j]
+    if !str_in_list(diffs, k) {
+      let va = map_get(a.attrs, k)
+      let vb = map_get(b.attrs, k)
+      if va != vb {
+        let diffs = push(diffs, k)
+      }
+    }
+    let j = j + 1
+  }
+  return diffs
+}
+
+pub fn detect_drift(
+ws: IacWorkspace,
+live_resources: Map<String, InfraResource>
+) : List<String> {
+  let drifted: List<String> = []
+  let i = 0
+  while i < ws.resource_ids.len() {
+    let rid = ws.resource_ids[i]
+    if map_get(ws.current_resources, rid).is_some() {
+      let recorded = match map_get(ws.current_resources, rid) {
+        Option::Some(r) => r,
+        Option::None => make_resource("", "", [], map_new(), [], false),
+      }
+      if !map_get(live_resources, rid).is_some() {
+        let drifted = push(drifted, rid + ":missing_live")
+      } else {
+        let live = match map_get(live_resources, rid) {
+          Option::Some(lv) => lv,
+          Option::None => recorded,
+        }
+        let dkeys = diff_resource_attrs(recorded, live)
+        if dkeys.len() > 0 {
+          let drifted = push(drifted, rid + ":attr_drift")
+        }
+      }
+    }
+    let i = i + 1
+  }
+  return drifted
+}
+
+pub fn build_plan(
+ws: IacWorkspace,
+desired_resources: Map<String, InfraResource>,
+desired_ids: List<String>,
+live_resources: Map<String, InfraResource>,
+max_blast: Int
+) : ExecutionPlan {
+  let ordered = toposort_resources(desired_resources, desired_ids)
+  if ordered.len() < desired_ids.len() {
+    return ExecutionPlan {
+      actions: [],
+      ordered_ids: [],
+      has_cycle: true,
+      drift_detected: [],
+      max_blast_radius: 0,
+      ok: false,
+      error_msg: "dependency_cycle_detected",
+    }
+  }
+  let drifted = detect_drift(ws, live_resources)
+  let actions: List<PlanAction> = []
+  let max_seen_blast = 0
+  let i = 0
+  while i < ordered.len() {
+    let rid = ordered[i]
+    if map_get(desired_resources, rid).is_some() {
+      let des = match map_get(desired_resources, rid) {
+        Option::Some(d) => d,
+        Option::None => make_resource("", "", [], map_new(), [], false),
+      }
+      let br = compute_blast_radius(desired_resources, desired_ids, rid)
+      if br > max_seen_blast {
+        let max_seen_blast = br
+      }
+      if br > max_blast {
+        return ExecutionPlan {
+          actions: actions,
+          ordered_ids: ordered,
+          has_cycle: false,
+          drift_detected: drifted,
+          max_blast_radius: br,
+          ok: false,
+          error_msg: "blast_radius_exceeded:" + rid,
+        }
+      }
+      if !map_get(ws.current_resources, rid).is_some() {
+        let actions = push(actions, PlanAction {
+          resource_id: rid,
+          action_kind: "CREATE",
+          reason: "new_resource",
+          diff_keys: des.attr_keys,
+          blast_radius: br,
+        })
+      } else {
+        let cur = match map_get(ws.current_resources, rid) {
+          Option::Some(c) => c,
+          Option::None => des,
+        }
+        let dkeys = diff_resource_attrs(cur, des)
+        if dkeys.len() > 0 || cur.kind != des.kind {
+          let actions = push(actions, PlanAction {
+            resource_id: rid,
+            action_kind: "UPDATE",
+            reason: "config_changed",
+            diff_keys: dkeys,
+            blast_radius: br,
+          })
+        } else {
+          let actions = push(actions, PlanAction {
+            resource_id: rid,
+            action_kind: "NOOP",
+            reason: "up_to_date",
+            diff_keys: [],
+            blast_radius: br,
+          })
+        }
+      }
+    }
+    let i = i + 1
+  }
+  let protected_err = ""
+  let j = 0
+  while j < ws.resource_ids.len() && protected_err == "" {
+    let old_id = ws.resource_ids[j]
+    if !str_in_list(desired_ids, old_id) && map_get(ws.current_resources, old_id).is_some() {
+      let is_prot = match map_get(ws.current_resources, old_id) {
+        Option::Some(old_res) => old_res.protected,
+        Option::None => false,
+      }
+      if is_prot {
+        let protected_err = "cannot_delete_protected:" + old_id
+      } else {
+        let br = compute_blast_radius(ws.current_resources, ws.resource_ids, old_id)
+        let actions = push(actions, PlanAction {
+          resource_id: old_id,
+          action_kind: "DELETE",
+          reason: "removed_from_desired",
+          diff_keys: [],
+          blast_radius: br,
+        })
+      }
+    }
+    let j = j + 1
+  }
+  if protected_err != "" {
+    return ExecutionPlan {
+      actions: actions,
+      ordered_ids: ordered,
+      has_cycle: false,
+      drift_detected: drifted,
+      max_blast_radius: max_seen_blast,
+      ok: false,
+      error_msg: protected_err,
+    }
+  }
+  return ExecutionPlan {
+    actions: actions,
+    ordered_ids: ordered,
+    has_cycle: false,
+    drift_detected: drifted,
+    max_blast_radius: max_seen_blast,
+    ok: true,
+    error_msg: "",
+  }
+}
+
+// ── Apply & Safe Rollback ─────────────────────────────────────────────────
+
+pub fn apply_plan(
+ws: IacWorkspace,
+plan: ExecutionPlan,
+desired_resources: Map<String, InfraResource>,
+desired_ids: List<String>,
+owner: String,
+token: String,
+now_ms: Int
+) : ApplyResult {
+  if !plan.ok || plan.has_cycle {
+    return ApplyResult {
+      workspace: ws,
+      ok: false,
+      applied_actions: 0,
+      reason: "invalid_plan",
+    }
+  }
+  if !validate_lock(ws, owner, token, now_ms) {
+    return ApplyResult {
+      workspace: ws,
+      ok: false,
+      applied_actions: 0,
+      reason: "invalid_or_expired_lock",
+    }
+  }
+  let next_snaps = push(ws.snapshots, ws.current_resources)
+  let next_snap_ids = push(ws.snapshot_ids, ws.resource_ids)
+  let applied = 0
+  let i = 0
+  while i < plan.actions.len() {
+    if plan.actions[i].action_kind != "NOOP" {
+      let applied = applied + 1
+    }
+    let i = i + 1
+  }
+  let next_ws = IacWorkspace {
+    current_resources: desired_resources,
+    resource_ids: desired_ids,
+    lock_lease: ws.lock_lease,
+    snapshots: next_snaps,
+    snapshot_ids: next_snap_ids,
+    apply_count: ws.apply_count + 1,
+  }
+  return ApplyResult {
+    workspace: next_ws,
+    ok: true,
+    applied_actions: applied,
+    reason: "applied",
+  }
+}
+
+pub fn rollback_last(
+ws: IacWorkspace,
+owner: String,
+token: String,
+now_ms: Int
+) : ApplyResult {
+  if !validate_lock(ws, owner, token, now_ms) {
+    return ApplyResult {
+      workspace: ws,
+      ok: false,
+      applied_actions: 0,
+      reason: "invalid_or_expired_lock",
+    }
+  }
+  let n = ws.snapshots.len()
+  if n == 0 {
+    return ApplyResult {
+      workspace: ws,
+      ok: false,
+      applied_actions: 0,
+      reason: "no_snapshot_available",
+    }
+  }
+  let prev_res = ws.snapshots[n - 1]
+  let prev_ids = ws.snapshot_ids[n - 1]
+  let trimmed_snaps: List<Map<String, InfraResource>> = []
+  let trimmed_ids: List<List<String>> = []
+  let i = 0
+  while i < n - 1 {
+    let trimmed_snaps = push(trimmed_snaps, ws.snapshots[i])
+    let trimmed_ids = push(trimmed_ids, ws.snapshot_ids[i])
+    let i = i + 1
+  }
+  let next_ws = IacWorkspace {
+    current_resources: prev_res,
+    resource_ids: prev_ids,
+    lock_lease: ws.lock_lease,
+    snapshots: trimmed_snaps,
+    snapshot_ids: trimmed_ids,
+    apply_count: ws.apply_count,
+  }
+  return ApplyResult {
+    workspace: next_ws,
+    ok: true,
+    applied_actions: prev_ids.len(),
+    reason: "rolled_back",
+  }
+}

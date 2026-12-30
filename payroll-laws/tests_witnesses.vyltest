@@ -1,0 +1,74 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/payroll-laws`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch run_payroll_period(gross: Int, tax: Int, ded: Int, net: Int) {
+  commit ~> GrossPay(t + 1) = gross
+  commit ~> TaxesWithheld(t + 1) = tax
+  commit ~> Deductions(t + 1) = ded
+  commit ~> NetPay(t + 1) = net
+  commit ~> NewGross(t + 1) = gross
+  commit ~> OldGross(t + 1) = gross
+  revert ~> GrossPay(t + 1) = GrossPay(t)
+  revert ~> TaxesWithheld(t + 1) = TaxesWithheld(t)
+  revert ~> Deductions(t + 1) = Deductions(t)
+  revert ~> NetPay(t + 1) = NetPay(t)
+  revert ~> NewGross(t + 1) = NewGross(t)
+  revert ~> OldGross(t + 1) = OldGross(t)
+}
+
+test witness_temporal_payroll_run {
+  run_payroll_period(12000, 2400, 600, 9000)
+  assert GrossPay(1) - TaxesWithheld(1) - Deductions(1) - Garnishments(1) == NetPay(1)
+  assert NetPay(1) == 9000
+}
+
+test witness_gross_to_net_and_caps {
+  let stub = PayStub {
+    employee_id: 101,
+    period_key: "101:2026-01",
+    frequency: PayFrequency::BiWeekly,
+    gross_pay: decimal_cents(500000),
+    taxes_withheld: decimal_cents(110000),
+    pre_tax_deductions: decimal_cents(25000),
+    post_tax_deductions: decimal_cents(5000),
+    garnishments: decimal_cents(20000),
+    net_pay: decimal_cents(340000),
+  }
+  assert gross_to_net_reconciled(stub)
+  assert statutory_floor_and_cap_valid(
+    decimal_cents(3500),
+    decimal_cents(1500),
+    decimal_cents(15000000),
+    decimal_cents(16860000),
+    decimal_cents(500000),
+  )
+}
+
+test witness_overtime_garnishments_retro_and_uniqueness {
+  let ot = OvertimeEntry {
+    regular_hourly_rate: decimal_cents(4000),
+    ot_hours: decimal_from_int(5),
+    multiplier_bps: 15000,
+    paid_overtime: decimal_cents(30000),
+  }
+  assert overtime_pay_valid(ot)
+
+  let orders = [
+    GarnishmentOrder { order_id: 1, kind: GarnishmentType::ChildSupport, withheld_amount: decimal_cents(30000) },
+    GarnishmentOrder { order_id: 2, kind: GarnishmentType::TaxLevy, withheld_amount: decimal_cents(10000) },
+  ]
+  assert garnishments_ordered_and_capped(orders, decimal_cents(100000), 5000)
+
+  let retro = RetroPayAdjustment {
+    employee_id: 101,
+    period_key: "101:2026-01",
+    old_gross: decimal_cents(400000),
+    new_gross: decimal_cents(440000),
+    retro_diff_paid: decimal_cents(40000),
+  }
+  assert retro_pay_diff_valid(retro)
+  assert pay_periods_unique(["101:2026-01", "101:2026-02", "102:2026-01"])
+}

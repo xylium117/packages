@@ -1,0 +1,54 @@
+/// Integration & Astrodynamics Verification Suite (● VERIFIED) for `@veyll/orbital-mission`.
+
+use src::lib
+
+fn check_bielliptic_beats_hohmann_at_high_ratio() : Bool {
+  let mu = 398600.4418
+  // For r2 / r1 > 15.58, bi-elliptic with large r_b beats Hohmann in total delta-v
+  let hoh = plan_hohmann_transfer(mu, 6678.0, 133560.0)
+  let bi = plan_bielliptic_transfer(mu, 6678.0, 133560.0, 400000.0)
+  if hoh.is_none() || bi.is_none() { return false }
+  let dv_h = match hoh {
+    Option::Some(p) => p.total_dv_kms,
+    Option::None => 999.0,
+  }
+  let dv_b = match bi {
+    Option::Some(p) => p.total_dv_kms,
+    Option::None => 999.0,
+  }
+  return dv_b < dv_h
+}
+
+fn check_lambert_90deg_transfer() : Bool {
+  let mu = 398600.4418
+  let r1 = Vec3 { x: 7000.0, y: 0.0, z: 0.0 }
+  let r2 = Vec3 { x: 0.0, y: 10000.0, z: 0.0 }
+  let v1_circ = Vec3 { x: 0.0, y: sqrt_f(mu / 7000.0), z: 0.0 }
+  let v2_circ = Vec3 { x: -sqrt_f(mu / 10000.0), y: 0.0, z: 0.0 }
+  let sol_opt = solve_lambert_universal(mu, r1, r2, v1_circ, v2_circ, 2200.0, true)
+  return match sol_opt {
+    Option::Some(s) => s.total_dv_kms > 0.5 && s.total_dv_kms < 8.0 && s.iterations > 0,
+    Option::None => false,
+  }
+}
+
+test verified_hohmann_and_bielliptic_transfers {
+  assert check_bielliptic_beats_hohmann_at_high_ratio()
+  record_mission_burn(1, 2400, 900, 250)
+  assert MissionBurns(1) == 1
+  assert TotalDeltaVMps(1) <= MaxDeltaVMps(1)
+  assert PropellantKg(1) == 1600
+}
+
+test verified_lambert_universal_solver {
+  assert check_lambert_90deg_transfer()
+}
+
+test verified_gravity_assist_and_budget {
+  let ga = evaluate_gravity_assist(324859.0, 6051.8, 250.0, 400.0, 8.5)
+  let ga_ok = match ga {
+    Option::Some(g) => g.safe_corridor && g.eccentricity > 1.0 && g.turning_angle_rad > 0.0,
+    Option::None => false,
+  }
+  assert ga_ok
+}

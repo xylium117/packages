@@ -1,0 +1,88 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/conservation`.
+
+use std::decimal
+use std::temporal
+use src::lib
+
+branch adversarial_unbacked_flow(amt: Int) {
+  commit ~> Inflow(t + 1) = Inflow(t) + amt
+  revert ~> Inflow(t + 1) = Inflow(t)
+}
+
+branch adversarial_excess_mint(amt: Int) {
+  commit ~> Minted(t + 1) = MaxMintCap(t) + amt
+  revert ~> Minted(t + 1) = 0
+}
+
+branch adversarial_tick_jump(jump: Int) {
+  commit ~> TickDelta(t + 1) = MaxTickDelta(t) + jump
+  revert ~> TickDelta(t + 1) = 0
+}
+
+test pruned_conservation_and_bound_violations {
+  adversarial_unbacked_flow(500)
+  assert Inflow(1) == 1000
+  adversarial_excess_mint(100)
+  assert Minted(2) == 0
+  adversarial_tick_jump(50)
+  assert TickDelta(3) == 0
+}
+
+test counterexamples_flow_leakage_50 {
+  for k in 1..51 {
+    let before = [decimal_cents(50000), decimal_cents(50000)]
+    let after = [decimal_cents(50000), decimal_cents(50000 + k)]
+    assert !closed_flow_conserved(before, after)
+    assert !open_flow_conserved(
+      decimal_cents(100000),
+      decimal_cents(1000),
+      decimal_cents(500),
+      decimal_cents(100500 + k),
+    )
+  }
+}
+
+test counterexamples_unauthorized_and_overcap_mint_40 {
+  for k in 1..21 {
+    let unauth = MintBurnOp {
+      role: AuthRole::Unauthorized,
+      prev_supply: decimal_cents(100000),
+      mint_amount: decimal_cents(k * 100),
+      burn_amount: decimal_zero(),
+      max_mint_cap: decimal_cents(50000),
+      next_supply: decimal_cents(100000 + k * 100),
+    }
+    assert !mint_burn_authorized(unauth)
+
+    let overcap = MintBurnOp {
+      role: AuthRole::Governance,
+      prev_supply: decimal_cents(100000),
+      mint_amount: decimal_cents(50000 + k),
+      burn_amount: decimal_zero(),
+      max_mint_cap: decimal_cents(50000),
+      next_supply: decimal_cents(150000 + k),
+    }
+    assert !mint_burn_authorized(overcap)
+  }
+}
+
+test counterexamples_slippage_dust_and_continuity_40 {
+  for k in 1..21 {
+    let bad_q = SlippageQuote {
+      expected_amount: decimal_cents(100000),
+      actual_amount: decimal_cents(99000 - k * 100),
+      max_slippage_bps: 50,
+    }
+    assert !slippage_within_envelope(bad_q)
+
+    let bad_dist = DustDistribution {
+      total: decimal_cents(10000),
+      allocations: [decimal_cents(3330), decimal_cents(3330), decimal_cents(3330)],
+      max_dust_mantissa: 5,
+    }
+    assert !dust_envelope_valid(bad_dist)
+  }
+  assert !tick_delta_continuous([100, 100 + 51], 50)
+  assert !paired_supply_conserved([600, 500], [400, 400], 1000)
+  assert !window_flow_bounded([100, 100, 100], 0, 3, 250)
+}

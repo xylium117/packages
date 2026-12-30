@@ -1,0 +1,77 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/leader-lease`.
+
+use std::hash
+use src::lib
+
+test property_prevote_election_and_lease_renewal {
+  let c0 = leader_cluster_new("n1", ["n2", "n3"], 5)
+  assert c0.quorum_size == 2
+  assert c0.term == 0
+
+  // Pre-vote does not bump term
+  let c1 = leader_start_prevote(c0)
+  assert c1.term == 0
+
+  // One peer grants pre-vote -> quorum reached -> Candidate in term 1
+  let c2 = leader_record_prevote(c1, "n2", true)
+  assert c2.term == 1
+
+  // One peer grants formal vote -> Leader elected with valid lease
+  let c3 = leader_record_vote(c2, "n2", true)
+  assert leader_is_lease_valid(c3)
+  assert leader_invariants_hold(c3)
+
+  // Advance 3 ticks and renew via heartbeat ack from n2
+  let c4 = leader_tick_and_check(c3, 3)
+  let c5 = leader_heartbeat_ack(c4, "n2", 3)
+  assert leader_is_lease_valid(c5)
+  assert c5.lease_issued_at == 3
+}
+
+test property_check_quorum_step_down_on_partition {
+  let c0 = leader_cluster_new("n1", ["n2", "n3"], 4)
+  let c1 = leader_start_prevote(c0)
+  let c2 = leader_record_prevote(c1, "n2", true)
+  let c3 = leader_record_vote(c2, "n2", true)
+  assert leader_is_lease_valid(c3)
+
+  // Advance 4 ticks without any peer acks -> lease expires & check_quorum forces step-down
+  let c4 = leader_tick_and_check(c3, 4)
+  assert !leader_is_lease_valid(c4)
+  assert c4.step_downs == 1
+  assert c4.leader_id.is_none()
+  assert leader_invariants_hold(c4)
+}
+
+fn simulate_leader_rounds(seed: Int, rounds: Int) : LeaderCluster {
+  let rng = rng_from_seed(seed)
+  let c = leader_cluster_new("n1", ["n2", "n3", "n4", "n5"], 6)
+  for r in 0..rounds {
+    let c = leader_start_prevote(c)
+    let c = leader_record_prevote(c, "n2", true)
+    let c = leader_record_prevote(c, "n3", true)
+    let c = leader_record_vote(c, "n2", true)
+    let c = leader_record_vote(c, "n3", true)
+    let step = rng_next_range(rng, 1, 8)
+    let rng = step[0]
+    let c = leader_tick_and_check(c, step[1])
+  }
+  return c
+}
+
+test property_seeded_election_replay {
+  let c = simulate_leader_rounds(9001, 10)
+  assert c.term >= 1
+  assert leader_invariants_hold(c)
+}
+
+test witness_reversible_strand_branches {
+  elect_leader(1)
+  assert Term(1) == 1
+  assert LeaderCount(1) == 1
+  assert LeaseActive(1) == 1
+  step_down()
+  assert LeaderCount(2) == 0
+  assert LeaseActive(2) == 0
+  assert StepDownCount(2) == 1
+}

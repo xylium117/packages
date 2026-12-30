@@ -1,0 +1,56 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/payroll-engine`.
+
+use src::lib
+
+test pruned_unbalanced_payslip_and_min_wage_violation {
+  // Gross != tax + ded + net violates PayrollBalanced -> pruned
+  post_payslip(100000, 20000, 10000, 65000)
+  assert PayTick(1) == 0
+  assert TotalGrossCents(1) == 0
+
+  // Min-wage violation violates MinWageCompliant -> pruned
+  flag_min_wage_violation()
+  assert MinWageOk(2) == 1
+}
+
+test adversarial_below_min_wage_and_negative_hours {
+  let e0 = payroll_new()
+  let rule = JurisdictionRule {
+    jurisdiction_id: 840,
+    min_hourly_cents: 1500,
+    social_rate_bps: 765,
+    social_wage_cap_cents: 16860000,
+    brackets: [
+      TaxBracket { jurisdiction_id: 840, floor_cents: 0, ceil_cents: 1000000, rate_bps: 1500 },
+    ],
+  }
+  let e1 = match payroll_add_jurisdiction(e0, rule) { Option::Some(x) => x, Option::None => e0 }
+
+  // Below minimum wage employee rejected
+  let underpaid = Employee {
+    emp_id: 1,
+    jurisdiction_id: 840,
+    hourly_rate_cents: 1200,
+    pretax_401k_bps: 0,
+    pretax_health_cents: 0,
+    posttax_garnish_cents: 0,
+    ytd_gross_cents: 0,
+    ytd_tax_cents: 0,
+  }
+  assert payroll_add_employee(e1, underpaid).is_none()
+
+  // Valid employee, but negative hours or zero gross rejected
+  let ok_emp = Employee {
+    emp_id: 2,
+    jurisdiction_id: 840,
+    hourly_rate_cents: 2500,
+    pretax_401k_bps: 500,
+    pretax_health_cents: 0,
+    posttax_garnish_cents: 0,
+    ytd_gross_cents: 0,
+    ytd_tax_cents: 0,
+  }
+  let e2 = match payroll_add_employee(e1, ok_emp) { Option::Some(x) => x, Option::None => e1 }
+  assert payroll_run_employee(e2, 2, 202601, -5, 0, 0).is_none()
+  assert payroll_run_employee(e2, 2, 202601, 0, 0, 0).is_none()
+}

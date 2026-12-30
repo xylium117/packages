@@ -1,0 +1,121 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/invoice-rules`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch adversarial_overpayment(pay: Int) {
+  commit ~> PaidAmount(t + 1) = pay
+  revert ~> PaidAmount(t + 1) = PaidAmount(t)
+}
+
+branch adversarial_mutate_issued_invoice(delta: Int) {
+  commit ~> IsIssued(t + 1) = 1
+  commit ~> LineEditDelta(t + 1) = delta
+  revert ~> IsIssued(t + 1) = IsIssued(t)
+  revert ~> LineEditDelta(t + 1) = LineEditDelta(t)
+}
+
+branch adversarial_currency_mismatch(m: Int) {
+  commit ~> CurrencyMismatchCount(t + 1) = m
+  revert ~> CurrencyMismatchCount(t + 1) = CurrencyMismatchCount(t)
+}
+
+test pruned_invoice_temporal_violations {
+  adversarial_overpayment(15000)
+  assert PaidAmount(1) == 0
+  adversarial_mutate_issued_invoice(500)
+  assert IsIssued(2) == 0 && LineEditDelta(2) == 0
+  adversarial_currency_mismatch(1)
+  assert CurrencyMismatchCount(3) == 0
+}
+
+test counterexamples_summation_currency_and_immutability {
+  let bad_line = LineItem {
+    line_id: 1,
+    quantity: 2,
+    unit_price: decimal_cents(5000),
+    discount: decimal_cents(500),
+    tax_amount: decimal_cents(950),
+    line_total: decimal_cents(10500),
+    currency_code: 840,
+  }
+  assert !line_item_valid(bad_line)
+
+  // Currency mismatch between line and invoice
+  let eur_line = LineItem {
+    line_id: 1,
+    quantity: 1,
+    unit_price: decimal_cents(5000),
+    discount: decimal_zero(),
+    tax_amount: decimal_zero(),
+    line_total: decimal_cents(5000),
+    currency_code: 978,
+  }
+  let inv = Invoice {
+    invoice_id: 1,
+    invoice_number: "INV-1",
+    currency_code: 840,
+    status: InvoiceStatus::Issued,
+    subtotal: decimal_cents(5000),
+    discount_total: decimal_zero(),
+    tax_total: decimal_zero(),
+    grand_total: decimal_cents(5000),
+    lines: [eur_line],
+  }
+  assert !invoice_totals_reconciled(inv)
+
+  // Over-credit and overpayment
+  let ok_line = LineItem {
+    line_id: 1,
+    quantity: 1,
+    unit_price: decimal_cents(5000),
+    discount: decimal_zero(),
+    tax_amount: decimal_zero(),
+    line_total: decimal_cents(5000),
+    currency_code: 840,
+  }
+  let ok_inv = Invoice {
+    invoice_id: 2,
+    invoice_number: "INV-2",
+    currency_code: 840,
+    status: InvoiceStatus::Issued,
+    subtotal: decimal_cents(5000),
+    discount_total: decimal_zero(),
+    tax_total: decimal_zero(),
+    grand_total: decimal_cents(5000),
+    lines: [ok_line],
+  }
+  let over_cn = CreditNote {
+    credit_note_id: 1,
+    linked_invoice_id: 2,
+    currency_code: 840,
+    amount: decimal_cents(5100),
+  }
+  assert !credit_note_valid(over_cn, ok_inv)
+
+  let p_over = PaymentAllocation {
+    payment_id: 1,
+    invoice_id: 2,
+    currency_code: 840,
+    amount: decimal_cents(5001),
+  }
+  assert !payment_allocations_valid(ok_inv, [p_over], [])
+
+  // Duplicate invoice numbers
+  assert !invoice_numbers_unique(["INV-1", "INV-2", "INV-1"])
+
+  // Mutating issued invoice total
+  let mutated = Invoice {
+    invoice_id: 2,
+    invoice_number: "INV-2",
+    currency_code: 840,
+    status: InvoiceStatus::Issued,
+    subtotal: decimal_cents(6000),
+    discount_total: decimal_zero(),
+    tax_total: decimal_zero(),
+    grand_total: decimal_cents(6000),
+    lines: [ok_line],
+  }
+  assert !issued_invoice_immutable(ok_inv, mutated)
+}

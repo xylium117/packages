@@ -1,0 +1,40 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/epidemic-sir`.
+
+use src::lib
+
+test pruned_epidemic_constraint_violations {
+  // Non-zero population drift violates PopulationConserved -> pruned
+  record_epidemic_step(1, 5, 0, 0)
+  assert SimDays(1) == 0
+
+  // Negative compartment count violates NonNegativeCompartments -> pruned
+  record_epidemic_step(1, 0, 1, 0)
+  assert SimDays(2) == 0
+
+  // Negative days delta violates NonNegativeSimDays -> pruned
+  record_epidemic_step(-2, 0, 0, 0)
+  assert SimDays(3) == 0
+}
+
+test adversarial_invalid_epidemic_inputs {
+  let neg_reg = [
+    RegionCompartments { region_id: 0, s: -5.0, e: 0.0, i: 10.0, r: 0.0, v: 0.0 },
+  ]
+  let mobility = [[1.0]]
+  let params = EpidemicParams {
+    model: EpidemicModel::SIR,
+    beta: 0.3,
+    sigma: 0.2,
+    gamma: 0.1,
+    omega_waning: 0.0,
+    dt: 0.5,
+  }
+  let npi = NpiPolicy { contact_reduction: 0.1, vax_rate_per_day: 0.0, quarantine_efficacy: 0.0 }
+  assert run_epidemic_simulation(neg_reg, mobility, params, npi, 10).is_none()
+
+  let good_reg = [
+    RegionCompartments { region_id: 0, s: 100.0, e: 0.0, i: 5.0, r: 0.0, v: 0.0 },
+  ]
+  let bad_npi = NpiPolicy { contact_reduction: 1.5, vax_rate_per_day: 0.0, quarantine_efficacy: 0.0 }
+  assert step_spatial_epidemic(good_reg, mobility, params, bad_npi).is_none()
+}

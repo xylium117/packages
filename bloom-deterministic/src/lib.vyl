@@ -1,0 +1,647 @@
+/// `@core/bloom-deterministic` — Explicit-Seed Probabilistic Filter Suite (Strand).
+///
+/// Implements:
+/// - Standard `BloomFilter` with optimal `(m, k)` sizing, FPR bounds, and merge/intersect
+/// - `CountingBloomFilter` supporting deterministic insertions, deletions, and additive merge
+/// - `CuckooFilter` with SplitMix64 involution alternate-bucket addressing & bounded evictions
+/// - Static `XorFilter` (peeling + modular-16-bit fingerprint assignment)
+
+use std::collections
+use std::core
+use std::hash
+use std::math
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state FilterTick(t) : Int = 0
+state FilterItems(t) : Int = 0
+state FilterCapacity(t) : Int = 1
+state FilterValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: FilterTick(t) >= 0
+}
+
+constraint NonNegativeItems {
+  forall t: FilterItems(t) >= 0
+}
+
+constraint PositiveCapacity {
+  forall t: FilterCapacity(t) >= 1
+}
+
+constraint FilterIntegrity {
+  forall t: FilterValid(t) == 1
+}
+
+branch filter_init(cap: Int) {
+  commit ~> FilterCapacity(t + 1) = cap
+  revert ~> FilterCapacity(t + 1) = FilterCapacity(t)
+}
+
+branch filter_insert(count: Int) {
+  commit ~> FilterTick(t + 1) = FilterTick(t) + 1
+  commit ~> FilterItems(t + 1) = FilterItems(t) + count
+  revert ~> FilterTick(t + 1) = FilterTick(t)
+  revert ~> FilterItems(t + 1) = FilterItems(t)
+}
+
+branch filter_remove(count: Int) {
+  commit ~> FilterTick(t + 1) = FilterTick(t) + 1
+  commit ~> FilterItems(t + 1) = FilterItems(t) - count
+  revert ~> FilterTick(t + 1) = FilterTick(t)
+  revert ~> FilterItems(t + 1) = FilterItems(t)
+}
+
+// ── SplitMix64 Key-Seed Derivation ─────────────────────────────────────────
+
+fn hex_val(ch: String) : Int {
+  if ch == "0" { return 0 }
+  if ch == "1" { return 1 }
+  if ch == "2" { return 2 }
+  if ch == "3" { return 3 }
+  if ch == "4" { return 4 }
+  if ch == "5" { return 5 }
+  if ch == "6" { return 6 }
+  if ch == "7" { return 7 }
+  if ch == "8" { return 8 }
+  if ch == "9" { return 9 }
+  if ch == "a" || ch == "A" { return 10 }
+  if ch == "b" || ch == "B" { return 11 }
+  if ch == "c" || ch == "C" { return 12 }
+  if ch == "d" || ch == "D" { return 13 }
+  if ch == "e" || ch == "E" { return 14 }
+  return 15
+}
+
+fn key_hash_int(seed: Int, item: String) : Int {
+  let dig = blake3_str(item)
+  let start = if str_starts_with(dig, "0x") { 2 } else { 0 }
+  let acc = 0
+  for i in 0..14 {
+    let ch = str_slice_chars(dig, start + i, start + i + 1)
+    let acc = (acc * 16) + hex_val(ch)
+  }
+  return rng_next_int(rng_from_seed(seed + acc))[1]
+}
+
+fn probe_indices(seed: Int, item: String, m: Int, k: Int) : List<Int> {
+  let base = key_hash_int(seed, item)
+  let rng = rng_from_seed(base)
+  let idxs : List<Int> = []
+  for i in 0..k {
+    let step = rng_next_range(rng, 0, m)
+    let rng = step[0]
+    let idxs = list_push(idxs, step[1])
+  }
+  return idxs
+}
+
+// ── 1. Standard Bloom Filter ───────────────────────────────────────────────
+
+pub struct BloomFilter {
+  m: Int,
+  k: Int,
+  seed: Int,
+  bits: List<Int>,
+  inserted: Int,
+}
+
+/// Construct a `BloomFilter` with `m` bits, `k` hash probes, and explicit `seed`.
+pub fn bloom_new(m: Int, k: Int, seed: Int) : BloomFilter {
+  let cm = max_int(1, m)
+  let ck = max_int(1, k)
+  let bits : List<Int> = []
+  for i in 0..cm {
+    let bits = list_push(bits, 0)
+  }
+  return BloomFilter {
+    m: cm,
+    k: ck,
+    seed: seed,
+    bits: bits,
+    inserted: 0,
+  }
+}
+
+/// Construct an optimal `BloomFilter` sized for `expected_items` and `target_fpr` in `(0, 1)`.
+pub fn bloom_optimal(expected_items: Int, target_fpr: Float, seed: Int) : BloomFilter {
+  let n = int_to_float(max_int(1, expected_items))
+  let p = clamp_float(target_fpr, 0.0001, 0.5)
+  let ln2 = LN_2
+  let m_f = -(n * ln(p)) / (ln2 * ln2)
+  let m = max_int(8, float_to_int(ceil(m_f)))
+  let k_f = (int_to_float(m) / n) * ln2
+  let k = max_int(1, float_to_int(round(k_f)))
+  return bloom_new(m, k, seed)
+}
+
+/// Insert `item` into `bf`, returning a new `BloomFilter`.
+pub fn bloom_insert(bf: BloomFilter, item: String) : BloomFilter {
+  let idxs = probe_indices(bf.seed, item, bf.m, bf.k)
+  let next_bits = bf.bits
+  for i in 0..idxs.len() {
+    let next_bits = list_set(next_bits, idxs[i], 1)
+  }
+  return BloomFilter {
+    m: bf.m,
+    k: bf.k,
+    seed: bf.seed,
+    bits: next_bits,
+    inserted: bf.inserted + 1,
+  }
+}
+
+/// Query membership of `item` in `bf` (zero false negatives).
+pub fn bloom_contains(bf: BloomFilter, item: String) : Bool {
+  let idxs = probe_indices(bf.seed, item, bf.m, bf.k)
+  for i in 0..idxs.len() {
+    if bf.bits[idxs[i]] == 0 {
+      return false
+    }
+  }
+  return true
+}
+
+/// Merge two compatible `BloomFilter`s via bitwise OR.
+pub fn bloom_merge(a: BloomFilter, b: BloomFilter) : Option<BloomFilter> {
+  if a.m != b.m || a.k != b.k || a.seed != b.seed {
+    return Option::None
+  }
+  let merged : List<Int> = []
+  for i in 0..a.m {
+    let bit = if a.bits[i] == 1 || b.bits[i] == 1 { 1 } else { 0 }
+    let merged = list_push(merged, bit)
+  }
+  return Option::Some(BloomFilter {
+    m: a.m,
+    k: a.k,
+    seed: a.seed,
+    bits: merged,
+    inserted: a.inserted + b.inserted,
+  })
+}
+
+/// Intersect two compatible `BloomFilter`s via bitwise AND.
+pub fn bloom_intersect(a: BloomFilter, b: BloomFilter) : Option<BloomFilter> {
+  if a.m != b.m || a.k != b.k || a.seed != b.seed {
+    return Option::None
+  }
+  let out : List<Int> = []
+  for i in 0..a.m {
+    let bit = if a.bits[i] == 1 && b.bits[i] == 1 { 1 } else { 0 }
+    let out = list_push(out, bit)
+  }
+  return Option::Some(BloomFilter {
+    m: a.m,
+    k: a.k,
+    seed: a.seed,
+    bits: out,
+    inserted: min_int(a.inserted, b.inserted),
+  })
+}
+
+/// Theoretical false-positive probability bound `(1 - e^(-kn/m))^k`.
+pub fn bloom_estimated_fpr(bf: BloomFilter) : Float {
+  let ratio = -(int_to_float(bf.k * bf.inserted)) / int_to_float(bf.m)
+  let base = 1.0 - exp(ratio)
+  return pow_float(base, int_to_float(bf.k))
+}
+
+/// Fraction of bits currently set in `bf`.
+pub fn bloom_fill_ratio(bf: BloomFilter) : Float {
+  let ones = 0
+  for i in 0..bf.m {
+    if bf.bits[i] == 1 {
+      let ones = ones + 1
+    }
+  }
+  return int_to_float(ones) / int_to_float(bf.m)
+}
+
+// ── 2. Counting Bloom Filter ───────────────────────────────────────────────
+
+pub struct CountingBloomFilter {
+  m: Int,
+  k: Int,
+  seed: Int,
+  counters: List<Int>,
+  inserted: Int,
+}
+
+/// Construct a `CountingBloomFilter`.
+pub fn cbloom_new(m: Int, k: Int, seed: Int) : CountingBloomFilter {
+  let cm = max_int(1, m)
+  let ck = max_int(1, k)
+  let c : List<Int> = []
+  for i in 0..cm {
+    let c = list_push(c, 0)
+  }
+  return CountingBloomFilter {
+    m: cm,
+    k: ck,
+    seed: seed,
+    counters: c,
+    inserted: 0,
+  }
+}
+
+/// Insert `item` into `cbf`.
+pub fn cbloom_insert(cbf: CountingBloomFilter, item: String) : CountingBloomFilter {
+  let idxs = probe_indices(cbf.seed, item, cbf.m, cbf.k)
+  let next_c = cbf.counters
+  for i in 0..idxs.len() {
+    let idx = idxs[i]
+    let next_c = list_set(next_c, idx, next_c[idx] + 1)
+  }
+  return CountingBloomFilter {
+    m: cbf.m,
+    k: cbf.k,
+    seed: cbf.seed,
+    counters: next_c,
+    inserted: cbf.inserted + 1,
+  }
+}
+
+/// Query membership of `item` in `cbf`.
+pub fn cbloom_contains(cbf: CountingBloomFilter, item: String) : Bool {
+  let idxs = probe_indices(cbf.seed, item, cbf.m, cbf.k)
+  for i in 0..idxs.len() {
+    if cbf.counters[idxs[i]] <= 0 {
+      return false
+    }
+  }
+  return true
+}
+
+/// Remove `item` from `cbf` if all its counters are positive.
+pub fn cbloom_remove(cbf: CountingBloomFilter, item: String) : Option<CountingBloomFilter> {
+  if !cbloom_contains(cbf, item) {
+    return Option::None
+  }
+  let idxs = probe_indices(cbf.seed, item, cbf.m, cbf.k)
+  let next_c = cbf.counters
+  for i in 0..idxs.len() {
+    let idx = idxs[i]
+    if next_c[idx] <= 0 {
+      return Option::None
+    }
+    let next_c = list_set(next_c, idx, next_c[idx] - 1)
+  }
+  return Option::Some(CountingBloomFilter {
+    m: cbf.m,
+    k: cbf.k,
+    seed: cbf.seed,
+    counters: next_c,
+    inserted: max_int(0, cbf.inserted - 1),
+  })
+}
+
+/// Merge two compatible `CountingBloomFilter`s by summing their counters.
+pub fn cbloom_merge(a: CountingBloomFilter, b: CountingBloomFilter) : Option<CountingBloomFilter> {
+  if a.m != b.m || a.k != b.k || a.seed != b.seed {
+    return Option::None
+  }
+  let out : List<Int> = []
+  for i in 0..a.m {
+    let out = list_push(out, a.counters[i] + b.counters[i])
+  }
+  return Option::Some(CountingBloomFilter {
+    m: a.m,
+    k: a.k,
+    seed: a.seed,
+    counters: out,
+    inserted: a.inserted + b.inserted,
+  })
+}
+
+// ── 3. Cuckoo Filter ───────────────────────────────────────────────────────
+
+pub struct CuckooFilter {
+  num_buckets: Int,
+  bucket_size: Int,
+  seed: Int,
+  max_kicks: Int,
+  buckets: List<List<Int>>,
+  count: Int,
+}
+
+/// Construct a `CuckooFilter`.
+pub fn cuckoo_new(num_buckets: Int, bucket_size: Int, seed: Int, max_kicks: Int) : CuckooFilter {
+  let nb = max_int(2, num_buckets)
+  let bs = max_int(1, bucket_size)
+  let mk = max_int(1, max_kicks)
+  let buckets : List<List<Int>> = []
+  for i in 0..nb {
+    let b : List<Int> = []
+    for j in 0..bs {
+      let b = list_push(b, 0)
+    }
+    let buckets = list_push(buckets, b)
+  }
+  return CuckooFilter {
+    num_buckets: nb,
+    bucket_size: bs,
+    seed: seed,
+    max_kicks: mk,
+    buckets: buckets,
+    count: 0,
+  }
+}
+
+fn cuckoo_fp_and_i1(cf: CuckooFilter, item: String) : (Int, Int) {
+  let h = key_hash_int(cf.seed, item)
+  let s1 = rng_next_int(rng_from_seed(h))
+  let fp = 1 + (abs_int(s1[1]) % 65535)
+  let s2 = rng_next_range(s1[0], 0, cf.num_buckets)
+  return (fp, s2[1])
+}
+
+fn cuckoo_alt_bucket(cf: CuckooFilter, bucket: Int, fp: Int) : Int {
+  let off = rng_next_range(rng_from_seed(cf.seed + (fp * 1000003)), 0, cf.num_buckets)[1]
+  return ((cf.num_buckets - bucket) + off) % cf.num_buckets
+}
+
+fn bucket_insert_fp(b: List<Int>, fp: Int) : Option<List<Int>> {
+  for j in 0..b.len() {
+    if b[j] == 0 {
+      return Option::Some(list_set(b, j, fp))
+    }
+  }
+  return Option::None
+}
+
+fn bucket_has_fp(b: List<Int>, fp: Int) : Bool {
+  for j in 0..b.len() {
+    if b[j] == fp {
+      return true
+    }
+  }
+  return false
+}
+
+fn bucket_remove_fp(b: List<Int>, fp: Int) : Option<List<Int>> {
+  for j in 0..b.len() {
+    if b[j] == fp {
+      return Option::Some(list_set(b, j, 0))
+    }
+  }
+  return Option::None
+}
+
+/// Insert `item` into `cf`, performing bounded cuckoo evictions if buckets are full.
+pub fn cuckoo_insert(cf: CuckooFilter, item: String) : Option<CuckooFilter> {
+  let pair = cuckoo_fp_and_i1(cf, item)
+  let fp = pair[0]
+  let i1 = pair[1]
+  let i2 = cuckoo_alt_bucket(cf, i1, fp)
+
+  let b1 = bucket_insert_fp(cf.buckets[i1], fp)
+  let ins1_ok = match b1 { Option::Some(_) => true, Option::None => false }
+  if ins1_ok {
+    let nb1 = match b1 { Option::Some(v) => v, Option::None => cf.buckets[i1] }
+    return Option::Some(CuckooFilter {
+      num_buckets: cf.num_buckets,
+      bucket_size: cf.bucket_size,
+      seed: cf.seed,
+      max_kicks: cf.max_kicks,
+      buckets: list_set(cf.buckets, i1, nb1),
+      count: cf.count + 1,
+    })
+  }
+
+  let b2 = bucket_insert_fp(cf.buckets[i2], fp)
+  let ins2_ok = match b2 { Option::Some(_) => true, Option::None => false }
+  if ins2_ok {
+    let nb2 = match b2 { Option::Some(v) => v, Option::None => cf.buckets[i2] }
+    return Option::Some(CuckooFilter {
+      num_buckets: cf.num_buckets,
+      bucket_size: cf.bucket_size,
+      seed: cf.seed,
+      max_kicks: cf.max_kicks,
+      buckets: list_set(cf.buckets, i2, nb2),
+      count: cf.count + 1,
+    })
+  }
+
+  let rng = rng_from_seed(cf.seed + cf.count + fp)
+  let cur_buckets = cf.buckets
+  let cur_fp = fp
+  let cur_idx = if rng_next_bool(rng)[1] { i1 } else { i2 }
+
+  for kick in 0..cf.max_kicks {
+    let step = rng_next_range(rng, 0, cf.bucket_size)
+    let rng = step[0]
+    let slot = step[1]
+    let b = cur_buckets[cur_idx]
+    let evicted = b[slot]
+    let cur_buckets = list_set(cur_buckets, cur_idx, list_set(b, slot, cur_fp))
+    let cur_fp = evicted
+    let cur_idx = cuckoo_alt_bucket(cf, cur_idx, cur_fp)
+
+    let try_b = bucket_insert_fp(cur_buckets[cur_idx], cur_fp)
+    let ok = match try_b { Option::Some(_) => true, Option::None => false }
+    if ok {
+      let nb = match try_b { Option::Some(v) => v, Option::None => cur_buckets[cur_idx] }
+      return Option::Some(CuckooFilter {
+        num_buckets: cf.num_buckets,
+        bucket_size: cf.bucket_size,
+        seed: cf.seed,
+        max_kicks: cf.max_kicks,
+        buckets: list_set(cur_buckets, cur_idx, nb),
+        count: cf.count + 1,
+      })
+    }
+  }
+  return Option::None
+}
+
+/// Query membership of `item` in `cf`.
+pub fn cuckoo_contains(cf: CuckooFilter, item: String) : Bool {
+  let pair = cuckoo_fp_and_i1(cf, item)
+  let fp = pair[0]
+  let i1 = pair[1]
+  let i2 = cuckoo_alt_bucket(cf, i1, fp)
+  return bucket_has_fp(cf.buckets[i1], fp) || bucket_has_fp(cf.buckets[i2], fp)
+}
+
+/// Delete one occurrence of `item` from `cf`.
+pub fn cuckoo_delete(cf: CuckooFilter, item: String) : Option<CuckooFilter> {
+  let pair = cuckoo_fp_and_i1(cf, item)
+  let fp = pair[0]
+  let i1 = pair[1]
+  let i2 = cuckoo_alt_bucket(cf, i1, fp)
+
+  let r1 = bucket_remove_fp(cf.buckets[i1], fp)
+  let ok1 = match r1 { Option::Some(_) => true, Option::None => false }
+  if ok1 {
+    let nb1 = match r1 { Option::Some(v) => v, Option::None => cf.buckets[i1] }
+    return Option::Some(CuckooFilter {
+      num_buckets: cf.num_buckets,
+      bucket_size: cf.bucket_size,
+      seed: cf.seed,
+      max_kicks: cf.max_kicks,
+      buckets: list_set(cf.buckets, i1, nb1),
+      count: max_int(0, cf.count - 1),
+    })
+  }
+
+  let r2 = bucket_remove_fp(cf.buckets[i2], fp)
+  let ok2 = match r2 { Option::Some(_) => true, Option::None => false }
+  if ok2 {
+    let nb2 = match r2 { Option::Some(v) => v, Option::None => cf.buckets[i2] }
+    return Option::Some(CuckooFilter {
+      num_buckets: cf.num_buckets,
+      bucket_size: cf.bucket_size,
+      seed: cf.seed,
+      max_kicks: cf.max_kicks,
+      buckets: list_set(cf.buckets, i2, nb2),
+      count: max_int(0, cf.count - 1),
+    })
+  }
+  return Option::None
+}
+
+// ── 4. Static Xor Filter (Peeling + 16-bit Modular Fingerprints) ───────────
+
+pub struct XorFilter {
+  block_len: Int,
+  seed: Int,
+  fingerprints: List<Int>,
+  count: Int,
+}
+
+fn xor_probes(seed: Int, item: String, block_len: Int) : (Int, Int, Int, Int) {
+  let h = key_hash_int(seed, item)
+  let r0 = rng_next_range(rng_from_seed(h), 0, block_len)
+  let r1 = rng_next_range(r0[0], 0, block_len)
+  let r2 = rng_next_range(r1[0], 0, block_len)
+  let rfp = rng_next_range(r2[0], 0, 65536)
+  return (r0[1], block_len + r1[1], (2 * block_len) + r2[1], rfp[1])
+}
+
+fn try_build_xor(keys: List<String>, block_len: Int, seed: Int) : Option<XorFilter> {
+  let total_slots = 3 * block_len
+  let n = keys.len()
+  let h0s : List<Int> = []
+  let h1s : List<Int> = []
+  let h2s : List<Int> = []
+  let fps : List<Int> = []
+  let slot_counts : List<Int> = []
+  let slot_key_sum : List<Int> = []
+
+  for s in 0..total_slots {
+    let slot_counts = list_push(slot_counts, 0)
+    let slot_key_sum = list_push(slot_key_sum, 0)
+  }
+
+  for i in 0..n {
+    let p = xor_probes(seed, keys[i], block_len)
+    let h0s = list_push(h0s, p[0])
+    let h1s = list_push(h1s, p[1])
+    let h2s = list_push(h2s, p[2])
+    let fps = list_push(fps, p[3])
+
+    let slot_counts = list_set(slot_counts, p[0], slot_counts[p[0]] + 1)
+    let slot_counts = list_set(slot_counts, p[1], slot_counts[p[1]] + 1)
+    let slot_counts = list_set(slot_counts, p[2], slot_counts[p[2]] + 1)
+
+    let slot_key_sum = list_set(slot_key_sum, p[0], slot_key_sum[p[0]] + i)
+    let slot_key_sum = list_set(slot_key_sum, p[1], slot_key_sum[p[1]] + i)
+    let slot_key_sum = list_set(slot_key_sum, p[2], slot_key_sum[p[2]] + i)
+  }
+
+  let queue : List<Int> = []
+  for s in 0..total_slots {
+    if slot_counts[s] == 1 {
+      let queue = list_push(queue, s)
+    }
+  }
+
+  let stack_keys : List<Int> = []
+  let stack_slots : List<Int> = []
+  let removed : List<Int> = []
+  for i in 0..n {
+    let removed = list_push(removed, 0)
+  }
+
+  let qhead = 0
+  while qhead < queue.len() {
+    let s = queue[qhead]
+    let qhead = qhead + 1
+    if slot_counts[s] == 1 {
+      let ki = slot_key_sum[s]
+      if ki >= 0 && ki < n {
+        if removed[ki] == 0 {
+          let removed = list_set(removed, ki, 1)
+          let stack_keys = list_push(stack_keys, ki)
+          let stack_slots = list_push(stack_slots, s)
+
+          let p0 = h0s[ki]
+          let p1 = h1s[ki]
+          let p2 = h2s[ki]
+
+          let slot_counts = list_set(slot_counts, p0, slot_counts[p0] - 1)
+          let slot_key_sum = list_set(slot_key_sum, p0, slot_key_sum[p0] - ki)
+          if slot_counts[p0] == 1 { let queue = list_push(queue, p0) }
+
+          let slot_counts = list_set(slot_counts, p1, slot_counts[p1] - 1)
+          let slot_key_sum = list_set(slot_key_sum, p1, slot_key_sum[p1] - ki)
+          if slot_counts[p1] == 1 { let queue = list_push(queue, p1) }
+
+          let slot_counts = list_set(slot_counts, p2, slot_counts[p2] - 1)
+          let slot_key_sum = list_set(slot_key_sum, p2, slot_key_sum[p2] - ki)
+          if slot_counts[p2] == 1 { let queue = list_push(queue, p2) }
+        }
+      }
+    }
+  }
+
+  if stack_keys.len() != n {
+    return Option::None
+  }
+
+  let table : List<Int> = []
+  for s in 0..total_slots {
+    let table = list_push(table, 0)
+  }
+
+  let sn = stack_keys.len()
+  for rev in 0..sn {
+    let idx = sn - 1 - rev
+    let ki = stack_keys[idx]
+    let target_slot = stack_slots[idx]
+    let sum_all = table[h0s[ki]] + table[h1s[ki]] + table[h2s[ki]] - table[target_slot]
+    let val = (fps[ki] - (sum_all % 65536) + 65536) % 65536
+    let table = list_set(table, target_slot, val)
+  }
+
+  return Option::Some(XorFilter {
+    block_len: block_len,
+    seed: seed,
+    fingerprints: table,
+    count: n,
+  })
+}
+
+/// Build a static `XorFilter` over `keys` with deterministic seed retry on peeling cycles.
+pub fn xor_filter_build(keys: List<String>, seed: Int) : Option<XorFilter> {
+  let n = keys.len()
+  let block_len = max_int(4, ((n * 123) / 100 / 3) + 4)
+  for attempt in 0..16 {
+    let res = try_build_xor(keys, block_len, seed + (attempt * 997))
+    let ok = match res { Option::Some(_) => true, Option::None => false }
+    if ok {
+      return res
+    }
+  }
+  return Option::None
+}
+
+/// Query membership of `item` in `xf` (zero false negatives for built keys).
+pub fn xor_filter_contains(xf: XorFilter, item: String) : Bool {
+  let p = xor_probes(xf.seed, item, xf.block_len)
+  let sum = (xf.fingerprints[p[0]] + xf.fingerprints[p[1]] + xf.fingerprints[p[2]]) % 65536
+  return sum == p[3]
+}

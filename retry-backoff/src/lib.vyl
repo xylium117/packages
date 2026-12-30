@@ -1,0 +1,328 @@
+/// `@veyll/retry-backoff` — Deterministic Backoff, Budget & Hedging Engine (Strand).
+///
+/// Implements exponential and Fibonacci backoff curves with None/Full/Equal/Decorrelated
+/// jitter powered by `std::hash::SplitMix64`, token-bucket retry budgets, and hedging timers.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state RetryAttempt(t) : Int = 0
+state RetryBudgetTokens(t) : Int = 10
+state MaxRetries(t) : Int = 5
+state HedgeCount(t) : Int = 0
+
+constraint NonNegativeAttempts {
+  forall t: RetryAttempt(t) >= 0
+}
+
+constraint AttemptsWithinMax {
+  forall t: RetryAttempt(t) <= MaxRetries(t)
+}
+
+constraint NonNegativeBudget {
+  forall t: RetryBudgetTokens(t) >= 0
+}
+
+constraint NonNegativeHedges {
+  forall t: HedgeCount(t) >= 0
+}
+
+branch record_attempt(delta: Int) {
+  commit ~> RetryAttempt(t + 1) = RetryAttempt(t) + delta
+  revert ~> RetryAttempt(t + 1) = RetryAttempt(t)
+}
+
+branch consume_budget(cost: Int) {
+  commit ~> RetryBudgetTokens(t + 1) = RetryBudgetTokens(t) - cost
+  revert ~> RetryBudgetTokens(t + 1) = RetryBudgetTokens(t)
+}
+
+branch refill_budget(tokens: Int) {
+  commit ~> RetryBudgetTokens(t + 1) = RetryBudgetTokens(t) + tokens
+  revert ~> RetryBudgetTokens(t + 1) = RetryBudgetTokens(t)
+}
+
+branch fire_hedge(delta: Int) {
+  commit ~> HedgeCount(t + 1) = HedgeCount(t) + delta
+  revert ~> HedgeCount(t + 1) = HedgeCount(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum BackoffCurve {
+  Exponential,
+  Fibonacci,
+}
+
+pub enum JitterMode {
+  None,
+  Full,
+  Equal,
+  Decorrelated,
+}
+
+pub struct BackoffConfig {
+  curve: BackoffCurve,
+  jitter: JitterMode,
+  base_ms: Int,
+  max_ms: Int,
+  max_attempts: Int,
+}
+
+pub struct RetryBudget {
+  tokens: Int,
+  max_tokens: Int,
+  refill_per_success: Int,
+  cost_per_retry: Int,
+  min_reserve: Int,
+}
+
+pub struct HedgePolicy {
+  hedge_delay_ms: Int,
+  max_hedges: Int,
+  inflight_hedges: Int,
+  total_hedged: Int,
+}
+
+pub struct RetryState {
+  config: BackoffConfig,
+  budget: RetryBudget,
+  hedge: HedgePolicy,
+  attempt: Int,
+  prev_delay_ms: Int,
+  rng: SplitMix64,
+  total_delay_ms: Int,
+}
+
+// ── Backoff Curve Math ─────────────────────────────────────────────────────
+
+/// Compute the n-th Fibonacci number (`fib_at(0) = 1, fib_at(1) = 1, ...`), capped to avoid overflow.
+pub fn fib_at(n: Int) : Int {
+  if n <= 1 {
+    return 1
+  }
+  let a = 1
+  let b = 1
+  let steps = min(n, 40)
+  for i in 2..(steps + 1) {
+    let next = a + b
+    let a = b
+    let b = next
+  }
+  return b
+}
+
+/// Compute raw deterministic backoff delay (before jitter) in milliseconds.
+pub fn raw_backoff_ms(cfg: BackoffConfig, attempt: Int) : Int {
+  let base = max(1, cfg.base_ms)
+  let cap = max(base, cfg.max_ms)
+  let att = max(0, attempt)
+  let mult = match cfg.curve {
+    BackoffCurve::Exponential => pow_int(2, min(att, 20)),
+    BackoffCurve::Fibonacci => fib_at(att),
+  }
+  let raw = saturating_mul(base, mult)
+  return min(cap, raw)
+}
+
+/// Construct a new `RetryState` with explicit SplitMix64 seed.
+pub fn retry_new(
+cfg: BackoffConfig,
+budget: RetryBudget,
+hedge: HedgePolicy,
+seed: Int
+) : RetryState {
+  let safe_base = max(1, cfg.base_ms)
+  let safe_max = max(safe_base, cfg.max_ms)
+  let safe_cfg = BackoffConfig {
+    curve: cfg.curve,
+    jitter: cfg.jitter,
+    base_ms: safe_base,
+    max_ms: safe_max,
+    max_attempts: max(0, cfg.max_attempts),
+  }
+  let safe_budget = RetryBudget {
+    tokens: max(0, budget.tokens),
+    max_tokens: max(1, budget.max_tokens),
+    refill_per_success: max(0, budget.refill_per_success),
+    cost_per_retry: max(0, budget.cost_per_retry),
+    min_reserve: max(0, budget.min_reserve),
+  }
+  let safe_hedge = HedgePolicy {
+    hedge_delay_ms: max(1, hedge.hedge_delay_ms),
+    max_hedges: max(0, hedge.max_hedges),
+    inflight_hedges: 0,
+    total_hedged: 0,
+  }
+  return RetryState {
+    config: safe_cfg,
+    budget: safe_budget,
+    hedge: safe_hedge,
+    attempt: 0,
+    prev_delay_ms: 0,
+    rng: rng_from_seed(seed),
+    total_delay_ms: 0,
+  }
+}
+
+/// Compute the next retry delay in ms, consuming retry budget and advancing the PRNG.
+/// Returns `Option::None` if `max_attempts` or `min_reserve` budget is exhausted.
+pub fn retry_next_delay(st: RetryState) : (RetryState, Option<Int>) {
+  if st.attempt >= st.config.max_attempts {
+    return (st, Option::None)
+  }
+  if st.budget.tokens - st.budget.cost_per_retry < st.budget.min_reserve {
+    return (st, Option::None)
+  }
+
+  let cap = raw_backoff_ms(st.config, st.attempt)
+  let base = st.config.base_ms
+  let prev = max(base, st.prev_delay_ms)
+
+  let jittered_pair = match st.config.jitter {
+    JitterMode::None => (st.rng, cap),
+    JitterMode::Full => rng_next_range(st.rng, 0, cap + 1),
+    JitterMode::Equal => {
+      let half = cap / 2
+      let step = rng_next_range(st.rng, 0, (cap - half) + 1)
+      (step[0], half + step[1])
+    },
+    JitterMode::Decorrelated => {
+      let hi = min(st.config.max_ms, prev * 3)
+      let lo = min(base, hi)
+      rng_next_range(st.rng, lo, hi + 1)
+    },
+  }
+
+  let next_rng = jittered_pair[0]
+  let delay = clamp(jittered_pair[1], 0, st.config.max_ms)
+  let next_budget = RetryBudget {
+    tokens: st.budget.tokens - st.budget.cost_per_retry,
+    max_tokens: st.budget.max_tokens,
+    refill_per_success: st.budget.refill_per_success,
+    cost_per_retry: st.budget.cost_per_retry,
+    min_reserve: st.budget.min_reserve,
+  }
+  let next_st = RetryState {
+    config: st.config,
+    budget: next_budget,
+    hedge: st.hedge,
+    attempt: st.attempt + 1,
+    prev_delay_ms: delay,
+    rng: next_rng,
+    total_delay_ms: st.total_delay_ms + delay,
+  }
+  return (next_st, Option::Some(delay))
+}
+
+/// Record a successful call, resetting attempt counter and refilling retry budget.
+pub fn retry_record_success(st: RetryState) : RetryState {
+  let next_tokens = min(st.budget.max_tokens, st.budget.tokens + st.budget.refill_per_success)
+  let next_budget = RetryBudget {
+    tokens: next_tokens,
+    max_tokens: st.budget.max_tokens,
+    refill_per_success: st.budget.refill_per_success,
+    cost_per_retry: st.budget.cost_per_retry,
+    min_reserve: st.budget.min_reserve,
+  }
+  let next_hedge = HedgePolicy {
+    hedge_delay_ms: st.hedge.hedge_delay_ms,
+    max_hedges: st.hedge.max_hedges,
+    inflight_hedges: 0,
+    total_hedged: st.hedge.total_hedged,
+  }
+  return RetryState {
+    config: st.config,
+    budget: next_budget,
+    hedge: next_hedge,
+    attempt: 0,
+    prev_delay_ms: 0,
+    rng: st.rng,
+    total_delay_ms: st.total_delay_ms,
+  }
+}
+
+/// Evaluate whether a speculative hedge request should be launched at `elapsed_ms`.
+pub fn retry_should_hedge(st: RetryState, elapsed_ms: Int) : (RetryState, Bool) {
+  if elapsed_ms < st.hedge.hedge_delay_ms {
+    return (st, false)
+  }
+  if st.hedge.inflight_hedges >= st.hedge.max_hedges {
+    return (st, false)
+  }
+  if st.budget.tokens - st.budget.cost_per_retry < st.budget.min_reserve {
+    return (st, false)
+  }
+  let next_budget = RetryBudget {
+    tokens: st.budget.tokens - st.budget.cost_per_retry,
+    max_tokens: st.budget.max_tokens,
+    refill_per_success: st.budget.refill_per_success,
+    cost_per_retry: st.budget.cost_per_retry,
+    min_reserve: st.budget.min_reserve,
+  }
+  let next_hedge = HedgePolicy {
+    hedge_delay_ms: st.hedge.hedge_delay_ms,
+    max_hedges: st.hedge.max_hedges,
+    inflight_hedges: st.hedge.inflight_hedges + 1,
+    total_hedged: st.hedge.total_hedged + 1,
+  }
+  let next_st = RetryState {
+    config: st.config,
+    budget: next_budget,
+    hedge: next_hedge,
+    attempt: st.attempt,
+    prev_delay_ms: st.prev_delay_ms,
+    rng: st.rng,
+    total_delay_ms: st.total_delay_ms,
+  }
+  return (next_st, true)
+}
+
+/// Generate a deterministic preview schedule of `count` retry delays.
+pub fn retry_schedule_preview(cfg: BackoffConfig, seed: Int, count: Int) : List<Int> {
+  let budget = RetryBudget {
+    tokens: 1000,
+    max_tokens: 1000,
+    refill_per_success: 1,
+    cost_per_retry: 1,
+    min_reserve: 0,
+  }
+  let hedge = HedgePolicy {
+    hedge_delay_ms: 50,
+    max_hedges: 2,
+    inflight_hedges: 0,
+    total_hedged: 0,
+  }
+  let st = retry_new(cfg, budget, hedge, seed)
+  let out : List<Int> = []
+  for i in 0..count {
+    let step = retry_next_delay(st)
+    let st = step[0]
+    let d_opt : Option<Int> = step[1]
+    if d_opt.is_some() {
+      let d = match d_opt { Option::Some(v) => v, Option::None => 0 }
+      let out = list_push(out, d)
+    }
+  }
+  return out
+}
+
+/// Verify structural invariants of `RetryState`.
+pub fn retry_invariants_hold(st: RetryState) : Bool {
+  if st.attempt < 0 || st.attempt > st.config.max_attempts {
+    return false
+  }
+  if st.budget.tokens < 0 || st.budget.tokens > st.budget.max_tokens {
+    return false
+  }
+  if st.hedge.inflight_hedges < 0 || st.hedge.inflight_hedges > st.hedge.max_hedges {
+    return false
+  }
+  if st.total_delay_ms < 0 {
+    return false
+  }
+  return true
+}

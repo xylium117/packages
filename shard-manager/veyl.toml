@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/shard-manager"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Live shard splitting, merging, rebalancing, hot-key mitigation, and rack-aware replica placement planner."
+license = "MIT OR Apache-2.0"
+keywords = ["sharding", "rebalancing", "hot-key", "rack-aware", "replication", "consistent-hash"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/shard-laws" = { version = "1.0.0", path = "../shard-laws" }
+"@veyll/consistent-hash" = { version = "1.0.0", path = "../consistent-hash" }
+"@veyll/lp-simplex" = { version = "1.0.0", path = "../lp-simplex" }
+
+[constraints]
+MinOneShard = "forall t: ActiveShards(t) >= 1"
+NonNegativeMigrations = "forall t: PendingMigrations(t) >= 0"
+NonNegativeHotKeys = "forall t: HotKeyIsolations(t) >= 0"
+MinReplicationFactor = "forall t: ReplicationFactor(t) >= 1"
+NonNegativeRebalances = "forall t: RebalanceOps(t) >= 0"

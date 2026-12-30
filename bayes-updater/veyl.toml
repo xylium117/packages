@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/bayes-updater"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Discrete, conjugate, variational, and particle-filter Bayesian inference engine with credible-interval and prior normalization checks."
+license = "MIT OR Apache-2.0"
+keywords = ["bayesian", "conjugate", "variational", "particle-filter", "credible-interval", "inference"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/ml-fairness" = { version = "1.0.0", path = "../ml-fairness" }
+
+[constraints]
+StepNonNeg = "forall t: UpdateStep(t) >= 0"
+PriorNormalized = "forall t: PriorSumMicro(t) >= 999000 && PriorSumMicro(t) <= 1001000"
+PosteriorNormalized = "forall t: PosteriorSumMicro(t) >= 999000 && PosteriorSumMicro(t) <= 1001000"
+EssAboveFloor = "forall t: EffectiveSampleSize(t) >= MinEssThreshold(t)"
+ParityBounded = "forall t: ParityGapBps(t) >= 0 && ParityGapBps(t) <= MaxParityGapBps(t)"

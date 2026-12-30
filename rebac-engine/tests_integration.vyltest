@@ -1,0 +1,38 @@
+use src::lib
+
+test branch_zookie_and_cache {
+  zookie_write_branch(0)
+  assert CurrentZookie(1) == 1
+  cache_insert_branch(1)
+  assert CacheEntries(2) == 1
+}
+
+test integration_zanzibar_check_expand_list_objects {
+  let st = new_rebac_store(8, 10)
+  let doc_impl = map_set(map_new(), "viewer", ["editor", "owner"])
+  let st = define_namespace(st, "doc", doc_impl, ["parent"])
+  let st = define_namespace(st, "folder", doc_impl, [])
+
+  let st = write_tuple(st, "group", "platform", "member", "user", "alice", "")
+  let st = write_tuple(st, "folder", "infra", "owner", "group", "platform", "member")
+  let st = write_tuple(st, "doc", "runbook", "parent", "folder", "infra", "")
+  let st = write_tuple(st, "doc", "notes", "viewer", "user", "bob", "")
+
+  let c1 = check(st, "doc", "runbook", "viewer", "user", "alice", st.current_zookie)
+  assert c1.allowed
+  assert !c1.cache_hit
+  let st = c1.store
+
+  let c2 = check(st, "doc", "runbook", "viewer", "user", "alice", st.current_zookie)
+  assert c2.allowed
+  assert c2.cache_hit
+  let st = c2.store
+
+  let expanded = expand(st, "folder", "infra", "owner")
+  assert expanded.len() == 1
+  assert expanded[0] == "user:alice"
+
+  let objs = list_objects(st, "doc", "viewer", "user", "alice")
+  assert objs.len() == 1
+  assert objs[0] == "runbook"
+}

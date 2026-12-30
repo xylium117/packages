@@ -1,0 +1,98 @@
+use src::lib
+
+fn check_priority_order(deliveries: List<DeliveryRecord>) : Bool {
+  let n = deliveries.len()
+  let i = 1
+  while i < n {
+    let prev = deliveries[i - 1]
+    let cur = deliveries[i]
+    if prev.priority > cur.priority {
+      return false
+    }
+    let i = i + 1
+  }
+  return true
+}
+
+fn check_subscriber_sort(deliveries: List<DeliveryRecord>, seq: Int) : Bool {
+  let n = deliveries.len()
+  let last_sub = -1
+  for i in 0..n {
+    let d = deliveries[i]
+    if d.seq_id == seq {
+      if d.sub_id <= last_sub {
+        return false
+      }
+      let last_sub = d.sub_id
+    }
+  }
+  return true
+}
+
+test property_topic_tree_wildcard_matching {
+  assert topic_matches(["orders", "created"], ["orders", "created"])
+  assert topic_matches(["orders", "*"], ["orders", "created"])
+  assert !topic_matches(["orders", "*"], ["orders", "eu", "created"])
+  assert topic_matches(["orders", "#"], ["orders", "eu", "created"])
+  assert topic_matches(["#"], ["anything", "at", "all"])
+  assert !topic_matches(["users", "*", "login"], ["users", "123", "logout"])
+  assert topic_matches(["users", "*", "login"], ["users", "123", "login"])
+}
+
+test property_priority_lanes_dispatch_order {
+  let bus = new_event_bus()
+  let bus = subscribe(bus, 1, ["sys", "#"], 1)
+  let bus = publish(bus, ["sys", "log"], 3, "low_msg", 100, 0, 2)
+  let bus = publish(bus, ["sys", "metric"], 2, "norm_msg", 101, 0, 2)
+  let bus = publish(bus, ["sys", "alert"], 0, "crit_msg", 102, 0, 2)
+  let bus = publish(bus, ["sys", "warn"], 1, "high_msg", 103, 0, 2)
+  let bus = dispatch_all(bus, 105)
+  assert bus.deliveries.len() == 4
+  assert check_priority_order(bus.deliveries)
+  assert bus.deliveries[0].priority == 0
+  assert bus.deliveries[3].priority == 3
+}
+
+test property_sorted_subscriber_dispatch_determinism {
+  let bus = new_event_bus()
+  let bus = subscribe(bus, 30, ["orders", "#"], 2)
+  let bus = subscribe(bus, 10, ["orders", "*"], 1)
+  let bus = subscribe(bus, 20, ["orders", "created"], 1)
+  let bus = publish(bus, ["orders", "created"], 1, "order_1", 100, 0, 2)
+  let bus = dispatch_all(bus, 101)
+  assert bus.deliveries.len() == 3
+  assert bus.deliveries[0].sub_id == 10
+  assert bus.deliveries[1].sub_id == 20
+  assert bus.deliveries[2].sub_id == 30
+  assert check_subscriber_sort(bus.deliveries, 1)
+}
+
+test property_replay_cursor_pagination {
+  let bus = new_event_bus()
+  let bus = subscribe(bus, 7, ["payments", "*"], 1)
+  let bus = publish(bus, ["payments", "init"], 2, "p1", 10, 0, 1)
+  let bus = publish(bus, ["orders", "init"], 2, "o1", 11, 0, 1)
+  let bus = publish(bus, ["payments", "done"], 2, "p2", 12, 0, 1)
+  let bus = publish(bus, ["payments", "refund"], 2, "p3", 13, 0, 1)
+
+  let c0 = new_replay_cursor(7, 1, 2)
+  let r1 = replay_next(bus, c0)
+  assert r1[0].len() == 2
+  assert r1[0][0].payload == "p1"
+  assert r1[0][1].payload == "p2"
+
+  let r2 = replay_next(bus, r1[1])
+  assert r2[0].len() == 1
+  assert r2[0][0].payload == "p3"
+}
+
+test witness_reversible_bus_branches {
+  register_subscriber_state(2)
+  publish_event_state(3)
+  deliver_event_state(2)
+  dead_letter_event_state(1)
+  assert ActiveSubscribers(1) == 2
+  assert TotalPublished(2) == 3
+  assert TotalDelivered(3) == 2
+  assert TotalDeadLettered(4) == 1
+}

@@ -1,0 +1,17 @@
+[package]
+name = "@core/bloom-deterministic"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Explicit-seed Bloom, Counting Bloom, Cuckoo, and Xor filters built on SplitMix64 with false-positive bounding and mergeable bitsets."
+license = "MIT OR Apache-2.0"
+keywords = ["bloom", "counting-bloom", "cuckoo-filter", "xor-filter", "splitmix64", "probabilistic", "deterministic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: FilterTick(t) >= 0"
+NonNegativeItems = "forall t: FilterItems(t) >= 0"
+PositiveCapacity = "forall t: FilterCapacity(t) >= 1"
+FilterIntegrity = "forall t: FilterValid(t) == 1"

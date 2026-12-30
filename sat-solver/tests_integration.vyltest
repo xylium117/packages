@@ -1,0 +1,46 @@
+/// Integration & Proof Verification Suite (● VERIFIED) for `@veyll/sat-solver`.
+
+use src::lib
+
+fn check_php2_unsat_learns_and_emits_drat() : Bool {
+  // 2-variable all-4-combinations UNSAT: forces decision + backjump + learned clauses + DRAT empty clause
+  let php = [
+    [1, 2],
+    [1, -2],
+    [-1, 2],
+    [-1, -2],
+  ]
+  let res = solve_cdcl_sat(2, php, 50)
+  return match res {
+    Option::Some(r) => match r.outcome {
+      SatOutcome::Unsat => r.learned_clauses >= 1 && r.drat_proof.len() >= 2,
+      _ => false,
+    },
+    Option::None => false,
+  }
+}
+
+fn check_idl_negative_cycle_detected() : Bool {
+  // x0 - x1 <= 1, x1 - x0 <= -3 => 0 <= -2 (infeasible!)
+  let res = check_idl_theory(2, [
+    DiffConstraint { u: 0, v: 1, bound: 1 },
+    DiffConstraint { u: 1, v: 0, bound: -3 },
+  ])
+  return match res {
+    Option::Some(r) => !r.feasible && r.conflict_cycle_edges.len() >= 1,
+    Option::None => false,
+  }
+}
+
+test verified_cdcl_learning_and_drat_proof {
+  assert check_php2_unsat_learns_and_emits_drat()
+  record_cdcl_step(0, 2, 3, 2)
+  assert DecisionLevel(1) == 0
+  assert LearnedClauses(1) == 2
+  assert DratSteps(1) == 3
+  assert SolverStatus(1) == 2
+}
+
+test verified_qf_idl_theory_solver {
+  assert check_idl_negative_cycle_detected()
+}

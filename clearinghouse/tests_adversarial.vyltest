@@ -1,0 +1,20 @@
+use src::lib
+
+test adversarial_atomic_dvp_rejects_insufficient_securities {
+  let ccp = ccp_new("CCP-ADV", 10000, 1000)
+  let ccp = ccp_register_member(ccp, "PAYER", 100000, 0, 5000, 5000)
+  let ccp = ccp_register_member(ccp, "RECV", 0, 2, 5000, 5000)
+
+  let ccp = ccp_execute_atomic_dvp(ccp, DvpInstruction { instr_id: "BAD", payer_id: "PAYER", receiver_id: "RECV", cash_cents: 50000, sec_qty: 10, settled: false })
+  assert ccp.failed_dvp_count == 1
+  assert ccp.settled_count == 0
+  assert ccp.members[0].cash_cents == 100000
+  assert ccp.members[1].securities_qty == 2
+}
+
+test adversarial_self_trade_novation_rejected {
+  let ccp = ccp_new("CCP-SELF", 10000, 1000)
+  let ccp = ccp_register_member(ccp, "M1", 100000, 10, 5000, 5000)
+  let ccp = ccp_novate_trade(ccp, BilateralTrade { trade_id: "SELF", buyer_id: "M1", seller_id: "M1", asset: "EQ", qty: 5, notional_cents: 5000, novated: false })
+  assert ccp.trades.len() == 0
+}

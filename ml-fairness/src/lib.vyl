@@ -1,0 +1,254 @@
+/// `@veyll/ml-fairness` — Algorithmic Fairness, Calibration & Differential Privacy Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::stats` and `std::decimal`.
+/// Covers:
+/// - Demographic parity (statistical parity) bounds
+/// - Equalized odds (TPR & FPR parity) and equal opportunity (TPR parity)
+/// - Predictive calibration across protected groups
+/// - Differential privacy (epsilon, delta) sequential composition budgets
+/// - Feature monotonicity constraints
+
+use std::decimal
+use std::math
+use std::stats
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct GroupConfusion {
+  tp: Int,
+  fp: Int,
+  tn: Int,
+  fn_count: Int,
+}
+
+pub struct CalibrationBin {
+  predicted_prob_group0: Decimal,
+  empirical_rate_group0: Decimal,
+  predicted_prob_group1: Decimal,
+  empirical_rate_group1: Decimal,
+}
+
+pub struct PrivacyQuery {
+  epsilon: Decimal,
+  delta: Decimal,
+}
+
+pub struct MonotonicPair {
+  x_low: Float,
+  x_high: Float,
+  y_low: Float,
+  y_high: Float,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state DemographicParityGapBps(t) : Int = 150
+state MaxParityGapBps(t) : Int = 500
+state TprGapBps(t) : Int = 100
+state FprGapBps(t) : Int = 80
+state MaxEqOddsGapBps(t) : Int = 400
+state CalibrationGapBps(t) : Int = 120
+state MaxCalGapBps(t) : Int = 300
+state EpsilonSpentMicro(t) : Int = 500000
+state EpsilonBudgetMicro(t) : Int = 2000000
+state DeltaSpentNano(t) : Int = 10
+state DeltaBudgetNano(t) : Int = 100
+state MonotonicityViolations(t) : Int = 0
+state MinGroupCount(t) : Int = 200
+state RequiredGroupCount(t) : Int = 100
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// Demographic parity gap |P(Y_hat=1|A=0) - P(Y_hat=1|A=1)| within threshold.
+constraint DemographicParityBounded {
+  forall t: DemographicParityGapBps(t) <= MaxParityGapBps(t)
+}
+
+/// Equalized odds / equal opportunity TPR gap within threshold.
+constraint EqualizedOddsTprBounded {
+  forall t: TprGapBps(t) <= MaxEqOddsGapBps(t)
+}
+
+/// Equalized odds FPR gap within threshold.
+constraint EqualizedOddsFprBounded {
+  forall t: FprGapBps(t) <= MaxEqOddsGapBps(t)
+}
+
+/// Predictive calibration gap across protected groups within threshold.
+constraint CalibrationErrorBounded {
+  forall t: CalibrationGapBps(t) <= MaxCalGapBps(t)
+}
+
+/// Cumulative differential privacy epsilon spent must not exceed budget.
+constraint DpEpsilonBudgetRespected {
+  forall t: EpsilonSpentMicro(t) <= EpsilonBudgetMicro(t)
+}
+
+/// Cumulative differential privacy delta spent must not exceed budget.
+constraint DpDeltaBudgetRespected {
+  forall t: DeltaSpentNano(t) <= DeltaBudgetNano(t)
+}
+
+/// Differential privacy epsilon must be non-negative.
+constraint EpsilonNonNegative {
+  forall t: EpsilonSpentMicro(t) >= 0
+}
+
+/// Differential privacy delta must be non-negative.
+constraint DeltaNonNegative {
+  forall t: DeltaSpentNano(t) >= 0
+}
+
+/// Monotonicity-constrained predictions must have zero pairwise inversions.
+constraint MonotonicityViolationsZero {
+  forall t: MonotonicityViolations(t) == 0
+}
+
+/// Every protected subgroup must meet minimum sample size for statistical validity.
+constraint MinGroupSampleSizeMet {
+  forall t: MinGroupCount(t) >= RequiredGroupCount(t)
+}
+
+// ── Group Rate Helpers ────────────────────────────────────────────────────
+
+pub fn group_total(c: GroupConfusion) : Int {
+  return c.tp + c.fp + c.tn + c.fn_count
+}
+
+pub fn positive_prediction_rate(c: GroupConfusion) : Result<Float, String> {
+  let tot = group_total(c)
+  if tot <= 0 {
+    return Result::Err("Empty confusion matrix")
+  }
+  return Result::Ok(int_to_float(c.tp + c.fp) / int_to_float(tot))
+}
+
+pub fn true_positive_rate(c: GroupConfusion) : Result<Float, String> {
+  let pos = c.tp + c.fn_count
+  if pos <= 0 {
+    return Result::Err("No positive ground-truth samples")
+  }
+  return Result::Ok(int_to_float(c.tp) / int_to_float(pos))
+}
+
+pub fn false_positive_rate(c: GroupConfusion) : Result<Float, String> {
+  let neg = c.fp + c.tn
+  if neg <= 0 {
+    return Result::Err("No negative ground-truth samples")
+  }
+  return Result::Ok(int_to_float(c.fp) / int_to_float(neg))
+}
+
+// ── Fairness & Calibration Validators ─────────────────────────────────────
+
+/// Verify demographic parity: `|P(Y_hat=1|A=0) - P(Y_hat=1|A=1)| <= max_gap`.
+pub fn demographic_parity_valid(g0: GroupConfusion, g1: GroupConfusion, max_gap: Float) : Bool {
+  if max_gap < 0.0 {
+    return false
+  }
+  return match positive_prediction_rate(g0) {
+    Result::Ok(r0) => match positive_prediction_rate(g1) {
+      Result::Ok(r1) => abs_float(r0 - r1) <= max_gap,
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  }
+}
+
+/// Verify equal opportunity: `|TPR_0 - TPR_1| <= max_gap`.
+pub fn equal_opportunity_valid(g0: GroupConfusion, g1: GroupConfusion, max_gap: Float) : Bool {
+  if max_gap < 0.0 {
+    return false
+  }
+  return match true_positive_rate(g0) {
+    Result::Ok(t0) => match true_positive_rate(g1) {
+      Result::Ok(t1) => abs_float(t0 - t1) <= max_gap,
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  }
+}
+
+/// Verify equalized odds: both `|TPR_0 - TPR_1| <= max_gap` and `|FPR_0 - FPR_1| <= max_gap`.
+pub fn equalized_odds_valid(g0: GroupConfusion, g1: GroupConfusion, max_gap: Float) : Bool {
+  if !equal_opportunity_valid(g0, g1, max_gap) {
+    return false
+  }
+  return match false_positive_rate(g0) {
+    Result::Ok(f0) => match false_positive_rate(g1) {
+      Result::Ok(f1) => abs_float(f0 - f1) <= max_gap,
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  }
+}
+
+/// Verify predictive calibration across bins: each group's empirical rate is within `max_gap` of predicted,
+/// and cross-group calibration gap is within `max_gap`.
+pub fn calibration_bins_valid(bins: List<CalibrationBin>, max_gap: Decimal) : Bool {
+  if dec_is_negative(max_gap) {
+    return false
+  }
+  let n = bins.len()
+  for i in 0..n {
+    let b = bins[i]
+    let g0_err = dec_abs(dec_sub(b.predicted_prob_group0, b.empirical_rate_group0))
+    let g1_err = dec_abs(dec_sub(b.predicted_prob_group1, b.empirical_rate_group1))
+    let cross_err = dec_abs(dec_sub(b.empirical_rate_group0, b.empirical_rate_group1))
+    if dec_gt(g0_err, max_gap) || dec_gt(g1_err, max_gap) || dec_gt(cross_err, max_gap) {
+      return false
+    }
+  }
+  return true
+}
+
+// ── Differential Privacy & Monotonicity Validators ────────────────────────
+
+/// Verify sequential composition of (epsilon, delta)-DP queries stays within `(eps_budget, delta_budget)`.
+pub fn dp_sequential_budget_valid(
+queries: List<PrivacyQuery>,
+eps_budget: Decimal,
+delta_budget: Decimal
+) : Bool {
+  if dec_is_negative(eps_budget) || dec_is_negative(delta_budget) {
+    return false
+  }
+  let eps_sum = decimal_new(0, eps_budget.scale)
+  let delta_sum = decimal_new(0, delta_budget.scale)
+  let n = queries.len()
+  for i in 0..n {
+    let q = queries[i]
+    if dec_is_negative(q.epsilon) || dec_is_negative(q.delta) {
+      return false
+    }
+    let eps_sum = dec_add(eps_sum, q.epsilon)
+    let delta_sum = dec_add(delta_sum, q.delta)
+  }
+  return dec_le(eps_sum, eps_budget) && dec_le(delta_sum, delta_budget)
+}
+
+/// Verify non-decreasing monotonicity (`x_low <= x_high => y_low <= y_high`).
+pub fn monotonicity_valid(pairs: List<MonotonicPair>) : Bool {
+  let n = pairs.len()
+  for i in 0..n {
+    let p = pairs[i]
+    if p.x_low <= p.x_high && p.y_low > p.y_high {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify subgroup score means differ by at most `max_mean_gap` using `std::stats`.
+pub fn group_score_mean_parity_valid(scores0: List<Float>, scores1: List<Float>, max_mean_gap: Float) : Bool {
+  if max_mean_gap < 0.0 {
+    return false
+  }
+  return match stats_mean(scores0) {
+    Result::Ok(m0) => match stats_mean(scores1) {
+      Result::Ok(m1) => abs_float(m0 - m1) <= max_mean_gap,
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  }
+}

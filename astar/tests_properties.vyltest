@@ -1,0 +1,66 @@
+use src::lib
+
+fn make_sample_grid() : GridMap {
+  let g = grid_new(6, 5)
+  let g = grid_set_blocked(g, 2, 0, true)
+  let g = grid_set_blocked(g, 2, 1, true)
+  let g = grid_set_blocked(g, 2, 2, true)
+  let g = grid_set_blocked(g, 4, 2, true)
+  let g = grid_set_blocked(g, 4, 3, true)
+  let g = grid_set_blocked(g, 4, 4, true)
+  return g
+}
+
+test property_astar_and_ida_star_agree_4way {
+  let g = make_sample_grid()
+  let s = grid_id(g, 0, 0)
+  let t = grid_id(g, 5, 4)
+
+  let r_astar = astar_grid(g, s, t, false)
+  let r_ida = ida_star_grid(g, s, t, false)
+  assert r_astar.found
+  assert r_ida.found
+  assert r_astar.cost == r_ida.cost
+  assert r_astar.cost == 130
+}
+
+test property_jps_matches_8way_astar {
+  let g = make_sample_grid()
+  let s = grid_id(g, 0, 0)
+  let t = grid_id(g, 5, 4)
+
+  let r_astar = astar_grid(g, s, t, true)
+  let r_jps = jps_grid(g, s, t)
+  assert r_astar.found
+  assert r_jps.found
+  assert r_jps.cost == r_astar.cost
+}
+
+test property_dstar_lite_initial_and_replan {
+  let g = grid_new(5, 5)
+  let s = grid_id(g, 0, 2)
+  let t = grid_id(g, 4, 2)
+  let ds = dstar_lite_init(g, s, t)
+  let ds = dstar_lite_compute_shortest_path(ds)
+
+  let r1 = dstar_lite_extract_path(ds)
+  assert r1.found
+  assert r1.cost == 40
+
+  let ds = dstar_lite_set_obstacle(ds, 2, 2, true)
+  let ds = dstar_lite_set_obstacle(ds, 2, 1, true)
+  let r2 = dstar_lite_extract_path(ds)
+  let r_ref = astar_grid(ds.grid, s, t, false)
+  assert r2.found
+  assert r_ref.found
+  assert r2.cost == r_ref.cost
+}
+
+test property_heuristics_admissible_and_consistent {
+  let g = make_sample_grid()
+  let t = grid_id(g, 5, 4)
+  assert verify_admissible(g, t, false)
+  assert verify_consistent(g, t, false)
+  assert verify_admissible(g, t, true)
+  assert verify_consistent(g, t, true)
+}

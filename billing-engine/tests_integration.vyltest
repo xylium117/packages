@@ -1,0 +1,45 @@
+use src::lib
+
+test billing_graduated_vs_volume_rating_and_prepay_drawdown {
+  let tiers = [
+    PriceTier { up_to_units: 100, unit_price_cents: 10 },
+    PriceTier { up_to_units: -1, unit_price_cents: 6 },
+  ]
+  assert billing_rate_graduated(tiers, 150) == 1300
+  assert billing_rate_volume(tiers, 150) == 900
+
+  let eng = billing_new(0)
+  let sub = Subscription {
+    sub_id: "SUB-PRE", customer_id: "CUST1", model: PricingModel::PrepayDrawdown,
+    tiers: tiers, prepay_cents: 1000, prepay_remaining_cents: 1000,
+    cycle_start_tick: 0, cycle_end_tick: 30, dunning_stage: DunningStage::Current,
+  }
+  let eng = billing_add_subscription(eng, sub)
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "E1", customer_id: "CUST1", metric: "tokens", units: 150, event_tick: 10, tx_tick: 10 })
+  let eng = billing_generate_invoice(eng, "SUB-PRE", "INV-PRE", 0, 30)
+
+  assert eng.invoices.len() == 1
+  assert eng.invoices[0].total_cents == 300
+  assert eng.subscriptions[0].prepay_remaining_cents == 0
+}
+
+test billing_asc606_revenue_recognition_and_dunning_escalation {
+  let inv = Invoice {
+    invoice_id: "I1", customer_id: "C1", period_start: 0, period_end: 30,
+    lines: [], subtotal_cents: 3000, tax_bps: 0, tax_cents: 0, total_cents: 3000,
+    status: InvoiceStatus::Issued, recognized_cents: 0, deferred_cents: 3000,
+  }
+  let inv1 = billing_recognize_revenue(inv, 10, 30)
+  assert inv1.recognized_cents == 1000
+  assert inv1.deferred_cents == 2000
+  assert inv1.recognized_cents + inv1.deferred_cents == inv1.total_cents
+
+  let sub = Subscription {
+    sub_id: "S1", customer_id: "C1", model: PricingModel::VolumeDiscount,
+    tiers: [], prepay_cents: 0, prepay_remaining_cents: 0,
+    cycle_start_tick: 0, cycle_end_tick: 30, dunning_stage: DunningStage::Current,
+  }
+  let sub_dun = billing_advance_dunning(sub, 35)
+  let is_susp = match sub_dun.dunning_stage { DunningStage::Suspended => true, _ => false }
+  assert is_susp
+}

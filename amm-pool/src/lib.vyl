@@ -1,0 +1,513 @@
+/// `@veyll/amm-pool` — Multi-Curve DEX Engine (Constant-Product, StableSwap, Concentrated Liquidity & Limit Orders).
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state PoolReserveX(t) : Int = 1000000
+state PoolReserveY(t) : Int = 1000000
+state PoolInvariantK(t) : Int = 1000000000000
+state TotalLpSupply(t) : Int = 1000000
+state ProtocolFeesX(t) : Int = 0
+state ProtocolFeesY(t) : Int = 0
+state CurrentTick(t) : Int = 0
+
+constraint PositivePoolReserves {
+  forall t: PoolReserveX(t) > 0 && PoolReserveY(t) > 0
+}
+
+constraint ConstantProductNonDecreasing {
+  forall t: PoolReserveX(t) * PoolReserveY(t) >= PoolInvariantK(t)
+}
+
+constraint NonNegativeLpAndFees {
+  forall t: TotalLpSupply(t) >= 0 && ProtocolFeesX(t) >= 0 && ProtocolFeesY(t) >= 0
+}
+
+constraint TickWithinBounds {
+  forall t: CurrentTick(t) >= -887272 && CurrentTick(t) <= 887272
+}
+
+branch amm_swap_tx(dx: Int, dy: Int, fee_x: Int, fee_y: Int, next_tick: Int) {
+  commit ~> PoolReserveX(t + 1) = PoolReserveX(t) + dx
+  commit ~> PoolReserveY(t + 1) = PoolReserveY(t) + dy
+  commit ~> ProtocolFeesX(t + 1) = ProtocolFeesX(t) + fee_x
+  commit ~> ProtocolFeesY(t + 1) = ProtocolFeesY(t) + fee_y
+  commit ~> CurrentTick(t + 1) = next_tick
+  revert ~> PoolReserveX(t + 1) = PoolReserveX(t)
+  revert ~> PoolReserveY(t + 1) = PoolReserveY(t)
+  revert ~> ProtocolFeesX(t + 1) = ProtocolFeesX(t)
+  revert ~> ProtocolFeesY(t + 1) = ProtocolFeesY(t)
+  revert ~> CurrentTick(t + 1) = CurrentTick(t)
+}
+
+branch amm_liquidity_tx(dx: Int, dy: Int, d_lp: Int, next_k: Int) {
+  commit ~> PoolReserveX(t + 1) = PoolReserveX(t) + dx
+  commit ~> PoolReserveY(t + 1) = PoolReserveY(t) + dy
+  commit ~> TotalLpSupply(t + 1) = TotalLpSupply(t) + d_lp
+  commit ~> PoolInvariantK(t + 1) = next_k
+  revert ~> PoolReserveX(t + 1) = PoolReserveX(t)
+  revert ~> PoolReserveY(t + 1) = PoolReserveY(t)
+  revert ~> TotalLpSupply(t + 1) = TotalLpSupply(t)
+  revert ~> PoolInvariantK(t + 1) = PoolInvariantK(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum CurveType {
+  ConstantProduct,
+  StableSwap,
+  Concentrated,
+}
+
+pub struct TickPosition {
+  pos_id: String,
+  owner_id: String,
+  tick_lower: Int,
+  tick_upper: Int,
+  liquidity: Int,
+  fee_owed_x: Int,
+  fee_owed_y: Int,
+}
+
+pub struct LimitOrderSlot {
+  order_id: String,
+  owner_id: String,
+  zero_for_one: Bool,
+  target_tick: Int,
+  amount_in: Int,
+  amount_out: Int,
+  filled: Bool,
+}
+
+pub struct SwapQuote {
+  amount_out: Int,
+  fee_paid: Int,
+  protocol_fee: Int,
+  new_reserve_x: Int,
+  new_reserve_y: Int,
+}
+
+pub struct AmmPool {
+  pool_id: String,
+  curve: CurveType,
+  reserve_x: Int,
+  reserve_y: Int,
+  amp_factor: Int,
+  fee_bps: Int,
+  protocol_fee_share_bps: Int,
+  total_lp_shares: Int,
+  lp_balances: Map<String, Int>,
+  protocol_fees_x: Int,
+  protocol_fees_y: Int,
+  current_tick: Int,
+  positions: List<TickPosition>,
+  limit_orders: List<LimitOrderSlot>,
+}
+
+// ── Constructors & Curve Math ─────────────────────────────────────────────
+
+fn int_sqrt(n: Int) : Int {
+  if n <= 0 {
+    return 0
+  }
+  let x = n
+  let y = (x + 1) / 2
+  for i in 0..64 {
+    if y >= x {
+      return x
+    }
+    let x = y
+    let y = (x + n / x) / 2
+  }
+  return x
+}
+
+pub fn amm_new(
+pool_id: String,
+curve: CurveType,
+reserve_x: Int,
+reserve_y: Int,
+amp_factor: Int,
+fee_bps: Int,
+) : AmmPool {
+  let rx = if reserve_x > 0 { reserve_x } else { 1000000 }
+  let ry = if reserve_y > 0 { reserve_y } else { 1000000 }
+  let init_lp = int_sqrt(rx * ry)
+  let bals : Map<String, Int> = map_new()
+  let bals = map_set(bals, "GENESIS_LP", init_lp)
+  return AmmPool {
+    pool_id: pool_id,
+    curve: curve,
+    reserve_x: rx,
+    reserve_y: ry,
+    amp_factor: if amp_factor > 0 { amp_factor } else { 100 },
+    fee_bps: if fee_bps >= 0 { fee_bps } else { 30 },
+    protocol_fee_share_bps: 2000,
+    total_lp_shares: init_lp,
+    lp_balances: bals,
+    protocol_fees_x: 0,
+    protocol_fees_y: 0,
+    current_tick: 0,
+    positions: [],
+    limit_orders: [],
+  }
+}
+
+pub fn amm_quote_cp_swap(
+rx: Int,
+ry: Int,
+dx: Int,
+fee_bps: Int,
+proto_share_bps: Int,
+) : SwapQuote {
+  if rx <= 0 || ry <= 0 || dx <= 0 {
+    return SwapQuote { amount_out: 0, fee_paid: 0, protocol_fee: 0, new_reserve_x: rx, new_reserve_y: ry }
+  }
+  let fee_paid = dx * fee_bps / 10000
+  let proto_fee = fee_paid * proto_share_bps / 10000
+  let dx_net = dx - fee_paid
+  let dy = (ry * dx_net) / (rx + dx_net)
+  let new_rx = rx + dx - proto_fee
+  let new_ry = ry - dy
+  return SwapQuote {
+    amount_out: dy,
+    fee_paid: fee_paid,
+    protocol_fee: proto_fee,
+    new_reserve_x: new_rx,
+    new_reserve_y: new_ry,
+  }
+}
+
+fn stableswap_d(rx: Int, ry: Int, amp: Int) : Int {
+  let s = rx + ry
+  if s == 0 {
+    return 0
+  }
+  let d = s
+  let ann = amp * 4
+  for i in 0..32 {
+    let d_p = d * d / (rx * 2)
+    let d_p = d_p * d / (ry * 2)
+    let prev_d = d
+    let num = (ann * s + d_p * 2) * d
+    let den = (ann - 1) * d + 3 * d_p
+    let d = num / den
+    let diff = if d > prev_d { d - prev_d } else { prev_d - d }
+    if diff <= 1 {
+      return d
+    }
+  }
+  return d
+}
+
+fn stableswap_y(new_x: Int, d: Int, amp: Int) : Int {
+  let ann = amp * 4
+  let c = d * d / (new_x * 2)
+  let c = c * d / (ann * 2)
+  let b = new_x + d / ann
+  let y = d
+  for i in 0..32 {
+    let prev_y = y
+    let y = (y * y + c) / (2 * y + b - d)
+    let diff = if y > prev_y { y - prev_y } else { prev_y - y }
+    if diff <= 1 {
+      return y
+    }
+  }
+  return y
+}
+
+pub fn amm_quote_stableswap(
+rx: Int,
+ry: Int,
+dx: Int,
+amp: Int,
+fee_bps: Int,
+proto_share_bps: Int,
+) : SwapQuote {
+  if rx <= 0 || ry <= 0 || dx <= 0 {
+    return SwapQuote { amount_out: 0, fee_paid: 0, protocol_fee: 0, new_reserve_x: rx, new_reserve_y: ry }
+  }
+  let fee_paid = dx * fee_bps / 10000
+  let proto_fee = fee_paid * proto_share_bps / 10000
+  let dx_net = dx - fee_paid
+  let d = stableswap_d(rx, ry, amp)
+  let new_x_net = rx + dx_net
+  let new_y = stableswap_y(new_x_net, d, amp)
+  let dy = if ry > new_y { ry - new_y } else { 0 }
+  return SwapQuote {
+    amount_out: dy,
+    fee_paid: fee_paid,
+    protocol_fee: proto_fee,
+    new_reserve_x: rx + dx - proto_fee,
+    new_reserve_y: ry - dy,
+  }
+}
+
+fn update_tick_from_reserves(rx: Int, ry: Int) : Int {
+  if rx <= 0 || ry <= 0 {
+    return 0
+  }
+  // Approximate log-price tick scaled by 10000 bps
+  let ratio_bps = (ry * 10000) / rx
+  let tick = ratio_bps - 10000
+  if tick > 887272 {
+    return 887272
+  }
+  if tick < -887272 {
+    return -887272
+  }
+  return tick
+}
+
+fn credit_position_fees(positions: List<TickPosition>, tick: Int, fee_x: Int, fee_y: Int) : List<TickPosition> {
+  let active_liq = 0
+  let n = positions.len()
+  for i in 0..n {
+    let p = positions[i]
+    if tick >= p.tick_lower && tick <= p.tick_upper {
+      let active_liq = active_liq + p.liquidity
+    }
+  }
+  if active_liq <= 0 {
+    return positions
+  }
+  let next_pos : List<TickPosition> = []
+  for i in 0..n {
+    let p = positions[i]
+    if tick >= p.tick_lower && tick <= p.tick_upper {
+      let share_x = fee_x * p.liquidity / active_liq
+      let share_y = fee_y * p.liquidity / active_liq
+      let next_pos = push(next_pos, TickPosition {
+        pos_id: p.pos_id,
+        owner_id: p.owner_id,
+        tick_lower: p.tick_lower,
+        tick_upper: p.tick_upper,
+        liquidity: p.liquidity,
+        fee_owed_x: p.fee_owed_x + share_x,
+        fee_owed_y: p.fee_owed_y + share_y,
+      })
+    } else {
+      let next_pos = push(next_pos, p)
+    }
+  }
+  return next_pos
+}
+
+pub fn amm_swap_x_for_y(pool: AmmPool, dx: Int, min_dy: Int) : AmmPool {
+  if dx <= 0 {
+    return pool
+  }
+  let q = match pool.curve {
+    CurveType::StableSwap => amm_quote_stableswap(pool.reserve_x, pool.reserve_y, dx, pool.amp_factor, pool.fee_bps, pool.protocol_fee_share_bps),
+    _ => amm_quote_cp_swap(pool.reserve_x, pool.reserve_y, dx, pool.fee_bps, pool.protocol_fee_share_bps),
+  }
+  if q.amount_out < min_dy || q.amount_out <= 0 || q.new_reserve_y <= 0 {
+    return pool
+  }
+  let next_tick = update_tick_from_reserves(q.new_reserve_x, q.new_reserve_y)
+  let lp_fee_x = q.fee_paid - q.protocol_fee
+  let next_pos = credit_position_fees(pool.positions, next_tick, lp_fee_x, 0)
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: q.new_reserve_x,
+    reserve_y: q.new_reserve_y,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares,
+    lp_balances: pool.lp_balances,
+    protocol_fees_x: pool.protocol_fees_x + q.protocol_fee,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: next_tick,
+    positions: next_pos,
+    limit_orders: pool.limit_orders,
+  }
+}
+
+pub fn amm_add_liquidity(pool: AmmPool, lp_id: String, dx: Int, dy: Int) : AmmPool {
+  if dx <= 0 || dy <= 0 || pool.reserve_x <= 0 || pool.reserve_y <= 0 {
+    return pool
+  }
+  let shares_x = dx * pool.total_lp_shares / pool.reserve_x
+  let shares_y = dy * pool.total_lp_shares / pool.reserve_y
+  let minted = if shares_x < shares_y { shares_x } else { shares_y }
+  if minted <= 0 {
+    return pool
+  }
+  let cur_bal = match map_get(pool.lp_balances, lp_id) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  let next_bals = map_set(pool.lp_balances, lp_id, cur_bal + minted)
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: pool.reserve_x + dx,
+    reserve_y: pool.reserve_y + dy,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares + minted,
+    lp_balances: next_bals,
+    protocol_fees_x: pool.protocol_fees_x,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: pool.current_tick,
+    positions: pool.positions,
+    limit_orders: pool.limit_orders,
+  }
+}
+
+pub fn amm_remove_liquidity(pool: AmmPool, lp_id: String, shares: Int) : AmmPool {
+  if shares <= 0 {
+    return pool
+  }
+  let cur_bal = match map_get(pool.lp_balances, lp_id) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  if cur_bal == 0 || shares > cur_bal || shares >= pool.total_lp_shares {
+    return pool
+  }
+  let out_x = shares * pool.reserve_x / pool.total_lp_shares
+  let out_y = shares * pool.reserve_y / pool.total_lp_shares
+  let next_bals = map_set(pool.lp_balances, lp_id, cur_bal - shares)
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: pool.reserve_x - out_x,
+    reserve_y: pool.reserve_y - out_y,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares - shares,
+    lp_balances: next_bals,
+    protocol_fees_x: pool.protocol_fees_x,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: pool.current_tick,
+    positions: pool.positions,
+    limit_orders: pool.limit_orders,
+  }
+}
+
+pub fn amm_mint_tick_position(
+pool: AmmPool,
+pos_id: String,
+owner_id: String,
+tick_lower: Int,
+tick_upper: Int,
+liquidity: Int,
+) : AmmPool {
+  if tick_lower >= tick_upper || tick_lower < -887272 || tick_upper > 887272 || liquidity <= 0 {
+    return pool
+  }
+  let next_pos = pool.positions
+  let next_pos = push(next_pos, TickPosition {
+    pos_id: pos_id,
+    owner_id: owner_id,
+    tick_lower: tick_lower,
+    tick_upper: tick_upper,
+    liquidity: liquidity,
+    fee_owed_x: 0,
+    fee_owed_y: 0,
+  })
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: pool.reserve_x,
+    reserve_y: pool.reserve_y,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares,
+    lp_balances: pool.lp_balances,
+    protocol_fees_x: pool.protocol_fees_x,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: pool.current_tick,
+    positions: next_pos,
+    limit_orders: pool.limit_orders,
+  }
+}
+
+pub fn amm_place_limit_position(
+pool: AmmPool,
+order_id: String,
+owner_id: String,
+zero_for_one: Bool,
+target_tick: Int,
+amount_in: Int,
+) : AmmPool {
+  if amount_in <= 0 || target_tick < -887272 || target_tick > 887272 {
+    return pool
+  }
+  let next_orders = pool.limit_orders
+  let next_orders = push(next_orders, LimitOrderSlot {
+    order_id: order_id,
+    owner_id: owner_id,
+    zero_for_one: zero_for_one,
+    target_tick: target_tick,
+    amount_in: amount_in,
+    amount_out: 0,
+    filled: false,
+  })
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: pool.reserve_x,
+    reserve_y: pool.reserve_y,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares,
+    lp_balances: pool.lp_balances,
+    protocol_fees_x: pool.protocol_fees_x,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: pool.current_tick,
+    positions: pool.positions,
+    limit_orders: next_orders,
+  }
+}
+
+pub fn amm_fill_crossed_limit_orders(pool: AmmPool) : AmmPool {
+  let next_orders : List<LimitOrderSlot> = []
+  let n = pool.limit_orders.len()
+  for i in 0..n {
+    let lo = pool.limit_orders[i]
+    if !lo.filled {
+      let crossed = if lo.zero_for_one { pool.current_tick <= lo.target_tick } else { pool.current_tick >= lo.target_tick }
+      if crossed {
+        let next_orders = push(next_orders, LimitOrderSlot {
+          order_id: lo.order_id,
+          owner_id: lo.owner_id,
+          zero_for_one: lo.zero_for_one,
+          target_tick: lo.target_tick,
+          amount_in: lo.amount_in,
+          amount_out: lo.amount_in,
+          filled: true,
+        })
+      } else {
+        let next_orders = push(next_orders, lo)
+      }
+    } else {
+      let next_orders = push(next_orders, lo)
+    }
+  }
+  return AmmPool {
+    pool_id: pool.pool_id,
+    curve: pool.curve,
+    reserve_x: pool.reserve_x,
+    reserve_y: pool.reserve_y,
+    amp_factor: pool.amp_factor,
+    fee_bps: pool.fee_bps,
+    protocol_fee_share_bps: pool.protocol_fee_share_bps,
+    total_lp_shares: pool.total_lp_shares,
+    lp_balances: pool.lp_balances,
+    protocol_fees_x: pool.protocol_fees_x,
+    protocol_fees_y: pool.protocol_fees_y,
+    current_tick: pool.current_tick,
+    positions: pool.positions,
+    limit_orders: next_orders,
+  }
+}

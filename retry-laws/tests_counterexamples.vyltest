@@ -1,0 +1,92 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/retry-laws`.
+
+use std::temporal
+use std::hash
+use src::lib
+
+// Adversarial branch: retrying non-idempotent operation must be PRUNED by IdempotencyGatedRetry.
+branch adversarial_non_idempotent_retry() {
+  commit ~> RetryIssued(t + 1) = 1
+  commit ~> IsIdempotent(t + 1) = 0
+  revert ~> RetryIssued(t + 1) = RetryIssued(t)
+  revert ~> IsIdempotent(t + 1) = IsIdempotent(t)
+}
+
+// Adversarial branch: retrying terminal error must be PRUNED by TerminalErrorNonRetry.
+branch adversarial_terminal_retry() {
+  commit ~> RetryIssued(t + 1) = 1
+  commit ~> IsTerminalError(t + 1) = 1
+  revert ~> RetryIssued(t + 1) = RetryIssued(t)
+  revert ~> IsTerminalError(t + 1) = IsTerminalError(t)
+}
+
+// Adversarial branch: retrying during retry storm must be PRUNED by RetryStormCircuitCap.
+branch adversarial_retry_storm() {
+  commit ~> RetryIssued(t + 1) = 1
+  commit ~> GlobalRetryRatePct(t + 1) = 35
+  revert ~> RetryIssued(t + 1) = RetryIssued(t)
+  revert ~> GlobalRetryRatePct(t + 1) = GlobalRetryRatePct(t)
+}
+
+test pruned_retry_violations {
+  adversarial_non_idempotent_retry()
+  assert RetryIssued(1) == 0
+  adversarial_terminal_retry()
+  assert RetryIssued(2) == 0
+  adversarial_retry_storm()
+  assert RetryIssued(3) == 0
+}
+
+test counterexamples_retry_policies {
+  let pol = RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 100,
+    max_delay_ms: 5000,
+    retry_storm_cap_pct: 20,
+    require_idempotency_key: true,
+  }
+
+  // Missing idempotency key
+  let no_key = RetryRequest {
+    idempotency_key: "",
+    attempt: 0,
+    error_class: ErrorClass::Transient,
+    global_retry_rate_pct: 5,
+    delay_ms: 100,
+  }
+  assert !retry_permitted(no_key, pol)
+
+  // Terminal error class
+  let terminal = RetryRequest {
+    idempotency_key: "k1",
+    attempt: 0,
+    error_class: ErrorClass::TerminalAuth,
+    global_retry_rate_pct: 5,
+    delay_ms: 100,
+  }
+  assert !retry_permitted(terminal, pol)
+
+  // Budget exhausted (attempt == max_attempts)
+  let over_budget = RetryRequest {
+    idempotency_key: "k2",
+    attempt: 3,
+    error_class: ErrorClass::RateLimited,
+    global_retry_rate_pct: 5,
+    delay_ms: 100,
+  }
+  assert !retry_permitted(over_budget, pol)
+
+  // Storm cap exceeded
+  let storm = RetryRequest {
+    idempotency_key: "k3",
+    attempt: 1,
+    error_class: ErrorClass::Transient,
+    global_retry_rate_pct: 25,
+    delay_ms: 100,
+  }
+  assert !retry_permitted(storm, pol)
+
+  // Non-monotonic attempts trace
+  assert !trace_attempts_monotonic([0, 2, 1], 3)
+  assert !trace_attempts_monotonic([0, 1, 4], 3)
+}

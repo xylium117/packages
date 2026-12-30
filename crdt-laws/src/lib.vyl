@@ -1,0 +1,284 @@
+/// `@veyll/crdt-laws` — Formal CRDT Join-Semilattice & Convergence Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time` and `std::collections`.
+
+use std::time
+use std::collections
+
+// ── Domain Variants & Structures ───────────────────────────────────────────
+
+pub enum CrdtKind {
+  GCounter,
+  PNCounter,
+  GSet,
+  TwoPSet,
+  LWWRegister,
+}
+
+pub struct GCounter {
+  counts: List<Int>,
+}
+
+pub struct PNCounter {
+  pos: GCounter,
+  neg: GCounter,
+}
+
+pub struct TwoPSet {
+  added: List<Int>,
+  tombstones: List<Int>,
+}
+
+pub struct LWWReg {
+  value: Int,
+  ts: Int,
+  node_id: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state StateSize(t) : Int = 10
+state PrevStateSize(t) : Int = 10
+state JoinAB(t) : Int = 42
+state JoinBA(t) : Int = 42
+state JoinAssocLeft(t) : Int = 42
+state JoinAssocRight(t) : Int = 42
+state SelfJoin(t) : Int = 10
+state DeltaApplied(t) : Int = 15
+state FullMerge(t) : Int = 15
+state TombstoneCount(t) : Int = 2
+state PrevTombstoneCount(t) : Int = 2
+state ClockA(t) : Int = 5
+state ClockB(t) : Int = 5
+state MergedClock(t) : Int = 5
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Join-semilattice commutativity: `a ⊔ b == b ⊔ a`.
+constraint SemilatticeCommutative {
+  forall t: JoinAB(t) == JoinBA(t)
+}
+
+/// Join-semilattice associativity: `(a ⊔ b) ⊔ c == a ⊔ (b ⊔ c)`.
+constraint SemilatticeAssociative {
+  forall t: JoinAssocLeft(t) == JoinAssocRight(t)
+}
+
+/// Join-semilattice idempotence: `a ⊔ a == a`.
+constraint SemilatticeIdempotent {
+  forall t: SelfJoin(t) == StateSize(t)
+}
+
+/// Inflationary state growth: every merge/mutation is monotonically non-decreasing.
+constraint InflationaryGrowth {
+  forall t: StateSize(t) >= PrevStateSize(t)
+}
+
+/// Delta-mutator equivalence: applying a delta mutator equals merging full state.
+constraint DeltaMutatorEquivalence {
+  forall t: DeltaApplied(t) == FullMerge(t)
+}
+
+/// Tombstones in 2P-Set / OR-Set never shrink once recorded.
+constraint TombstoneMonotonicity {
+  forall t: TombstoneCount(t) >= PrevTombstoneCount(t)
+}
+
+/// Causal clock join is an upper bound of both input clocks.
+constraint CausalClockJoinUpperBound {
+  forall t: MergedClock(t) >= ClockA(t) && MergedClock(t) >= ClockB(t)
+}
+
+// ── Pure Domain Calculators & Semilattice Validators ──────────────────────
+
+/// Construct a zero-initialized `GCounter` for `replicas` nodes.
+pub fn gcounter_new(replicas: Int) : GCounter {
+  let n = max(1, replicas)
+  let xs : List<Int> = []
+  for i in 0..n {
+    let xs = list_push(xs, 0)
+  }
+  return GCounter { counts: xs }
+}
+
+/// Increment `replica` by non-negative `delta`.
+pub fn gcounter_inc(c: GCounter, replica: Int, delta: Int) : GCounter {
+  let n = c.counts.len()
+  if replica < 0 || replica >= n || delta < 0 {
+    return c
+  }
+  let cur = c.counts[replica]
+  return GCounter { counts: list_set(c.counts, replica, cur + delta) }
+}
+
+/// Total logical value of a `GCounter`.
+pub fn gcounter_value(c: GCounter) : Int {
+  let sum = 0
+  let n = c.counts.len()
+  for i in 0..n {
+    let sum = sum + c.counts[i]
+  }
+  return sum
+}
+
+/// Pointwise maximum join `a ⊔ b` for `GCounter`.
+pub fn gcounter_merge(a: GCounter, b: GCounter) : GCounter {
+  let na = a.counts.len()
+  let nb = b.counts.len()
+  let n = max(na, nb)
+  let out : List<Int> = []
+  for i in 0..n {
+    let va = if i < na { a.counts[i] } else { 0 }
+    let vb = if i < nb { b.counts[i] } else { 0 }
+    let out = list_push(out, max(va, vb))
+  }
+  return GCounter { counts: out }
+}
+
+/// Structural equality for `GCounter` vectors.
+pub fn gcounter_eq(a: GCounter, b: GCounter) : Bool {
+  let na = a.counts.len()
+  let nb = b.counts.len()
+  let n = max(na, nb)
+  for i in 0..n {
+    let va = if i < na { a.counts[i] } else { 0 }
+    let vb = if i < nb { b.counts[i] } else { 0 }
+    if va != vb {
+      return false
+    }
+  }
+  return true
+}
+
+/// Semilattice partial order `a ⊑ b` (`forall i: a[i] <= b[i]`).
+pub fn gcounter_leq(a: GCounter, b: GCounter) : Bool {
+  let na = a.counts.len()
+  let nb = b.counts.len()
+  let n = max(na, nb)
+  for i in 0..n {
+    let va = if i < na { a.counts[i] } else { 0 }
+    let vb = if i < nb { b.counts[i] } else { 0 }
+    if va > vb {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify commutativity, associativity, idempotence, and inflationary growth on `GCounter`.
+pub fn gcounter_semilattice_valid(a: GCounter, b: GCounter, c: GCounter) : Bool {
+  let ab = gcounter_merge(a, b)
+  let ba = gcounter_merge(b, a)
+  let abc1 = gcounter_merge(ab, c)
+  let abc2 = gcounter_merge(a, gcounter_merge(b, c))
+  let aa = gcounter_merge(a, a)
+  return gcounter_eq(ab, ba)
+  && gcounter_eq(abc1, abc2)
+  && gcounter_eq(aa, a)
+  && gcounter_leq(a, ab)
+  && gcounter_leq(b, ab)
+}
+
+/// Verify delta-mutator equivalence: merging a single-replica delta equals full state merge.
+pub fn gcounter_delta_equivalent(base: GCounter, replica: Int, delta: Int) : Bool {
+  if delta < 0 || replica < 0 || replica >= base.counts.len() {
+    return false
+  }
+  let full_next = gcounter_inc(base, replica, delta)
+  let delta_only = gcounter_inc(gcounter_new(base.counts.len()), replica, base.counts[replica] + delta)
+  let delta_merged = gcounter_merge(base, delta_only)
+  return gcounter_eq(full_next, delta_merged)
+}
+
+/// Net value of a `PNCounter` (`pos - neg`).
+pub fn pn_value(c: PNCounter) : Int {
+  return gcounter_value(c.pos) - gcounter_value(c.neg)
+}
+
+/// Join two `PNCounter`s component-wise.
+pub fn pn_merge(a: PNCounter, b: PNCounter) : PNCounter {
+  return PNCounter {
+    pos: gcounter_merge(a.pos, b.pos),
+    neg: gcounter_merge(a.neg, b.neg),
+  }
+}
+
+/// Structural equality for `PNCounter`.
+pub fn pn_eq(a: PNCounter, b: PNCounter) : Bool {
+  return gcounter_eq(a.pos, b.pos) && gcounter_eq(a.neg, b.neg)
+}
+
+/// Construct an empty `TwoPSet`.
+pub fn twopset_new() : TwoPSet {
+  return TwoPSet { added: [], tombstones: [] }
+}
+
+/// Add `elem` to `TwoPSet`.
+pub fn twopset_add(s: TwoPSet, elem: Int) : TwoPSet {
+  return TwoPSet {
+    added: list_dedup_int(list_push(s.added, elem)),
+    tombstones: s.tombstones,
+  }
+}
+
+/// Remove `elem` from `TwoPSet` by recording a permanent tombstone.
+pub fn twopset_remove(s: TwoPSet, elem: Int) : TwoPSet {
+  return TwoPSet {
+    added: s.added,
+    tombstones: list_dedup_int(list_push(s.tombstones, elem)),
+  }
+}
+
+/// Membership check: element is added and NOT tombstoned.
+pub fn twopset_contains(s: TwoPSet, elem: Int) : Bool {
+  return list_contains(s.added, elem) && !list_contains(s.tombstones, elem)
+}
+
+/// Merge two `TwoPSet`s by unioning both `added` and `tombstones`.
+pub fn twopset_merge(a: TwoPSet, b: TwoPSet) : TwoPSet {
+  return TwoPSet {
+    added: list_dedup_int(list_concat(a.added, b.added)),
+    tombstones: list_dedup_int(list_concat(a.tombstones, b.tombstones)),
+  }
+}
+
+/// Verify tombstone convergence: any element tombstoned in either replica stays absent after merge.
+pub fn twopset_tombstone_converged(a: TwoPSet, b: TwoPSet) : Bool {
+  let m = twopset_merge(a, b)
+  let na = a.tombstones.len()
+  for i in 0..na {
+    if twopset_contains(m, a.tombstones[i]) {
+      return false
+    }
+  }
+  let nb = b.tombstones.len()
+  for i in 0..nb {
+    if twopset_contains(m, b.tombstones[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+/// Deterministic Last-Writer-Wins register join (highest `ts`, tie-break by `node_id`).
+pub fn lww_merge(a: LWWReg, b: LWWReg) : LWWReg {
+  if a.ts > b.ts {
+    return a
+  } else {
+    if b.ts > a.ts {
+      return b
+    } else {
+      if a.node_id >= b.node_id {
+        return a
+      } else {
+        return b
+      }
+    }
+  }
+}
+
+/// Verify that `vclock_merge(a, b)` is a least upper bound of `a` and `b`.
+pub fn vclock_join_is_upper_bound(a: VectorClock, b: VectorClock) : Bool {
+  let m = vclock_merge(a, b)
+  return vclock_dominates(m, a) && vclock_dominates(m, b)
+}

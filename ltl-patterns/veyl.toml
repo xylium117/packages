@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/ltl-patterns"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Full LTL/MTL/CTL specification library: safety, liveness, bounded-horizon Until/Release/LeadsTo, Dwyer property patterns, and minimal counterexample templates."
+license = "MIT OR Apache-2.0"
+keywords = ["ltl", "mtl", "ctl", "temporal-logic", "dwyer-patterns", "model-checking", "formal-methods"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+SafetyInvariant = "forall t: SafetyHolds(t) == 1"
+BoundedLiveness = "forall t: PendingTicks(t) <= MaxResponseTicks(t)"
+BoundedUntilHolds = "forall t: UntilViolated(t) == 0"
+ReleaseInvariant = "forall t: ReleaseViolated(t) == 0"
+LeadsToDeadline = "forall t: LeadsToOverdue(t) == 0"
+DwyerAbsenceScope = "forall t: ForbiddenInScope(t) == 0"
+DwyerPrecedenceOrder = "forall t: EffectWithoutCause(t) == 0"
+CtlBranchingInvariant = "forall t: UnreachableRecovery(t) == 0"
+MinimalCounterexampleBounded = "forall t: CounterexampleDepth(t) >= 0"
+MonotonicProgressTick = "forall t: ProgressCounter(t) >= 0"

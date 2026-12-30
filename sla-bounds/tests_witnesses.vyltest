@@ -1,0 +1,75 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/sla-bounds`.
+
+use std::temporal
+use std::stats
+use src::lib
+
+branch witness_budget_burn(bad: Int, burn_milli: Int) {
+  commit ~> ErrorBudgetRemaining(t + 1) = ErrorBudgetRemaining(t) - bad
+  commit ~> BadRequests(t + 1) = BadRequests(t) + bad
+  commit ~> BurnRateMilli(t + 1) = burn_milli
+  revert ~> ErrorBudgetRemaining(t + 1) = ErrorBudgetRemaining(t)
+  revert ~> BadRequests(t + 1) = BadRequests(t)
+  revert ~> BurnRateMilli(t + 1) = BurnRateMilli(t)
+}
+
+branch witness_latency_within_envelope(p50: Int, p95: Int, p99: Int) {
+  commit ~> P50LatencyMs(t + 1) = p50
+  commit ~> P95LatencyMs(t + 1) = p95
+  commit ~> P99LatencyMs(t + 1) = p99
+  revert ~> P50LatencyMs(t + 1) = P50LatencyMs(t)
+  revert ~> P95LatencyMs(t + 1) = P95LatencyMs(t)
+  revert ~> P99LatencyMs(t + 1) = P99LatencyMs(t)
+}
+
+test witness_temporal_sla_verified {
+  witness_budget_burn(250, 2000)
+  assert ErrorBudgetRemaining(1) == 750
+  assert BurnRateMilli(1) <= MaxBurnRateMilli(1)
+
+  witness_latency_within_envelope(30, 100, 220)
+  assert P50LatencyMs(2) <= P50BudgetMs(2)
+  assert P95LatencyMs(2) <= P95BudgetMs(2)
+  assert P99LatencyMs(2) <= P99BudgetMs(2)
+}
+
+test witness_error_budget_burn_and_uptime {
+  let w = ErrorBudgetWindow {
+    total_events: 100000,
+    bad_events: 50,
+    target_uptime_bps: 9990,
+  }
+  assert error_budget_remaining(w) == 50
+  assert error_budget_satisfied(w)
+
+  let m = MultiWindowBurn {
+    short_bad: 15,
+    short_total: 1000,
+    long_bad: 150,
+    long_total: 10000,
+    target_uptime_bps: 9990,
+    max_burn_milli: 10000,
+  }
+  assert multi_window_burn_alert(m)
+  assert uptime_bps_with_exclusions(10000, 40, 35, 9990)
+}
+
+test witness_latency_and_escalation {
+  let env = LatencyEnvelope {
+    samples_ms: [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0],
+    p50_max_ms: 60.0,
+    p95_max_ms: 100.0,
+    p99_max_ms: 120.0,
+  }
+  assert latency_envelope_valid(env)
+
+  let inc = IncidentEscalation {
+    detected_tick: 100,
+    ack_tick: 108,
+    resolved_tick: 140,
+    ack_deadline_ticks: 10,
+    resolve_deadline_ticks: 60,
+  }
+  assert escalation_deadlines_met(inc)
+  assert error_budget_monotonic_burn([1000, 900, 850, 850, 700])
+}

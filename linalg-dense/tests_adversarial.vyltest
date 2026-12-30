@@ -1,0 +1,48 @@
+use src::lib
+
+test pruned_negative_warnings_branch {
+  record_factorization(-2)
+  assert IllConditionedWarnings(1) == 0
+}
+
+test adversarial_singular_lu_rejected {
+  let sing = mat_from_rows([
+    [1.0, 2.0],
+    [2.0, 4.0],
+  ])
+  let lu = lu_decompose(sing)
+  assert lu.singular
+  assert abs(lu_det(lu)) < 0.0000000000010
+  let inv_res = lu_inv(sing)
+  assert !inv_res[0]
+}
+
+test adversarial_non_spd_rejected_by_cholesky {
+  let indef = mat_from_rows([
+    [1.0, 2.0],
+    [2.0, 1.0],
+  ])
+  let chol = cholesky_decompose(indef)
+  assert !chol.is_spd
+}
+
+test adversarial_ill_conditioned_flagged {
+  let ill = mat_from_rows([
+    [1.0, 0.5],
+    [0.5, 0.2500001],
+  ])
+  assert !is_well_conditioned(ill, 1000.0)
+}
+
+test adversarial_rank_deficient_pinv_identity {
+  let rank1 = mat_from_rows([
+    [1.0, 2.0, 3.0],
+    [2.0, 4.0, 6.0],
+    [3.0, 6.0, 9.0],
+  ])
+  let svd = svd_decompose(rank1)
+  assert svd.rank == 1
+  let ap = pinv(rank1, 0.00000000010)
+  let apa = mat_mul(mat_mul(rank1, ap), rank1)
+  assert mat_norm_fro(mat_sub(apa, rank1)) < 0.0000000010
+}

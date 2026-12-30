@@ -1,0 +1,45 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/schedule-laws`.
+
+use std::graph
+use std::time
+use src::lib
+
+branch assign_compliant_shift() {
+  commit ~> ActiveWorkers(t + 1) = 4
+  commit ~> ResourceDemand(t + 1) = 60
+  commit ~> DoubleBookedSlots(t + 1) = 0
+  commit ~> PrecedenceViolations(t + 1) = 0
+  commit ~> ShiftDurationTicks(t + 1) = 8
+  commit ~> RestPeriodTicks(t + 1) = 10
+  revert ~> ActiveWorkers(t + 1) = ActiveWorkers(t)
+  revert ~> ResourceDemand(t + 1) = ResourceDemand(t)
+  revert ~> DoubleBookedSlots(t + 1) = DoubleBookedSlots(t)
+  revert ~> PrecedenceViolations(t + 1) = PrecedenceViolations(t)
+  revert ~> ShiftDurationTicks(t + 1) = ShiftDurationTicks(t)
+  revert ~> RestPeriodTicks(t + 1) = RestPeriodTicks(t)
+}
+
+test witness_temporal_schedule_compliance {
+  assign_compliant_shift()
+  assert ActiveWorkers(1) == 4
+  assert ResourceDemand(1) == 60
+  assert DoubleBookedSlots(1) == 0
+}
+
+test witness_rcpsp_dag_and_crew_shifts {
+  let t1 = TaskWindow { task_id: "prep", worker_id: 1, start: 0, end: 8, resource_units: 40 }
+  let t2 = TaskWindow { task_id: "build", worker_id: 2, start: 8, end: 16, resource_units: 60 }
+  let t3 = TaskWindow { task_id: "inspect", worker_id: 1, start: 16, end: 22, resource_units: 30 }
+  let tasks = [t1, t2, t3]
+  let edges = [
+    PrecedenceEdge { pred: "prep", succ: "build" },
+    PrecedenceEdge { pred: "build", succ: "inspect" },
+  ]
+
+  assert no_double_booking(tasks)
+  assert precedence_order_valid(tasks, edges)
+  assert rcpsp_capacity_respected(tasks, 100, 24)
+
+  let rule = ShiftRule { max_shift_ticks: 12, min_rest_ticks: 8 }
+  assert crew_shift_and_rest_valid(t1, t3, rule)
+}

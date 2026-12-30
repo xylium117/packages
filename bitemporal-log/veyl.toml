@@ -1,0 +1,18 @@
+[package]
+name = "@core/bitemporal-log"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Full valid-time x transaction-time bitemporal database strand supporting as_of, as_between, retroactive corrections, audit diffs, and point-in-time joins."
+license = "MIT OR Apache-2.0"
+keywords = ["bitemporal", "valid-time", "transaction-time", "audit", "as-of", "join"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+MonotonicTxClock = "forall t: TxClock(t) >= 0"
+NonNegativeActiveFacts = "forall t: ActiveFactCount(t) >= 0"
+TotalFactsDominateActive = "forall t: TotalFactCount(t) >= ActiveFactCount(t)"
+NonNegativeCorrections = "forall t: CorrectionCount(t) >= 0"
+AuditIntegrityHolds = "forall t: AuditIntegrity(t) == 1"

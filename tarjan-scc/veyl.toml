@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/tarjan-scc"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Tarjan and Kosaraju SCC, articulation points, bridges, biconnected components, 2-SAT solver, and Lengauer-Tarjan dominator trees"
+license = "MIT OR Apache-2.0"
+keywords = ["tarjan", "kosaraju", "scc", "bridges", "biconnected", "2-sat", "dominator-tree"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NonNegativeSccCount = "forall t: SccCount(t) >= 0"
+NonNegativeBridgeCount = "forall t: BridgeCount(t) >= 0"
+NonNegativeSatClauses = "forall t: SatClausesChecked(t) >= 0"

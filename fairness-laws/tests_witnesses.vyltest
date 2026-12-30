@@ -1,0 +1,73 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/fairness-laws`.
+
+use std::temporal
+use std::decimal
+use src::lib
+
+branch witness_fair_service(wait: Int, overtakes: Int) {
+  commit ~> WaitTicks(t + 1) = wait
+  commit ~> OvertakeCount(t + 1) = overtakes
+  revert ~> WaitTicks(t + 1) = WaitTicks(t)
+  revert ~> OvertakeCount(t + 1) = OvertakeCount(t)
+}
+
+branch witness_drf_step(dom_bps: Int, alloc: Int) {
+  commit ~> DominantShareBps(t + 1) = dom_bps
+  commit ~> AllocatedUnits(t + 1) = alloc
+  revert ~> DominantShareBps(t + 1) = DominantShareBps(t)
+  revert ~> AllocatedUnits(t + 1) = AllocatedUnits(t)
+}
+
+test witness_temporal_fairness_verified {
+  witness_fair_service(4, 1)
+  assert WaitTicks(1) <= StarvationLimit(1)
+  assert OvertakeCount(1) <= MaxOvertakes(1)
+
+  witness_drf_step(5000, 500)
+  assert DominantShareBps(2) <= 10000
+  assert AllocatedUnits(2) <= TotalCapacity(2)
+}
+
+test witness_weak_strong_overtaking_and_starvation {
+  assert weak_fairness_holds([true, true, true, true], [false, false, true, false], 2)
+  assert strong_fairness_holds([false, true, false, false], [false, false, false, true])
+  assert bounded_overtaking_holds(
+    [true, true, true, true],
+    [true, true, false, false],
+    [false, false, true, false],
+    2
+  )
+  assert starvation_free_bounded([true, true, false], [false, true, false], 1)
+}
+
+test witness_proportional_max_min_and_drf {
+  let shares = [
+    ShareAllocation { agent_id: 1, weight: decimal_from_int(1), allocated: decimal_from_int(25) },
+    ShareAllocation { agent_id: 2, weight: decimal_from_int(3), allocated: decimal_from_int(75) },
+  ]
+  assert proportional_share_valid(shares, decimal_from_int(100), decimal_from_int(1))
+
+  assert max_min_fairness_valid(
+    [decimal_from_int(20), decimal_from_int(50), decimal_from_int(80)],
+    [decimal_from_int(20), decimal_from_int(40), decimal_from_int(40)],
+    decimal_from_int(100)
+  )
+
+  let drf = [
+    DrfAgent {
+      agent_id: 1,
+      cpu_alloc: decimal_from_int(3),
+      mem_alloc: decimal_from_int(1),
+      cpu_cap: decimal_from_int(9),
+      mem_cap: decimal_from_int(18),
+    },
+    DrfAgent {
+      agent_id: 2,
+      cpu_alloc: decimal_from_int(1),
+      mem_alloc: decimal_from_int(6),
+      cpu_cap: decimal_from_int(9),
+      mem_cap: decimal_from_int(18),
+    },
+  ]
+  assert drf_allocation_valid(drf, decimal_new(1, 2))
+}

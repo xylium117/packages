@@ -1,0 +1,352 @@
+use std::collections
+use std::string
+
+pub struct TotpPolicy {
+  period_sec: Int,
+  digits: Int,
+  skew_steps: Int,
+  max_attempts: Int,
+  window_sec: Int,
+  lockout_sec: Int,
+}
+
+pub struct MfaAccount {
+  account_id: String,
+  mode: String,
+  secret_seed: Int,
+  hotp_counter: Int,
+  last_accepted_step: Int,
+  backup_codes: Map<String, Bool>,
+  used_backup_codes: Map<String, Int>,
+  failed_attempts: Int,
+  window_start_sec: Int,
+  locked_until_sec: Int,
+  recovery_pending: Bool,
+}
+
+pub struct VerifyOutcome {
+  verified: Bool,
+  error_code: String,
+  matched_step: Int,
+  account: MfaAccount,
+}
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = "0123456789"
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn pow10(n: Int) : Int {
+  let acc = 1
+  let i = 0
+  while i < n {
+    let acc = acc * 10
+    let i = i + 1
+  }
+  return acc
+}
+
+fn pad_otp(code: Int, digits: Int) : String {
+  let s = fmt_int(code)
+  let out = s
+  while len(out) < digits {
+    let out = "0" + out
+  }
+  return out
+}
+
+pub fn derive_otp_code(secret_seed: Int, counter: Int, digits: Int) : String {
+  let modulus = pow10(digits)
+  let mix1 = (secret_seed * 1103515245 + counter * 12345 + 987654321) % 2147483647
+  let pos1 = if mix1 < 0 { 0 - mix1 } else { mix1 }
+  let mix2 = (pos1 * 48271 + counter * 65537) % 2147483647
+  let pos2 = if mix2 < 0 { 0 - mix2 } else { mix2 }
+  let code = pos2 % modulus
+  return pad_otp(code, digits)
+}
+
+pub fn new_mfa_account(
+account_id: String,
+mode: String,
+secret_seed: Int,
+codes: List<String>
+) : MfaAccount {
+  let bmap = map_new()
+  let i = 0
+  while i < len(codes) {
+    let bmap = map_set(bmap, codes[i], true)
+    let i = i + 1
+  }
+  return MfaAccount {
+    account_id: account_id,
+    mode: mode,
+    secret_seed: secret_seed,
+    hotp_counter: 0,
+    last_accepted_step: -1,
+    backup_codes: bmap,
+    used_backup_codes: map_new(),
+    failed_attempts: 0,
+    window_start_sec: 0,
+    locked_until_sec: 0,
+    recovery_pending: false,
+  }
+}
+
+fn record_failure(acc: MfaAccount, policy: TotpPolicy, now_sec: Int) : MfaAccount {
+  let in_window = now_sec - acc.window_start_sec <= policy.window_sec
+  let next_start = if in_window && acc.window_start_sec > 0 {
+    acc.window_start_sec
+  } else {
+    now_sec
+  }
+  let next_fails = if in_window && acc.window_start_sec > 0 {
+    acc.failed_attempts + 1
+  } else {
+    1
+  }
+  let next_lock = if next_fails >= policy.max_attempts {
+    now_sec + policy.lockout_sec
+  } else {
+    acc.locked_until_sec
+  }
+  return MfaAccount {
+    account_id: acc.account_id,
+    mode: acc.mode,
+    secret_seed: acc.secret_seed,
+    hotp_counter: acc.hotp_counter,
+    last_accepted_step: acc.last_accepted_step,
+    backup_codes: acc.backup_codes,
+    used_backup_codes: acc.used_backup_codes,
+    failed_attempts: next_fails,
+    window_start_sec: next_start,
+    locked_until_sec: next_lock,
+    recovery_pending: acc.recovery_pending,
+  }
+}
+
+pub fn verify_totp(
+acc: MfaAccount,
+policy: TotpPolicy,
+submitted_code: String,
+now_sec: Int
+) : VerifyOutcome {
+  if acc.mode != "TOTP" {
+    return VerifyOutcome {
+      verified: false,
+      error_code: "WRONG_MODE",
+      matched_step: -1,
+      account: acc,
+    }
+  }
+  if now_sec < acc.locked_until_sec {
+    return VerifyOutcome {
+      verified: false,
+      error_code: "ACCOUNT_LOCKED",
+      matched_step: -1,
+      account: acc,
+    }
+  }
+  let current_step = now_sec / policy.period_sec
+  let offset = 0 - policy.skew_steps
+  let matched = -1
+  let cur = offset
+  while cur <= policy.skew_steps {
+    let candidate_step = current_step + cur
+    if candidate_step >= 0 && candidate_step > acc.last_accepted_step {
+      let expected = derive_otp_code(acc.secret_seed, candidate_step, policy.digits)
+      if expected == submitted_code && matched == -1 {
+        let matched = candidate_step
+      }
+    }
+    let cur = cur + 1
+  }
+  if matched == -1 {
+    let replay_expected = if acc.last_accepted_step >= 0 {
+      derive_otp_code(acc.secret_seed, acc.last_accepted_step, policy.digits)
+    } else {
+      ""
+    }
+    let err = if replay_expected == submitted_code && acc.last_accepted_step >= 0 {
+      "TOTP_REPLAYED"
+    } else {
+      "INVALID_TOTP"
+    }
+    let failed_acc = record_failure(acc, policy, now_sec)
+    return VerifyOutcome {
+      verified: false,
+      error_code: err,
+      matched_step: -1,
+      account: failed_acc,
+    }
+  }
+  let updated = MfaAccount {
+    account_id: acc.account_id,
+    mode: acc.mode,
+    secret_seed: acc.secret_seed,
+    hotp_counter: acc.hotp_counter,
+    last_accepted_step: matched,
+    backup_codes: acc.backup_codes,
+    used_backup_codes: acc.used_backup_codes,
+    failed_attempts: 0,
+    window_start_sec: 0,
+    locked_until_sec: 0,
+    recovery_pending: acc.recovery_pending,
+  }
+  return VerifyOutcome {
+    verified: true,
+    error_code: "OK",
+    matched_step: matched,
+    account: updated,
+  }
+}
+
+pub fn verify_hotp(
+acc: MfaAccount,
+policy: TotpPolicy,
+submitted_code: String,
+now_sec: Int
+) : VerifyOutcome {
+  if acc.mode != "HOTP" {
+    return VerifyOutcome {
+      verified: false,
+      error_code: "WRONG_MODE",
+      matched_step: -1,
+      account: acc,
+    }
+  }
+  if now_sec < acc.locked_until_sec {
+    return VerifyOutcome {
+      verified: false,
+      error_code: "ACCOUNT_LOCKED",
+      matched_step: -1,
+      account: acc,
+    }
+  }
+  let expected = derive_otp_code(acc.secret_seed, acc.hotp_counter, policy.digits)
+  if expected != submitted_code {
+    let failed_acc = record_failure(acc, policy, now_sec)
+    return VerifyOutcome {
+      verified: false,
+      error_code: "INVALID_HOTP",
+      matched_step: -1,
+      account: failed_acc,
+    }
+  }
+  let updated = MfaAccount {
+    account_id: acc.account_id,
+    mode: acc.mode,
+    secret_seed: acc.secret_seed,
+    hotp_counter: acc.hotp_counter + 1,
+    last_accepted_step: acc.last_accepted_step,
+    backup_codes: acc.backup_codes,
+    used_backup_codes: acc.used_backup_codes,
+    failed_attempts: 0,
+    window_start_sec: 0,
+    locked_until_sec: 0,
+    recovery_pending: acc.recovery_pending,
+  }
+  return VerifyOutcome {
+    verified: true,
+    error_code: "OK",
+    matched_step: acc.hotp_counter,
+    account: updated,
+  }
+}
+
+pub fn consume_backup_code(
+acc: MfaAccount,
+policy: TotpPolicy,
+code: String,
+now_sec: Int
+) : VerifyOutcome {
+  if now_sec < acc.locked_until_sec {
+    return VerifyOutcome {
+      verified: false,
+      error_code: "ACCOUNT_LOCKED",
+      matched_step: -1,
+      account: acc,
+    }
+  }
+  if map_get(acc.used_backup_codes, code).is_some() {
+    let failed_acc = record_failure(acc, policy, now_sec)
+    return VerifyOutcome {
+      verified: false,
+      error_code: "BACKUP_CODE_REPLAYED",
+      matched_step: -1,
+      account: failed_acc,
+    }
+  }
+  match map_get(acc.backup_codes, code) {
+    Option::None => {
+      let failed_acc = record_failure(acc, policy, now_sec)
+      return VerifyOutcome {
+        verified: false,
+        error_code: "INVALID_BACKUP_CODE",
+        matched_step: -1,
+        account: failed_acc,
+      }
+    }
+    Option::Some(_) => {
+      let next_used = map_set(acc.used_backup_codes, code, now_sec)
+      let updated = MfaAccount {
+        account_id: acc.account_id,
+        mode: acc.mode,
+        secret_seed: acc.secret_seed,
+        hotp_counter: acc.hotp_counter,
+        last_accepted_step: acc.last_accepted_step,
+        backup_codes: acc.backup_codes,
+        used_backup_codes: next_used,
+        failed_attempts: 0,
+        window_start_sec: 0,
+        locked_until_sec: 0,
+        recovery_pending: true,
+      }
+      return VerifyOutcome {
+        verified: true,
+        error_code: "OK",
+        matched_step: 0,
+        account: updated,
+      }
+    }
+  }
+}
+
+pub fn complete_recovery_rekey(acc: MfaAccount, new_seed: Int) : MfaAccount {
+  return MfaAccount {
+    account_id: acc.account_id,
+    mode: acc.mode,
+    secret_seed: new_seed,
+    hotp_counter: 0,
+    last_accepted_step: -1,
+    backup_codes: acc.backup_codes,
+    used_backup_codes: acc.used_backup_codes,
+    failed_attempts: 0,
+    window_start_sec: 0,
+    locked_until_sec: 0,
+    recovery_pending: false,
+  }
+}
+
+state VerifiedLogins(t) : Int = 0
+state FailedAttempts(t) : Int = 0
+
+branch TotpVerifyStep {
+  commit ~> VerifiedLogins(t + 1) = VerifiedLogins(t) + 1
+  revert ~> FailedAttempts(t + 1) = FailedAttempts(t) + 1
+}

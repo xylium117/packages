@@ -1,0 +1,49 @@
+use src::lib
+
+fn sample_schema_adv() : SchemaHeader {
+  return new_schema_header("orders", 1, "orders", [
+    ColumnField { name: "order_id", col_type: "int64", nullable: false },
+    ColumnField { name: "amount", col_type: "int64", nullable: false },
+  ])
+}
+
+test pruned_invalid_schema_version_and_lsn {
+  evolve_schema(0)
+  assert ActiveSchemaVersion(1) == 1
+  emit_change(-10)
+  assert LastLsn(2) == 0
+}
+
+test adversarial_tampered_frame_checksum_rejected {
+  let schema = sample_schema_adv()
+  let frame = emit_insert(1, 1, 500, schema, "ord-1", [
+    RowCell { column: "order_id", value: "1" },
+    RowCell { column: "amount", value: "500" },
+  ])
+  let tampered = CdcFrame {
+    lsn: frame.lsn,
+    tx_id: frame.tx_id,
+    ts_ms: frame.ts_ms,
+    op: frame.op,
+    schema_version: frame.schema_version,
+    schema_fingerprint: frame.schema_fingerprint,
+    table: frame.table,
+    key: frame.key,
+    before: frame.before,
+    after: [RowCell { column: "order_id", value: "1" }, RowCell { column: "amount", value: "9999" }],
+    checksum: frame.checksum,
+  }
+  assert !verify_frame(tampered, schema)
+}
+
+test adversarial_invalid_semantic_frames_and_op_codes {
+  let schema = sample_schema_adv()
+  let bad_insert = make_frame(1, 1, 100, CdcOp::Insert, schema, "k", [RowCell { column: "a", value: "1" }], [])
+  let bad_delete = make_frame(2, 1, 101, CdcOp::Delete, schema, "k", [], [RowCell { column: "a", value: "1" }])
+  let bad_update = make_frame(3, 1, 102, CdcOp::Update, schema, "k", [], [RowCell { column: "a", value: "1" }])
+  assert !validate_frame_semantics(bad_insert)
+  assert !validate_frame_semantics(bad_delete)
+  assert !validate_frame_semantics(bad_update)
+  assert code_to_op("X").is_none()
+  assert code_to_op("").is_none()
+}

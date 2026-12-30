@@ -1,0 +1,75 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/window-agg-laws`.
+
+use std::temporal
+use std::time
+use src::lib
+
+branch adversarial_watermark_regression(back: Int) {
+  commit ~> PrevWatermarkTick(t + 1) = WatermarkTick(t)
+  commit ~> WatermarkTick(t + 1) = WatermarkTick(t) - back
+  revert ~> PrevWatermarkTick(t + 1) = PrevWatermarkTick(t)
+  revert ~> WatermarkTick(t + 1) = WatermarkTick(t)
+}
+
+branch adversarial_side_output_leak(lost: Int) {
+  commit ~> MainOutputCount(t + 1) = MainOutputCount(t) - lost
+  revert ~> MainOutputCount(t + 1) = MainOutputCount(t)
+}
+
+branch adversarial_closed_pane_mutation() {
+  commit ~> MutatedClosedPane(t + 1) = 1
+  revert ~> MutatedClosedPane(t + 1) = MutatedClosedPane(t)
+}
+
+test pruned_window_violations {
+  adversarial_watermark_regression(3)
+  assert WatermarkTick(1) == 10
+
+  adversarial_side_output_leak(5)
+  assert MainOutputCount(2) == 100
+
+  adversarial_closed_pane_mutation()
+  assert MutatedClosedPane(3) == 0
+}
+
+test counterexamples_window_axiom_failures {
+  let bad_tumb = WindowSpec {
+    kind: WindowKind::Tumbling,
+    size_ticks: 10,
+    slide_ticks: 5,
+    gap_ticks: 0,
+    allowed_lateness: 0,
+  }
+  assert !window_spec_valid(bad_tumb)
+
+  let overlapping_tumb = [time_range_new(0, 10), time_range_new(8, 18)]
+  assert !tumbling_windows_disjoint(overlapping_tumb, 10)
+
+  let bad_hop = [time_range_new(0, 10), time_range_new(4, 14)]
+  assert !hopping_windows_valid(bad_hop, 10, 5)
+
+  let merged_sessions = [time_range_new(0, 10), time_range_new(12, 20)]
+  assert !session_windows_valid(merged_sessions, 5)
+}
+
+test counterexamples_watermark_lateness_and_completeness {
+  assert !watermark_trace_monotonic([0, 10, 8, 15])
+
+  let late_drop = StreamEvent { event_time: 5, arrival_watermark: 16, pane_closed: true }
+  let disp = classify_event_lateness(late_drop, 10, 5)
+  let is_dropped = match disp {
+    LatenessDisposition::OnTime => false,
+    LatenessDisposition::AllowedLateUpdate => false,
+    LatenessDisposition::SideOutput => false,
+    LatenessDisposition::Dropped => true,
+  }
+  assert is_dropped
+
+  let leaked_acct = PaneAccounting {
+    expected_on_time: 100,
+    emitted_main: 90,
+    routed_side_output: 5,
+    dropped_beyond_lateness: 3,
+  }
+  assert !pane_completeness_conserved(leaked_acct)
+}

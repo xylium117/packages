@@ -1,0 +1,369 @@
+/// `@veyll/traffic-flow` — Microscopic IDM Car-Following & Macroscopic Signal Optimization (Weave).
+
+use std::math
+use std::collections
+use std::graph
+
+state SimTick(t) : Int = 0
+state TotalVehicles(t) : Int = 0
+state MaxQueueLen(t) : Int = 0
+state QueueCap(t) : Int = 100
+state FairnessGapBps(t) : Int = 0
+state MaxFairnessGapBps(t) : Int = 2500
+state MinGreenTicks(t) : Int = 5
+state ActiveGreenTicks(t) : Int = 5
+
+constraint TickNonNeg {
+  forall t: SimTick(t) >= 0
+}
+
+constraint VehiclesNonNeg {
+  forall t: TotalVehicles(t) >= 0
+}
+
+constraint QueueBounded {
+  forall t: MaxQueueLen(t) >= 0 && MaxQueueLen(t) <= QueueCap(t)
+}
+
+constraint FairnessBounded {
+  forall t: FairnessGapBps(t) >= 0 && FairnessGapBps(t) <= MaxFairnessGapBps(t)
+}
+
+constraint MinGreenRespected {
+  forall t: ActiveGreenTicks(t) >= MinGreenTicks(t)
+}
+
+branch record_traffic_step(dt_ticks: Int, vehicles: Int, max_q: Int, gap_bps: Int, green_ticks: Int) {
+  commit ~> SimTick(t + 1) = SimTick(t) + dt_ticks
+  commit ~> TotalVehicles(t + 1) = vehicles
+  commit ~> MaxQueueLen(t + 1) = max_q
+  commit ~> FairnessGapBps(t + 1) = gap_bps
+  commit ~> ActiveGreenTicks(t + 1) = green_ticks
+  revert ~> SimTick(t + 1) = SimTick(t)
+  revert ~> TotalVehicles(t + 1) = TotalVehicles(t)
+  revert ~> MaxQueueLen(t + 1) = MaxQueueLen(t)
+  revert ~> FairnessGapBps(t + 1) = FairnessGapBps(t)
+  revert ~> ActiveGreenTicks(t + 1) = ActiveGreenTicks(t)
+}
+
+pub struct IdmParams {
+  v_desired: Float,
+  t_headway: Float,
+  a_max: Float,
+  b_comfort: Float,
+  s0_min_gap: Float,
+  delta_exp: Float,
+}
+
+pub struct VehicleState {
+  id: Int,
+  pos_m: Float,
+  vel_mps: Float,
+  length_m: Float,
+}
+
+pub struct PlatoonMetrics {
+  vehicles: List<VehicleState>,
+  min_gap_m: Float,
+  mean_speed_mps: Float,
+  collision_count: Int,
+}
+
+pub struct ApproachQueue {
+  name: String,
+  queued: Int,
+  capacity: Int,
+  service_rate: Int,
+  wait_ticks: Int,
+}
+
+pub struct IntersectionState {
+  approaches: List<ApproachQueue>,
+  active_phase: Int,
+  phase_elapsed: Int,
+  min_green: Int,
+  served_total: Int,
+  dropped_total: Int,
+}
+
+pub struct CorridorNode {
+  id: Int,
+  queue_sum: Int,
+  green_offset_s: Float,
+}
+
+pub fn default_idm_params() : IdmParams {
+  return IdmParams {
+    v_desired: 20.0,
+    t_headway: 1.5,
+    a_max: 1.4,
+    b_comfort: 2.0,
+    s0_min_gap: 2.0,
+    delta_exp: 4.0,
+  }
+}
+
+fn max_f(a: Float, b: Float) : Float {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+fn min_f(a: Float, b: Float) : Float {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+fn pow_pos(base: Float, exp_val: Float) : Float {
+  if base <= 0.0 {
+    return 0.0
+  }
+  return exp(exp_val * ln(base))
+}
+
+pub fn idm_acceleration(
+ego: VehicleState,
+leader_opt: Option<VehicleState>,
+params: IdmParams
+) : Float {
+  let v = max_f(0.0, ego.vel_mps)
+  let free_ratio = v / max_f(0.1, params.v_desired)
+  let free_term = 1.0 - pow_pos(free_ratio, params.delta_exp)
+
+  match leader_opt {
+    Option::None => {
+      return params.a_max * free_term
+    }
+    Option::Some(leader) => {
+      let raw_gap = leader.pos_m - ego.pos_m - leader.length_m
+      let s = max_f(0.05, raw_gap)
+      let dv = v - leader.vel_mps
+      let denom_sqrt = 2.0 * sqrt_f(max_f(0.01, params.a_max * params.b_comfort))
+      let s_star = params.s0_min_gap + max_f(0.0, v * params.t_headway + (v * dv) / denom_sqrt)
+      let interact = (s_star / s) * (s_star / s)
+      let acc = params.a_max * (free_term - interact)
+      return max_f(-8.0, min_f(params.a_max, acc))
+    }
+  }
+}
+
+pub fn step_platoon(
+vehicles: List<VehicleState>,
+params: IdmParams,
+dt: Float
+) : PlatoonMetrics {
+  let n = vehicles.len()
+  if n == 0 {
+    return PlatoonMetrics {
+      vehicles: vehicles,
+      min_gap_m: 0.0,
+      mean_speed_mps: 0.0,
+      collision_count: 0,
+    }
+  }
+  let updated : List<VehicleState> = []
+  let i = 0
+  while i < n {
+    let ego = vehicles[i]
+    let leader_opt : Option<VehicleState> = if i == 0 {
+      Option::None
+    } else {
+      Option::Some(vehicles[i - 1])
+    }
+    let acc = idm_acceleration(ego, leader_opt, params)
+    let next_v = max_f(0.0, ego.vel_mps + acc * dt)
+    let next_p = ego.pos_m + ego.vel_mps * dt + 0.5 * acc * dt * dt
+    let next_veh = VehicleState {
+      id: ego.id,
+      pos_m: next_p,
+      vel_mps: next_v,
+      length_m: ego.length_m,
+    }
+    let updated = push(updated, next_veh)
+    let i = i + 1
+  }
+
+  let min_gap = 1000000.0
+  let collisions = 0
+  let speed_sum = 0.0
+  let j = 0
+  while j < n {
+    let speed_sum = speed_sum + updated[j].vel_mps
+    if j > 0 {
+      let gap = updated[j - 1].pos_m - updated[j].pos_m - updated[j - 1].length_m
+      if gap < min_gap {
+        let min_gap = gap
+      }
+      if gap <= 0.0 {
+        let collisions = collisions + 1
+      }
+    }
+    let j = j + 1
+  }
+  let out_gap = if n == 1 { 999.0 } else { min_gap }
+
+  return PlatoonMetrics {
+    vehicles: updated,
+    min_gap_m: out_gap,
+    mean_speed_mps: speed_sum / int_to_float(n),
+    collision_count: collisions,
+  }
+}
+
+pub fn run_platoon_sim(
+initial: List<VehicleState>,
+params: IdmParams,
+dt: Float,
+steps: Int
+) : PlatoonMetrics {
+  let curr = initial
+  let last_metrics = step_platoon(curr, params, dt)
+  let s = 1
+  while s < steps {
+    let last_metrics = step_platoon(last_metrics.vehicles, params, dt)
+    let s = s + 1
+  }
+  return last_metrics
+}
+
+pub fn select_max_pressure_phase(ist: IntersectionState, fairness_weight: Float) : Int {
+  let n = ist.approaches.len()
+  if n == 0 {
+    return 0
+  }
+  if ist.phase_elapsed < ist.min_green {
+    return ist.active_phase
+  }
+  let best_idx = ist.active_phase
+  let best_score = -1.0
+  let i = 0
+  while i < n {
+    let ap = ist.approaches[i]
+    let pressure = int_to_float(ap.queued * ap.service_rate)
+    let wait_bonus = fairness_weight * int_to_float(ap.wait_ticks)
+    let score = pressure + wait_bonus
+    if score > best_score {
+      let best_score = score
+      let best_idx = i
+    }
+    let i = i + 1
+  }
+  return best_idx
+}
+
+pub fn step_intersection(
+ist: IntersectionState,
+arrivals: List<Int>,
+fairness_weight: Float
+) : IntersectionState {
+  let next_phase = select_max_pressure_phase(ist, fairness_weight)
+  let next_elapsed = if next_phase == ist.active_phase {
+    ist.phase_elapsed + 1
+  } else {
+    1
+  }
+  let n = ist.approaches.len()
+  let next_approaches : List<ApproachQueue> = []
+  let served_step = 0
+  let dropped_step = 0
+  let i = 0
+  while i < n {
+    let ap = ist.approaches[i]
+    let arr = if i < arrivals.len() { arrivals[i] } else { 0 }
+    let raw_q = ap.queued + arr
+    let overflow = if raw_q > ap.capacity { raw_q - ap.capacity } else { 0 }
+    let capped_q = if raw_q > ap.capacity { ap.capacity } else { raw_q }
+    let dropped_step = dropped_step + overflow
+
+    if i == next_phase {
+      let dep = if capped_q < ap.service_rate { capped_q } else { ap.service_rate }
+      let rem = capped_q - dep
+      let served_step = served_step + dep
+      let next_wait = if rem > 0 { ap.wait_ticks + 1 } else { 0 }
+      let next_approaches = push(next_approaches, ApproachQueue {
+        name: ap.name,
+        queued: rem,
+        capacity: ap.capacity,
+        service_rate: ap.service_rate,
+        wait_ticks: next_wait,
+      })
+    } else {
+      let next_wait = if capped_q > 0 { ap.wait_ticks + 1 } else { 0 }
+      let next_approaches = push(next_approaches, ApproachQueue {
+        name: ap.name,
+        queued: capped_q,
+        capacity: ap.capacity,
+        service_rate: ap.service_rate,
+        wait_ticks: next_wait,
+      })
+    }
+    let i = i + 1
+  }
+
+  return IntersectionState {
+    approaches: next_approaches,
+    active_phase: next_phase,
+    phase_elapsed: next_elapsed,
+    min_green: ist.min_green,
+    served_total: ist.served_total + served_step,
+    dropped_total: ist.dropped_total + dropped_step,
+  }
+}
+
+pub fn jains_fairness_index(waits: List<Int>) : Float {
+  let n = waits.len()
+  if n == 0 {
+    return 1.0
+  }
+  let sum_x = 0.0
+  let sum_x2 = 0.0
+  let i = 0
+  while i < n {
+    let x = int_to_float(waits[i]) + 1.0
+    let sum_x = sum_x + x
+    let sum_x2 = sum_x2 + x * x
+    let i = i + 1
+  }
+  if sum_x2 <= 0.0 {
+    return 1.0
+  }
+  return (sum_x * sum_x) / (int_to_float(n) * sum_x2)
+}
+
+pub fn max_queue_in_intersection(ist: IntersectionState) : Int {
+  let m = 0
+  let i = 0
+  while i < ist.approaches.len() {
+    if ist.approaches[i].queued > m {
+      let m = ist.approaches[i].queued
+    }
+    let i = i + 1
+  }
+  return m
+}
+
+pub fn compute_green_wave_offsets(
+distances_m: List<Float>,
+cruise_speed_mps: Float
+) : List<Float> {
+  let offsets : List<Float> = [0.0]
+  let acc = 0.0
+  let v = max_f(1.0, cruise_speed_mps)
+  let i = 0
+  while i < distances_m.len() {
+    let acc = acc + distances_m[i] / v
+    let offsets = push(offsets, acc)
+    let i = i + 1
+  }
+  return offsets
+}

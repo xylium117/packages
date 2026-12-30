@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/escrow"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-party conditional escrow, milestone workflows, dispute arbitration, FX legs, and regulatory hold management."
+license = "MIT OR Apache-2.0"
+keywords = ["escrow", "milestones", "arbitration", "fx", "regulatory-hold", "two-phase-commit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/escrow-laws" = { version = "1.0.0", path = "../escrow-laws" }
+"@veyll/two-phase-commit" = { version = "1.0.0", path = "../two-phase-commit" }
+"@veyll/ltl-patterns" = { version = "1.0.0", path = "../ltl-patterns" }
+
+[constraints]
+EscrowConservation = "forall t: EscrowLocked(t) + EscrowReleased(t) + EscrowRefunded(t) == EscrowDeposited(t)"
+NonNegativeEscrow = "forall t: EscrowLocked(t) >= 0 && EscrowReleased(t) >= 0 && EscrowRefunded(t) >= 0 && EscrowDeposited(t) >= 0"
+NonNegativeHolds = "forall t: ActiveHolds(t) >= 0"
+DisputeBinary = "forall t: DisputeFrozen(t) == 0 || DisputeFrozen(t) == 1"
+ArbitrationSplitConserved = "forall t: ArbAwardBuyer(t) + ArbAwardSeller(t) == ArbDisputedAmount(t)"

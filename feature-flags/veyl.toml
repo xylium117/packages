@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/feature-flags"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic percentage rollouts, sticky bucketing, prerequisite DAGs, A/B guardrail gates, and instant rollback."
+license = "MIT OR Apache-2.0"
+keywords = ["feature-flags", "rollout", "sticky-bucketing", "ab-testing", "guardrails", "rollback"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@core/temporal-map" = { version = "1.0.0", path = "../temporal-map" }
+
+[constraints]
+NonNegativeFlags = "forall t: ActiveFlags(t) >= 0"
+NonNegativeEnabled = "forall t: EnabledFlags(t) >= 0"
+EnabledBound = "forall t: EnabledFlags(t) <= ActiveFlags(t)"
+NonNegativeRollbacks = "forall t: RollbacksTriggered(t) >= 0"
+NonNegativeBreaches = "forall t: GuardrailBreaches(t) >= 0"
+NonNegativeEvals = "forall t: EvaluationsTotal(t) >= 0"

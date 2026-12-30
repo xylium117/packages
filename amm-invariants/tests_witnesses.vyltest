@@ -1,0 +1,65 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/amm-invariants`.
+
+use std::decimal
+use std::math
+use src::lib
+
+branch execute_cpmm_swap(new_x: Int, new_y: Int, new_spot: Int) {
+  commit ~> ReserveX(t + 1) = new_x
+  commit ~> ReserveY(t + 1) = new_y
+  commit ~> SpotPriceBps(t + 1) = new_spot
+  revert ~> ReserveX(t + 1) = ReserveX(t)
+  revert ~> ReserveY(t + 1) = ReserveY(t)
+  revert ~> SpotPriceBps(t + 1) = SpotPriceBps(t)
+}
+
+test witness_temporal_cpmm_swap {
+  execute_cpmm_swap(1050, 953, 10200)
+  assert ReserveX(1) == 1050
+  assert ReserveY(1) == 953
+  assert ReserveX(1) * ReserveY(1) >= InvariantK(1)
+}
+
+test witness_cpmm_stableswap_ticks_and_lp {
+  let pool = ConstantProductPool {
+    reserve_x: decimal_from_int(10000),
+    reserve_y: decimal_from_int(10000),
+    fee_bps: 30,
+    total_lp_shares: decimal_from_int(10000),
+  }
+  let dy = cpmm_swap_out_x_to_y(pool, decimal_from_int(1000))
+  assert dec_is_positive(dy)
+  assert cpmm_swap_preserves_k(
+    pool.reserve_x,
+    pool.reserve_y,
+    dec_add(pool.reserve_x, decimal_from_int(1000)),
+    dec_sub(pool.reserve_y, dy),
+  )
+
+  assert stableswap_holds(
+    decimal_from_int(1000),
+    decimal_from_int(1000),
+    decimal_from_int(2000),
+    100,
+  )
+
+  let pos = ConcentratedPosition {
+    tick_lower: -600,
+    tick_upper: 600,
+    tick_current: 120,
+    liquidity: 50000,
+  }
+  assert tick_in_range(pos)
+  assert geometric_mean_shares(1000, 1000) == 1000
+  assert lp_share_conservation(
+    [decimal_from_int(600), decimal_from_int(400)],
+    [decimal_from_int(600), decimal_from_int(650)],
+    decimal_from_int(250),
+    decimal_zero(),
+  )
+  assert twap_manipulation_within_ceiling(
+    decimal_from_int(10200),
+    decimal_from_int(10000),
+    500,
+  )
+}

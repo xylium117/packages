@@ -1,0 +1,149 @@
+/// `@veyll/saga-laws` — Formal Saga Compensation & Pivot-Boundary Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::io` and `std::graph`.
+
+use std::io
+use std::graph
+
+// ── Domain Variants & Structures ───────────────────────────────────────────
+
+pub enum StepKind {
+  Compensatable,
+  Pivot,
+  Retryable,
+}
+
+pub struct SagaStep {
+  name: String,
+  kind: StepKind,
+  applied: Bool,
+  compensated: Bool,
+  semantic_locked: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state PivotCount(t) : Int = 1
+state SagaAborted(t) : Int = 0
+state SagaCommitted(t) : Int = 1
+state AppliedBeforeAbort(t) : Int = 0
+state CompensatedSteps(t) : Int = 0
+state ReverseOrderViolations(t) : Int = 0
+state DirtyReadLeaks(t) : Int = 0
+state RetryableUnfinished(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every saga contains at most one pivot transaction.
+constraint AtMostOnePivot {
+  forall t: PivotCount(t) <= 1
+}
+
+/// If a saga aborts, every applied compensatable step must be compensated.
+constraint CompensationCompleteness {
+  forall t: SagaAborted(t) == 0 || CompensatedSteps(t) == AppliedBeforeAbort(t)
+}
+
+/// Compensations must execute in strict reverse LIFO order.
+constraint ReverseOrderPreserved {
+  forall t: ReverseOrderViolations(t) == 0
+}
+
+/// Semantic isolation prevents dirty-read leaks across concurrent sagas.
+constraint SemanticIsolationPreserved {
+  forall t: DirtyReadLeaks(t) == 0
+}
+
+/// Once the pivot commits, all retryable steps must eventually complete.
+constraint RetryableStepsComplete {
+  forall t: SagaCommitted(t) == 0 || RetryableUnfinished(t) == 0
+}
+
+// ── Pure Domain Calculators & Saga Validators ─────────────────────────────
+
+fn is_compensatable(k: StepKind) : Bool {
+  return match k {
+    StepKind::Compensatable => true,
+    _ => false,
+  }
+}
+
+fn is_pivot(k: StepKind) : Bool {
+  return match k {
+    StepKind::Pivot => true,
+    _ => false,
+  }
+}
+
+fn is_retryable(k: StepKind) : Bool {
+  return match k {
+    StepKind::Retryable => true,
+    _ => false,
+  }
+}
+
+/// Validate pivot-transaction boundary: at most one Pivot; Compensatable only before Pivot; Retryable only after Pivot.
+pub fn saga_pivot_boundary_valid(steps: List<SagaStep>) : Bool {
+  let n = steps.len()
+  let seen_pivot = false
+  let pivot_count = 0
+  for i in 0..n {
+    let k = steps[i].kind
+    if is_pivot(k) {
+      let pivot_count = pivot_count + 1
+      let seen_pivot = true
+      if pivot_count > 1 {
+        return false
+      }
+    } else {
+      if seen_pivot {
+        if is_compensatable(k) {
+          return false
+        }
+      } else {
+        if is_retryable(k) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+/// Verify reverse-order LIFO compensation completeness against `SagaLog`.
+pub fn saga_reverse_compensation_complete(log: SagaLog, expected_undos: List<String>) : Bool {
+  let actual = saga_log_rollback_all(log)
+  if actual.len() != expected_undos.len() {
+    return false
+  }
+  let n = actual.len()
+  for i in 0..n {
+    if actual[i] != expected_undos[i] {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify that the saga step dependency graph is a valid DAG (no cycles).
+pub fn saga_dag_acyclic(g: Graph) : Bool {
+  return match graph_topo_sort(g) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+/// Verify semantic isolation: no external dirty reads and all applied uncompensated steps hold semantic locks.
+pub fn semantic_isolation_valid(steps: List<SagaStep>, external_dirty_read: Bool) : Bool {
+  if external_dirty_read {
+    return false
+  }
+  let n = steps.len()
+  for i in 0..n {
+    let s = steps[i]
+    if s.applied && !s.compensated && !s.semantic_locked {
+      return false
+    }
+  }
+  return true
+}

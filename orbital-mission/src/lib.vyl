@@ -1,0 +1,443 @@
+/// `@veyll/orbital-mission` — Multi-Body Astrodynamics & Mission Planner (Weave).
+///
+/// Implements deterministic astrodynamics planning and verification:
+/// - Hohmann & bi-elliptic orbital transfers (delta-v, transfer time, semi-major axes)
+/// - Universal-variable / Stumpff Lambert boundary-value solver
+/// - Hyperbolic planetary gravity-assist flyby geometry & delta-v gain
+/// - Multi-burn Tsiolkovsky propellant & station-keeping budget planner
+
+use std::collections
+use std::linalg
+use std::math
+
+// ── Temporal State & Formal Constraints ───────────────────────────────────
+
+state MissionBurns(t) : Int = 0
+state TotalDeltaVMps(t) : Int = 0
+state MaxDeltaVMps(t) : Int = 12000
+state PropellantKg(t) : Int = 2500
+state MinPeriapsisAltKm(t) : Int = 300
+state SafeAltFloorKm(t) : Int = 150
+
+constraint MissionBurnsNonNeg {
+  forall t: MissionBurns(t) >= 0
+}
+
+constraint DeltaVBudgetSafe {
+  forall t: TotalDeltaVMps(t) <= MaxDeltaVMps(t)
+}
+
+constraint PropellantRemainingNonNeg {
+  forall t: PropellantKg(t) >= 0
+}
+
+constraint PeriapsisCorridorSafe {
+  forall t: MinPeriapsisAltKm(t) >= SafeAltFloorKm(t)
+}
+
+branch record_mission_burn(burn_delta: Int, dv_mps: Int, prop_used_kg: Int, peri_alt_km: Int) {
+  commit ~> MissionBurns(t + 1) = MissionBurns(t) + burn_delta
+  commit ~> TotalDeltaVMps(t + 1) = TotalDeltaVMps(t) + dv_mps
+  commit ~> PropellantKg(t + 1) = PropellantKg(t) - prop_used_kg
+  commit ~> MinPeriapsisAltKm(t + 1) = peri_alt_km
+  revert ~> MissionBurns(t + 1) = MissionBurns(t)
+  revert ~> TotalDeltaVMps(t + 1) = TotalDeltaVMps(t)
+  revert ~> PropellantKg(t + 1) = PropellantKg(t)
+  revert ~> MinPeriapsisAltKm(t + 1) = MinPeriapsisAltKm(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum TransferKind {
+  Hohmann,
+  BiElliptic,
+}
+
+pub struct TransferPlan {
+  kind: TransferKind,
+  r1_km: Float,
+  r2_km: Float,
+  r_intermediate_km: Float,
+  dv1_kms: Float,
+  dv2_kms: Float,
+  dv3_kms: Float,
+  total_dv_kms: Float,
+  tof_s: Float,
+}
+
+pub struct LambertSolution {
+  v1_kms: Vec3,
+  v2_kms: Vec3,
+  delta_v1_kms: Float,
+  delta_v2_kms: Float,
+  total_dv_kms: Float,
+  transfer_angle_rad: Float,
+  iterations: Int,
+}
+
+pub struct GravityAssistResult {
+  v_inf_kms: Float,
+  turning_angle_rad: Float,
+  eccentricity: Float,
+  heliocentric_dv_gain_kms: Float,
+  periapsis_alt_km: Float,
+  safe_corridor: Bool,
+}
+
+pub struct BurnSpec {
+  name: String,
+  dv_mps: Float,
+  isp_s: Float,
+  min_peri_alt_km: Float,
+}
+
+pub struct MissionBudgetReport {
+  burns_executed: Int,
+  total_dv_mps: Float,
+  propellant_used_kg: Float,
+  propellant_remaining_kg: Float,
+  final_mass_kg: Float,
+  min_periapsis_alt_km: Float,
+  feasible: Bool,
+}
+
+// ── Math Helpers ──────────────────────────────────────────────────────────
+
+fn pi_const() : Float {
+  return 3.141592653589793
+}
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+fn clamp_unit(x: Float) : Float {
+  if x > 1.0 { return 1.0 }
+  if x < -1.0 { return -1.0 }
+  return x
+}
+
+fn acos_safe(x: Float) : Float {
+  let c = clamp_unit(x)
+  return atan2(sqrt_f(1.0 - c * c), c)
+}
+
+fn asin_safe(x: Float) : Float {
+  let c = clamp_unit(x)
+  return atan2(c, sqrt_f(1.0 - c * c))
+}
+
+fn v3(x: Float, y: Float, z: Float) : Vec3 {
+  return Vec3 { x: x, y: y, z: z }
+}
+
+fn v3_sub(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn v3_add(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn v3_scale(a: Vec3, s: Float) : Vec3 {
+  return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+fn v3_dot(a: Vec3, b: Vec3) : Float {
+  return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn v3_cross(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  }
+}
+
+fn v3_norm(a: Vec3) : Float {
+  return sqrt_f(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+// ── Hohmann & Bi-Elliptic Orbital Transfers ───────────────────────────────
+
+/// Plan a two-impulse Hohmann transfer between coplanar circular orbits `r1_km` and `r2_km`.
+pub fn plan_hohmann_transfer(mu_km3_s2: Float, r1_km: Float, r2_km: Float) : Option<TransferPlan> {
+  if mu_km3_s2 <= 0.0 || r1_km <= 0.0 || r2_km <= 0.0 {
+    return Option::None
+  }
+  let v_c1 = sqrt_f(mu_km3_s2 / r1_km)
+  let v_c2 = sqrt_f(mu_km3_s2 / r2_km)
+  let a_t = 0.5 * (r1_km + r2_km)
+  let v_t1 = sqrt_f(mu_km3_s2 * (2.0 / r1_km - 1.0 / a_t))
+  let v_t2 = sqrt_f(mu_km3_s2 * (2.0 / r2_km - 1.0 / a_t))
+  let dv1 = abs_f(v_t1 - v_c1)
+  let dv2 = abs_f(v_c2 - v_t2)
+  let tof = pi_const() * sqrt_f((a_t * a_t * a_t) / mu_km3_s2)
+  return Option::Some(TransferPlan {
+    kind: TransferKind::Hohmann,
+    r1_km: r1_km,
+    r2_km: r2_km,
+    r_intermediate_km: r2_km,
+    dv1_kms: dv1,
+    dv2_kms: dv2,
+    dv3_kms: 0.0,
+    total_dv_kms: dv1 + dv2,
+    tof_s: tof,
+  })
+}
+
+/// Plan a three-impulse bi-elliptic transfer via intermediate apoapsis `r_b_km`.
+pub fn plan_bielliptic_transfer(mu_km3_s2: Float, r1_km: Float, r2_km: Float, r_b_km: Float) : Option<TransferPlan> {
+  if mu_km3_s2 <= 0.0 || r1_km <= 0.0 || r2_km <= 0.0 || r_b_km <= 0.0 {
+    return Option::None
+  }
+  if r_b_km < r1_km || r_b_km < r2_km {
+    return Option::None
+  }
+  let v_c1 = sqrt_f(mu_km3_s2 / r1_km)
+  let v_c2 = sqrt_f(mu_km3_s2 / r2_km)
+  let a1 = 0.5 * (r1_km + r_b_km)
+  let a2 = 0.5 * (r_b_km + r2_km)
+
+  let v_t1_p = sqrt_f(mu_km3_s2 * (2.0 / r1_km - 1.0 / a1))
+  let v_t1_a = sqrt_f(mu_km3_s2 * (2.0 / r_b_km - 1.0 / a1))
+  let v_t2_a = sqrt_f(mu_km3_s2 * (2.0 / r_b_km - 1.0 / a2))
+  let v_t2_p = sqrt_f(mu_km3_s2 * (2.0 / r2_km - 1.0 / a2))
+
+  let dv1 = abs_f(v_t1_p - v_c1)
+  let dv2 = abs_f(v_t2_a - v_t1_a)
+  let dv3 = abs_f(v_c2 - v_t2_p)
+  let tof = pi_const() * (sqrt_f((a1 * a1 * a1) / mu_km3_s2) + sqrt_f((a2 * a2 * a2) / mu_km3_s2))
+
+  return Option::Some(TransferPlan {
+    kind: TransferKind::BiElliptic,
+    r1_km: r1_km,
+    r2_km: r2_km,
+    r_intermediate_km: r_b_km,
+    dv1_kms: dv1,
+    dv2_kms: dv2,
+    dv3_kms: dv3,
+    total_dv_kms: dv1 + dv2 + dv3,
+    tof_s: tof,
+  })
+}
+
+// ── Stumpff Functions & Universal-Variable Lambert Solver ─────────────────
+
+fn stumpff_c(z: Float) : Float {
+  if z > 0.000001 {
+    let sz = sqrt_f(z)
+    return (1.0 - cos_f(sz)) / z
+  }
+  if z < -0.000001 {
+    let sz = sqrt_f(-z)
+    let cosh_sz = 0.5 * (exp(sz) + exp(-sz))
+    return (cosh_sz - 1.0) / (-z)
+  }
+  return 0.5 - z / 24.0 + (z * z) / 720.0
+}
+
+fn stumpff_s(z: Float) : Float {
+  if z > 0.000001 {
+    let sz = sqrt_f(z)
+    return (sz - sin_f(sz)) / (z * sz)
+  }
+  if z < -0.000001 {
+    let sz = sqrt_f(-z)
+    let sinh_sz = 0.5 * (exp(sz) - exp(-sz))
+    return (sinh_sz - sz) / ((-z) * sz)
+  }
+  return (1.0 / 6.0) - z / 120.0 + (z * z) / 5040.0
+}
+
+fn lambert_y(r1_mag: Float, r2_mag: Float, a_param: Float, z: Float) : Float {
+  let c_z = stumpff_c(z)
+  let s_z = stumpff_s(z)
+  if c_z <= 0.0000000001 {
+    return -1.0
+  }
+  return r1_mag + r2_mag + a_param * (z * s_z - 1.0) / sqrt_f(c_z)
+}
+
+fn lambert_tof_eval(mu: Float, r1_mag: Float, r2_mag: Float, a_param: Float, z: Float) : Float {
+  let y = lambert_y(r1_mag, r2_mag, a_param, z)
+  if y <= 0.0 {
+    return -1.0
+  }
+  let c_z = stumpff_c(z)
+  let s_z = stumpff_s(z)
+  let x = sqrt_f(y / c_z)
+  return ((x * x * x) * s_z + a_param * sqrt_f(y)) / sqrt_f(mu)
+}
+
+/// Solve Lambert's 2-body boundary-value problem using universal variables + bracketed bisection.
+pub fn solve_lambert_universal(mu_km3_s2: Float, r1_km: Vec3, r2_km: Vec3, v1_init_kms: Vec3, v2_target_kms: Vec3, tof_s: Float, prograde: Bool) : Option<LambertSolution> {
+  if mu_km3_s2 <= 0.0 || tof_s <= 0.0 {
+    return Option::None
+  }
+  let r1_mag = v3_norm(r1_km)
+  let r2_mag = v3_norm(r2_km)
+  if r1_mag <= 0.0 || r2_mag <= 0.0 {
+    return Option::None
+  }
+
+  let cos_dtheta = clamp_unit(v3_dot(r1_km, r2_km) / (r1_mag * r2_mag))
+  let cross_z = v3_cross(r1_km, r2_km).z
+  let dtheta = if prograde {
+    if cross_z >= 0.0 { acos_safe(cos_dtheta) } else { 2.0 * pi_const() - acos_safe(cos_dtheta) }
+  } else {
+    if cross_z < 0.0 { acos_safe(cos_dtheta) } else { 2.0 * pi_const() - acos_safe(cos_dtheta) }
+  }
+
+  if abs_f(sin_f(dtheta)) < 0.000001 {
+    return Option::None
+  }
+
+  let sin_dtheta = sin_f(dtheta)
+  let sign_a = if dtheta < pi_const() { 1.0 } else { -1.0 }
+  let a_param = sign_a * sqrt_f(r1_mag * r2_mag * (1.0 + cos_dtheta))
+  if abs_f(a_param) < 0.000001 {
+    return Option::None
+  }
+
+  let z_low = -4.0 * pi_const() * pi_const()
+  let z_high = 4.0 * pi_const() * pi_const() * 0.99
+
+  // Ensure z_low gives y > 0
+  let zl = z_low
+  for k in 0..40 {
+    if lambert_y(r1_mag, r2_mag, a_param, zl) > 0.0 {
+      let zl = zl
+    } else {
+      let zl = zl + 0.5 * (z_high - zl)
+    }
+  }
+
+  let zh = z_high
+  let z_mid = 0.0
+  let iters = 0
+  let converged = false
+
+  for i in 0..80 {
+    if !converged {
+      let z_mid = 0.5 * (zl + zh)
+      let t_mid = lambert_tof_eval(mu_km3_s2, r1_mag, r2_mag, a_param, z_mid)
+      let iters = i + 1
+      if t_mid < 0.0 {
+        let zl = z_mid
+      } else {
+        if abs_f(t_mid - tof_s) <= 0.001 {
+          let converged = true
+        } else {
+          if t_mid < tof_s {
+            let zl = z_mid
+          } else {
+            let zh = z_mid
+          }
+        }
+      }
+    }
+  }
+
+  let y_fin = lambert_y(r1_mag, r2_mag, a_param, z_mid)
+  if y_fin <= 0.0 {
+    return Option::None
+  }
+
+  let f = 1.0 - y_fin / r1_mag
+  let g = a_param * sqrt_f(y_fin / mu_km3_s2)
+  let g_dot = 1.0 - y_fin / r2_mag
+  if abs_f(g) < 0.0000001 {
+    return Option::None
+  }
+
+  let v1 = v3_scale(v3_sub(r2_km, v3_scale(r1_km, f)), 1.0 / g)
+  let v2 = v3_scale(v3_sub(v3_scale(r2_km, g_dot), r1_km), 1.0 / g)
+  let dv1 = v3_norm(v3_sub(v1, v1_init_kms))
+  let dv2 = v3_norm(v3_sub(v2_target_kms, v2))
+
+  return Option::Some(LambertSolution {
+    v1_kms: v1,
+    v2_kms: v2,
+    delta_v1_kms: dv1,
+    delta_v2_kms: dv2,
+    total_dv_kms: dv1 + dv2,
+    transfer_angle_rad: dtheta,
+    iterations: iters,
+  })
+}
+
+// ── Planetary Gravity-Assist Flyby ────────────────────────────────────────
+
+/// Compute hyperbolic flyby turning angle, eccentricity, and heliocentric delta-v gain.
+pub fn evaluate_gravity_assist(mu_body_km3_s2: Float, body_radius_km: Float, min_safe_alt_km: Float, periapsis_alt_km: Float, v_inf_kms: Float) : Option<GravityAssistResult> {
+  if mu_body_km3_s2 <= 0.0 || body_radius_km <= 0.0 || v_inf_kms <= 0.0 || periapsis_alt_km < 0.0 {
+    return Option::None
+  }
+  let r_p = body_radius_km + periapsis_alt_km
+  let e_hyp = 1.0 + (r_p * v_inf_kms * v_inf_kms) / mu_body_km3_s2
+  let delta = 2.0 * asin_safe(1.0 / e_hyp)
+  let dv_gain = 2.0 * v_inf_kms * sin_f(0.5 * delta)
+  let safe = periapsis_alt_km >= min_safe_alt_km
+  return Option::Some(GravityAssistResult {
+    v_inf_kms: v_inf_kms,
+    turning_angle_rad: delta,
+    eccentricity: e_hyp,
+    heliocentric_dv_gain_kms: dv_gain,
+    periapsis_alt_km: periapsis_alt_km,
+    safe_corridor: safe,
+  })
+}
+
+// ── Multi-Burn Mission & Station-Keeping Propellant Budget ────────────────
+
+/// Simulate a sequential multi-burn mission using the Tsiolkovsky rocket equation.
+pub fn evaluate_mission_budget(dry_mass_kg: Float, initial_prop_kg: Float, min_safe_alt_km: Float, burns: List<BurnSpec>) : Option<MissionBudgetReport> {
+  if dry_mass_kg <= 0.0 || initial_prop_kg < 0.0 {
+    return Option::None
+  }
+  let g0 = 9.80665
+  let m_current = dry_mass_kg + initial_prop_kg
+  let prop_rem = initial_prop_kg
+  let total_dv = 0.0
+  let min_peri = 999999.0
+  let feasible = true
+  let n = burns.len()
+
+  for i in 0..n {
+    let b = burns[i]
+    if b.dv_mps < 0.0 || b.isp_s <= 0.0 {
+      return Option::None
+    }
+    if b.min_peri_alt_km < min_peri {
+      let min_peri = b.min_peri_alt_km
+    }
+    if b.min_peri_alt_km < min_safe_alt_km {
+      let feasible = false
+    }
+    let ratio = exp(-b.dv_mps / (b.isp_s * g0))
+    let m_after = m_current * ratio
+    let dm = m_current - m_after
+    let prop_rem = prop_rem - dm
+    let m_current = m_after
+    let total_dv = total_dv + b.dv_mps
+    if prop_rem < 0.0 {
+      let feasible = false
+    }
+  }
+
+  let final_min_peri = if n == 0 { 0.0 } else { min_peri }
+  return Option::Some(MissionBudgetReport {
+    burns_executed: n,
+    total_dv_mps: total_dv,
+    propellant_used_kg: initial_prop_kg - prop_rem,
+    propellant_remaining_kg: prop_rem,
+    final_mass_kg: m_current,
+    min_periapsis_alt_km: final_min_peri,
+    feasible: feasible,
+  })
+}

@@ -1,0 +1,69 @@
+/// Adversarial tests for `@veyll/key-rotation`.
+
+use src::lib
+
+test revoked_and_expired_keys_cannot_decrypt {
+  let k0 = kms_new(20)
+  let k1 = match kms_create_key(k0, "k1", 10) {
+    Result::Ok(k) => k,
+    Result::Err(_) => k0,
+  }
+  let ep = match kms_encrypt_envelope(k1, "k1", "top-secret", 15) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k1, EnvelopeCiphertext { key_id: "", key_version: 0, wrapped_dek: "", ciphertext: "" }),
+  }
+  let k2 = ep[0]
+  let env = ep[1]
+  let k3 = match kms_revoke_key(k2, "k1", 1, 20) {
+    Result::Ok(k) => k,
+    Result::Err(_) => k2,
+  }
+  let blocked_decrypt = match kms_decrypt_envelope(k3, env, 25) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      KmsError::KeyRevokedOrExpired => true,
+      _ => false,
+    },
+  }
+  assert blocked_decrypt
+
+  let blocked_encrypt = match kms_encrypt_envelope(k3, "k1", "new-data", 25) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      KmsError::NoActiveVersion => true,
+      _ => false,
+    },
+  }
+  assert blocked_encrypt
+}
+
+test duplicate_key_and_tampered_dek_rejected {
+  let k0 = kms_new(10)
+  let k1 = match kms_create_key(k0, "dup", 1) {
+    Result::Ok(k) => k,
+    Result::Err(_) => k0,
+  }
+  let dup_err = match kms_create_key(k1, "dup", 2) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      KmsError::KeyAlreadyExists => true,
+      _ => false,
+    },
+  }
+  assert dup_err
+
+  let forged = EnvelopeCiphertext {
+    key_id: "dup",
+    key_version: 1,
+    wrapped_dek: "FORGED",
+    ciphertext: "ENC(1):data",
+  }
+  let bad_mac = match kms_decrypt_envelope(k1, forged, 5) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      KmsError::IntegrityMismatch => true,
+      _ => false,
+    },
+  }
+  assert bad_mac
+}

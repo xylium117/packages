@@ -1,0 +1,74 @@
+/// Integration tests for `@veyll/service-mesh`.
+
+use src::lib
+
+test mtls_l7_routing_and_traffic_shadowing {
+  let cp = new_control_plane("spiffe://mesh.local", 3, 5000)
+  let cp = add_route_rule(cp, L7RouteRule {
+    path_prefix: "/api/orders",
+    target_service: "orders",
+    timeout_ms: 1000,
+    max_retries: 2,
+    shadow_service: "orders-v2",
+    shadow_pct: 100,
+  })
+  let cp = add_endpoint(cp, MeshEndpoint {
+    endpoint_id: "ord-1",
+    service_name: "orders",
+    address: "10.1.0.5:80",
+    weight: 100,
+    consecutive_5xx: 0,
+    ejected_until_ms: 0,
+    breaker_open: false,
+  })
+  register_endpoint_state()
+
+  let cert = MtlsCert {
+    spiffe_id: "spiffe://mesh.local/gateway",
+    issuer: "spiffe://mesh.local",
+    not_after_ms: 50000,
+    revoked: false,
+  }
+  let dec = simulate_request(cp, cert, "/api/orders", "user-7", 1000)
+  record_mtls_handshake()
+  record_shadow_dispatch()
+
+  assert(dec.allowed)
+  assert dec.endpoint_id == "ord-1"
+  assert dec.shadow_target == "orders-v2"
+}
+
+test outlier_ejection_and_automatic_reclamation {
+  let cp = new_control_plane("spiffe://mesh.local", 2, 5000)
+  let cp = add_route_rule(cp, L7RouteRule {
+    path_prefix: "/pay",
+    target_service: "payments",
+    timeout_ms: 500,
+    max_retries: 1,
+    shadow_service: "",
+    shadow_pct: 0,
+  })
+  let cp = add_endpoint(cp, MeshEndpoint {
+    endpoint_id: "pay-1",
+    service_name: "payments",
+    address: "10.2.0.1:80",
+    weight: 100,
+    consecutive_5xx: 0,
+    ejected_until_ms: 0,
+    breaker_open: false,
+  })
+  register_endpoint_state()
+
+  let cp = record_endpoint_outcome(cp, "pay-1", 503, 1000)
+  record_mesh_retry()
+  let cp = record_endpoint_outcome(cp, "pay-1", 502, 1050)
+  eject_endpoint_state()
+  trip_mesh_breaker()
+
+  assert(cp.endpoints[0].breaker_open)
+
+  let cp = reclaim_ejected_endpoints(cp, 7000)
+  restore_endpoint_state()
+  reset_mesh_breaker()
+  assert(!cp.endpoints[0].breaker_open)
+}

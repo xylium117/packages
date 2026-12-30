@@ -1,0 +1,32 @@
+use src::lib
+
+test pruned_invalid_router_state_transitions {
+  add_subscription(-5)
+  assert NodeCount(1) == 1
+  allocate_msg_id()
+  assert NextMsgId(2) == 2
+}
+
+test adversarial_invalid_wildcard_patterns_rejected {
+  assert !validate_pattern([])
+  assert !validate_pattern(["sensors", "#", "temp"])
+  assert !validate_pattern(["sensors", "", "temp"])
+  assert validate_pattern(["sensors", "+", "temp", "#"])
+}
+
+test adversarial_empty_payload_clears_retained_and_unsubscribe {
+  let r = new_router()
+  let res1 = publish(r, ["status", "node1"], "online", QoS::AtLeastOnce, true, 100)
+  let r1 = res1[0]
+  assert r1.retained.len() == 1
+  let res2 = publish(r1, ["status", "node1"], "", QoS::AtLeastOnce, true, 200)
+  let r2 = res2[0]
+  assert r2.retained.len() == 0
+
+  let r3 = subscribe(r2, "s1", ["a", "b"], QoS::AtMostOnce, 1)
+  let r4 = subscribe(r3, "s2", ["a", "b"], QoS::AtMostOnce, 2)
+  let r5 = unsubscribe(r4, "s1", ["a", "b"])
+  let matches = match_topic(r5, ["a", "b"], QoS::AtMostOnce)
+  assert matches.len() == 1
+  assert matches[0].sub_id == "s2"
+}

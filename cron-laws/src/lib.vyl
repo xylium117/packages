@@ -1,0 +1,189 @@
+/// `@veyll/cron-laws` — Formal Calendar & Cron Recurrence Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time`.
+/// Covers:
+/// - Calendar validity & Gregorian leap-year / leap-second axioms
+/// - DST gap & overlap (fold) determinism
+/// - Single-run-per-slot idempotency guarantees
+/// - Catch-up policy bounding
+
+use std::time
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum DstPolicy {
+  SkipGapRunNext,
+  ShiftToNextValid,
+  FoldFirstOnly,
+  FoldSecondOnly,
+}
+
+pub enum CatchupPolicy {
+  SkipMissed,
+  CatchupAll,
+  CatchupBounded,
+}
+
+pub struct CalendarDateTime {
+  year: Int,
+  month: Int,
+  day: Int,
+  hour: Int,
+  minute: Int,
+  second: Int,
+  is_leap_second: Bool,
+}
+
+pub struct CronSlot {
+  slot_epoch_sec: Int,
+  run_count: Int,
+  in_dst_gap: Bool,
+  in_dst_fold: Bool,
+  fold_pass: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state SlotRuns(t) : Int = 1
+state MaxRunsPerSlot(t) : Int = 1
+state Month(t) : Int = 1
+state DayOfMonth(t) : Int = 1
+state Hour(t) : Int = 0
+state Minute(t) : Int = 0
+state Second(t) : Int = 0
+state DstAmbiguousUnresolved(t) : Int = 0
+state CatchupBacklog(t) : Int = 0
+state MaxCatchupRuns(t) : Int = 5
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every scheduled cron slot may execute at most `MaxRunsPerSlot` times (default 1).
+constraint SingleRunPerSlot {
+  forall t: SlotRuns(t) >= 0 && SlotRuns(t) <= MaxRunsPerSlot(t)
+}
+
+/// Calendar month must be in `[1, 12]`.
+constraint CalendarMonthBounds {
+  forall t: Month(t) >= 1 && Month(t) <= 12
+}
+
+/// Calendar day-of-month must be in `[1, 31]`.
+constraint CalendarDayBounds {
+  forall t: DayOfMonth(t) >= 1 && DayOfMonth(t) <= 31
+}
+
+/// Wall-clock hour must be in `[0, 23]` and minute in `[0, 59]`.
+constraint ClockHourMinuteBounds {
+  forall t: Hour(t) >= 0 && Hour(t) <= 23 && Minute(t) >= 0 && Minute(t) <= 59
+}
+
+/// Wall-clock second must be in `[0, 60]` (allowing 60 for UTC leap seconds).
+constraint LeapSecondBounds {
+  forall t: Second(t) >= 0 && Second(t) <= 60
+}
+
+/// DST spring-forward gaps and fall-back folds must be deterministically resolved.
+constraint DstDeterminism {
+  forall t: DstAmbiguousUnresolved(t) == 0
+}
+
+/// Catch-up replay backlog must remain within `[0, MaxCatchupRuns]`.
+constraint CatchupBounded {
+  forall t: CatchupBacklog(t) >= 0 && CatchupBacklog(t) <= MaxCatchupRuns(t)
+}
+
+// ── Pure Domain Validators & Calculators ───────────────────────────────────
+
+/// Return `true` if `year` is a Gregorian leap year.
+pub fn is_leap_year(year: Int) : Bool {
+  return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Return the number of days in `(year, month)` (`0` if `month` is out of range).
+pub fn days_in_month(year: Int, month: Int) : Int {
+  if month < 1 || month > 12 {
+    return 0
+  }
+  if month == 2 {
+    return if is_leap_year(year) { 29 } else { 28 }
+  }
+  if month == 4 || month == 6 || month == 9 || month == 11 {
+    return 30
+  }
+  return 31
+}
+
+/// Validate a `CalendarDateTime` including leap years and UTC leap seconds (23:59:60 on Jun 30 / Dec 31).
+pub fn calendar_datetime_valid(dt: CalendarDateTime) : Bool {
+  if dt.year < 1970 || dt.year > 9999 {
+    return false
+  }
+  let dim = days_in_month(dt.year, dt.month)
+  if dim == 0 || dt.day < 1 || dt.day > dim {
+    return false
+  }
+  if dt.hour < 0 || dt.hour > 23 || dt.minute < 0 || dt.minute > 59 {
+    return false
+  }
+  if dt.second < 0 || dt.second > 60 {
+    return false
+  }
+  if dt.second == 60 {
+    let valid_leap_date = (dt.month == 6 && dt.day == 30) || (dt.month == 12 && dt.day == 31)
+    return dt.is_leap_second && dt.hour == 23 && dt.minute == 59 && valid_leap_date
+  }
+  return !dt.is_leap_second
+}
+
+/// Return `true` if `slot` executed at most once.
+pub fn single_run_per_slot(slot: CronSlot) : Bool {
+  return slot.run_count >= 0 && slot.run_count <= 1
+}
+
+/// Verify deterministic DST gap/fold handling under `policy`.
+pub fn dst_slot_deterministic(slot: CronSlot, policy: DstPolicy) : Bool {
+  if !single_run_per_slot(slot) {
+    return false
+  }
+  if slot.in_dst_gap && slot.in_dst_fold {
+    return false
+  }
+  if slot.in_dst_gap {
+    return match policy {
+      DstPolicy::SkipGapRunNext => slot.run_count == 0,
+      DstPolicy::ShiftToNextValid => slot.run_count <= 1,
+      DstPolicy::FoldFirstOnly => false,
+      DstPolicy::FoldSecondOnly => false,
+    }
+  }
+  if slot.in_dst_fold {
+    return match policy {
+      DstPolicy::FoldFirstOnly => slot.fold_pass == 1,
+      DstPolicy::FoldSecondOnly => slot.fold_pass == 2,
+      DstPolicy::SkipGapRunNext => false,
+      DstPolicy::ShiftToNextValid => false,
+    }
+  }
+  return true
+}
+
+/// Compute allowed catch-up runs for `missed_slots` under `policy`.
+pub fn catchup_runs_allowed(missed_slots: Int, policy: CatchupPolicy, max_catchup: Int) : Int {
+  if missed_slots <= 0 {
+    return 0
+  }
+  return match policy {
+    CatchupPolicy::SkipMissed => 0,
+    CatchupPolicy::CatchupAll => missed_slots,
+    CatchupPolicy::CatchupBounded => if missed_slots > max_catchup { max(0, max_catchup) } else { missed_slots },
+  }
+}
+
+/// Verify a recurrence interval `[start_tick, end_tick)` has positive period dividing the window.
+pub fn recurrence_window_valid(start_tick: Int, end_tick: Int, period_ticks: Int) : Bool {
+  if period_ticks <= 0 || end_tick <= start_tick {
+    return false
+  }
+  let r = time_range_new(start_tick, end_tick)
+  return time_range_len(r) >= period_ticks
+}

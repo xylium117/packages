@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/supply-chain"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "End-to-end lot/serial traceability, bill-of-materials lineage, cold-chain excursions, and custody-transfer ledger."
+license = "MIT OR Apache-2.0"
+keywords = ["supply-chain", "traceability", "bom", "cold-chain", "custody", "merkle"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/merkle-log" = { version = "1.0.0", path = "../merkle-log" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+
+[constraints]
+NonNegativeLotUnits = "forall t: TotalLotUnits(t) >= 0"
+MassBalanceConserved = "forall t: TotalLotUnits(t) == ConservedLotUnits(t)"
+NonNegativeCustodyHops = "forall t: CustodyHops(t) >= 0"
+MerkleLogSynced = "forall t: MerkleSeq(t) >= CustodyHops(t)"

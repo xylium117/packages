@@ -1,0 +1,647 @@
+/// `@veyll/interval-arith` — Directed-Rounding IvBound, Affine, Taylor Model & Root Enclosure Solvers.
+
+use std::math
+use std::collections
+
+state VerifiedEnclosures(t) : Int = 0
+state SubdivisionSteps(t) : Int = 0
+
+constraint NonNegativeEnclosures {
+  forall t: VerifiedEnclosures(t) >= 0
+}
+
+constraint NonNegativeSubdivisions {
+  forall t: SubdivisionSteps(t) >= 0
+}
+
+branch subdivide_step(found_delta: Int) {
+  commit ~> SubdivisionSteps(t + 1) = SubdivisionSteps(t) + 1
+  commit ~> VerifiedEnclosures(t + 1) = VerifiedEnclosures(t) + found_delta
+  revert ~> SubdivisionSteps(t + 1) = SubdivisionSteps(t)
+  revert ~> VerifiedEnclosures(t + 1) = VerifiedEnclosures(t)
+}
+
+pub struct IvBound {
+  lo: Float,
+  hi: Float,
+}
+
+pub struct AffineForm {
+  center: Float,
+  sym_ids: List<Int>,
+  sym_vals: List<Float>,
+  err: Float,
+}
+
+pub struct TaylorModel {
+  coeffs: List<Float>,
+  degree: Int,
+  center: Float,
+  radius: Float,
+  rem: IvBound,
+}
+
+pub struct RootEnclosure {
+  box_iv: IvBound,
+  unique_verified: Bool,
+}
+
+/// Outward rounding downward: guarantees result <= exact IEEE-754 value.
+pub fn round_down(x: Float) : Float {
+  let eps = 0.0000000000000004440892098500626
+  let tiny = 0.0000000000000000010
+  return x - abs(x) * eps - tiny
+}
+
+/// Outward rounding upward: guarantees result >= exact IEEE-754 value.
+pub fn round_up(x: Float) : Float {
+  let eps = 0.0000000000000004440892098500626
+  let tiny = 0.0000000000000000010
+  return x + abs(x) * eps + tiny
+}
+
+pub fn iv_new(lo: Float, hi: Float) : IvBound {
+  if lo <= hi {
+    return IvBound { lo: lo, hi: hi }
+  } else {
+    return IvBound { lo: hi, hi: lo }
+  }
+}
+
+pub fn iv_point(x: Float) : IvBound {
+  return IvBound { lo: x, hi: x }
+}
+
+pub fn iv_mid(a: IvBound) : Float {
+  return 0.5 * (a.lo + a.hi)
+}
+
+pub fn iv_width(a: IvBound) : Float {
+  return a.hi - a.lo
+}
+
+pub fn iv_contains(a: IvBound, x: Float) : Bool {
+  if x >= a.lo {
+    if x <= a.hi {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn iv_strict_subset(inner: IvBound, outer: IvBound) : Bool {
+  if inner.lo > outer.lo {
+    if inner.hi < outer.hi {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn iv_hull(a: IvBound, b: IvBound) : IvBound {
+  return IvBound { lo: min(a.lo, b.lo), hi: max(a.hi, b.hi) }
+}
+
+pub fn iv_intersect(a: IvBound, b: IvBound) : (Bool, IvBound) {
+  let lo = max(a.lo, b.lo)
+  let hi = min(a.hi, b.hi)
+  if lo <= hi {
+    return (true, IvBound { lo: lo, hi: hi })
+  } else {
+    return (false, IvBound { lo: 0.0, hi: 0.0 })
+  }
+}
+
+pub fn iv_add(a: IvBound, b: IvBound) : IvBound {
+  return IvBound {
+    lo: round_down(a.lo + b.lo),
+    hi: round_up(a.hi + b.hi),
+  }
+}
+
+pub fn iv_sub(a: IvBound, b: IvBound) : IvBound {
+  return IvBound {
+    lo: round_down(a.lo - b.hi),
+    hi: round_up(a.hi - b.lo),
+  }
+}
+
+pub fn iv_neg(a: IvBound) : IvBound {
+  return IvBound { lo: 0.0 - a.hi, hi: 0.0 - a.lo }
+}
+
+pub fn iv_mul(a: IvBound, b: IvBound) : IvBound {
+  let p1 = a.lo * b.lo
+  let p2 = a.lo * b.hi
+  let p3 = a.hi * b.lo
+  let p4 = a.hi * b.hi
+  let lo = min(min(p1, p2), min(p3, p4))
+  let hi = max(max(p1, p2), max(p3, p4))
+  return IvBound {
+    lo: round_down(lo),
+    hi: round_up(hi),
+  }
+}
+
+pub fn iv_sqr(a: IvBound) : IvBound {
+  if a.lo >= 0.0 {
+    return IvBound {
+      lo: round_down(a.lo * a.lo),
+      hi: round_up(a.hi * a.hi),
+    }
+  } else {
+    if a.hi <= 0.0 {
+      return IvBound {
+        lo: round_down(a.hi * a.hi),
+        hi: round_up(a.lo * a.lo),
+      }
+    } else {
+      let hi = max(a.lo * a.lo, a.hi * a.hi)
+      return IvBound {
+        lo: 0.0,
+        hi: round_up(hi),
+      }
+    }
+  }
+}
+
+/// Checked interval division. Returns `(true, a / b)` if `0` is not in `b`.
+pub fn iv_div(a: IvBound, b: IvBound) : (Bool, IvBound) {
+  if b.lo <= 0.0 {
+    if b.hi >= 0.0 {
+      return (false, IvBound { lo: -1000000000000000000000000000000.0, hi: 1000000000000000000000000000000.0 })
+    }
+  }
+  let inv_b = IvBound {
+    lo: round_down(1.0 / b.hi),
+    hi: round_up(1.0 / b.lo),
+  }
+  return (true, iv_mul(a, inv_b))
+}
+
+fn newton_sqrt(x: Float) : Float {
+  if x <= 0.0 {
+    return 0.0
+  }
+  let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+  for _i in 0..40 {
+    let g = 0.5 * (g + x / g)
+  }
+  return g
+}
+
+pub fn iv_sqrt(a: IvBound) : (Bool, IvBound) {
+  if a.hi < 0.0 {
+    return (false, IvBound { lo: 0.0, hi: 0.0 })
+  }
+  let clamped_lo = if a.lo < 0.0 { 0.0 } else { a.lo }
+  let slo = round_down(newton_sqrt(clamped_lo))
+  let shi = round_up(newton_sqrt(a.hi))
+  let final_lo = if slo < 0.0 { 0.0 } else { slo }
+  return (true, IvBound { lo: final_lo, hi: shi })
+}
+
+pub fn iv_pow_int(a: IvBound, p: Int) : IvBound {
+  if p == 0 {
+    return iv_point(1.0)
+  }
+  if p == 1 {
+    return a
+  }
+  let res = iv_point(1.0)
+  let base = a
+  let exp = if p < 0 { 0 - p } else { p }
+  while exp > 0 {
+    if exp % 2 == 1 {
+      let res = iv_mul(res, base)
+    }
+    let exp = exp / 2
+    if exp > 0 {
+      let base = iv_sqr(base)
+    }
+  }
+  if p < 0 {
+    let div_res = iv_div(iv_point(1.0), res)
+    return div_res[1]
+  }
+  return res
+}
+
+fn scalar_exp(x: Float) : Float {
+  let ln2 = 0.6931471805599453
+  let k_f = x / ln2
+  let k = 0
+  let rem = k_f
+  if rem >= 0.0 {
+    while rem >= 0.5 {
+      let rem = rem - 1.0
+      let k = k + 1
+    }
+  } else {
+    while rem <= -0.5 {
+      let rem = rem + 1.0
+      let k = k - 1
+    }
+  }
+  let r = x - int_to_float(k) * ln2
+  let term = 1.0
+  let sum = 1.0
+  for n in 1..25 {
+    let term = term * r / int_to_float(n)
+    let sum = sum + term
+  }
+  if k >= 0 {
+    for _i in 0..k {
+      let sum = sum * 2.0
+    }
+  } else {
+    let neg_k = 0 - k
+    for _i in 0..neg_k {
+      let sum = sum * 0.5
+    }
+  }
+  return sum
+}
+
+pub fn iv_exp(a: IvBound) : IvBound {
+  let elo = round_down(scalar_exp(a.lo))
+  let ehi = round_up(scalar_exp(a.hi))
+  let safe_lo = if elo < 0.0 { 0.0 } else { elo }
+  return IvBound {
+    lo: safe_lo,
+    hi: ehi,
+  }
+}
+
+// ── Affine Arithmetic ──────────────────────────────────────────────────────
+
+pub fn af_from_interval(a: IvBound, sym_id: Int) : AffineForm {
+  let c = 0.5 * (a.lo + a.hi)
+  let r = 0.5 * (a.hi - a.lo)
+  let ids = []
+  let vals = []
+  if r > 0.0 {
+    let ids = list_push(ids, sym_id)
+    let vals = list_push(vals, r)
+  }
+  return AffineForm {
+    center: c,
+    sym_ids: ids,
+    sym_vals: vals,
+    err: 0.0,
+  }
+}
+
+pub fn af_const(c: Float) : AffineForm {
+  return AffineForm {
+    center: c,
+    sym_ids: [],
+    sym_vals: [],
+    err: 0.0,
+  }
+}
+
+pub fn af_radius(a: AffineForm) : Float {
+  let r = a.err
+  for i in 0..a.sym_vals.len() {
+    let r = r + abs(a.sym_vals[i])
+  }
+  return round_up(r)
+}
+
+pub fn af_to_interval(a: AffineForm) : IvBound {
+  let r = af_radius(a)
+  return IvBound {
+    lo: round_down(a.center - r),
+    hi: round_up(a.center + r),
+  }
+}
+
+pub fn af_add(a: AffineForm, b: AffineForm) : AffineForm {
+  let ids = []
+  let vals = []
+  let i = 0
+  let j = 0
+  let na = a.sym_ids.len()
+  let nb = b.sym_ids.len()
+  while i < na || j < nb {
+    if i < na {
+      if j < nb {
+        if a.sym_ids[i] == b.sym_ids[j] {
+          let s = a.sym_vals[i] + b.sym_vals[j]
+          if abs(s) > 0.0 {
+            let ids = list_push(ids, a.sym_ids[i])
+            let vals = list_push(vals, s)
+          }
+          let i = i + 1
+          let j = j + 1
+        } else {
+          if a.sym_ids[i] < b.sym_ids[j] {
+            let ids = list_push(ids, a.sym_ids[i])
+            let vals = list_push(vals, a.sym_vals[i])
+            let i = i + 1
+          } else {
+            let ids = list_push(ids, b.sym_ids[j])
+            let vals = list_push(vals, b.sym_vals[j])
+            let j = j + 1
+          }
+        }
+      } else {
+        let ids = list_push(ids, a.sym_ids[i])
+        let vals = list_push(vals, a.sym_vals[i])
+        let i = i + 1
+      }
+    } else {
+      let ids = list_push(ids, b.sym_ids[j])
+      let vals = list_push(vals, b.sym_vals[j])
+      let j = j + 1
+    }
+  }
+  let round_err = abs(a.center + b.center) * 0.0000000000000010
+  return AffineForm {
+    center: a.center + b.center,
+    sym_ids: ids,
+    sym_vals: vals,
+    err: round_up(a.err + b.err + round_err),
+  }
+}
+
+pub fn af_scale(a: AffineForm, k: Float) : AffineForm {
+  let ids = []
+  let vals = []
+  for i in 0..a.sym_ids.len() {
+    let ids = list_push(ids, a.sym_ids[i])
+    let vals = list_push(vals, a.sym_vals[i] * k)
+  }
+  return AffineForm {
+    center: a.center * k,
+    sym_ids: ids,
+    sym_vals: vals,
+    err: round_up(a.err * abs(k)),
+  }
+}
+
+pub fn af_sub(a: AffineForm, b: AffineForm) : AffineForm {
+  return af_add(a, af_scale(b, -1.0))
+}
+
+pub fn af_mul(a: AffineForm, b: AffineForm) : AffineForm {
+  let ra = af_radius(a)
+  let rb = af_radius(b)
+  let lin_a = af_scale(a, b.center)
+  let lin_b = af_scale(b, a.center)
+  let sum_lin = af_add(lin_a, lin_b)
+  let nonlin_err = round_up(ra * rb)
+  return AffineForm {
+    center: sum_lin.center - a.center * b.center,
+    sym_ids: sum_lin.sym_ids,
+    sym_vals: sum_lin.sym_vals,
+    err: round_up(sum_lin.err + nonlin_err),
+  }
+}
+
+// ── Taylor Models (1D polynomial of degree d + interval remainder) ──────────
+
+pub fn tm_const(c: Float, degree: Int, dom_lo: Float, dom_hi: Float) : TaylorModel {
+  let coeffs = [c]
+  for _i in 1..(degree + 1) {
+    let coeffs = list_push(coeffs, 0.0)
+  }
+  return TaylorModel {
+    coeffs: coeffs,
+    degree: degree,
+    center: 0.5 * (dom_lo + dom_hi),
+    radius: 0.5 * (dom_hi - dom_lo),
+    rem: iv_point(0.0),
+  }
+}
+
+pub fn tm_var(degree: Int, dom_lo: Float, dom_hi: Float) : TaylorModel {
+  let m = 0.5 * (dom_lo + dom_hi)
+  let r = 0.5 * (dom_hi - dom_lo)
+  let coeffs = [m]
+  if degree >= 1 {
+    let coeffs = list_push(coeffs, 1.0)
+  }
+  for _i in 2..(degree + 1) {
+    let coeffs = list_push(coeffs, 0.0)
+  }
+  return TaylorModel {
+    coeffs: coeffs,
+    degree: degree,
+    center: m,
+    radius: r,
+    rem: iv_point(0.0),
+  }
+}
+
+pub fn tm_add(a: TaylorModel, b: TaylorModel) : TaylorModel {
+  let d = max(a.degree, b.degree)
+  let coeffs = []
+  let extra_err = 0.0
+  for i in 0..(d + 1) {
+    let ca = if i <= a.degree { a.coeffs[i] } else { 0.0 }
+    let cb = if i <= b.degree { b.coeffs[i] } else { 0.0 }
+    let s = ca + cb
+    let coeffs = list_push(coeffs, s)
+    let extra_err = extra_err + abs(s) * 0.0000000000000010
+  }
+  let err_iv = IvBound { lo: 0.0 - extra_err, hi: extra_err }
+  return TaylorModel {
+    coeffs: coeffs,
+    degree: d,
+    center: a.center,
+    radius: a.radius,
+    rem: iv_add(iv_add(a.rem, b.rem), err_iv),
+  }
+}
+
+pub fn tm_sub(a: TaylorModel, b: TaylorModel) : TaylorModel {
+  let d = max(a.degree, b.degree)
+  let coeffs = []
+  let extra_err = 0.0
+  for i in 0..(d + 1) {
+    let ca = if i <= a.degree { a.coeffs[i] } else { 0.0 }
+    let cb = if i <= b.degree { b.coeffs[i] } else { 0.0 }
+    let s = ca - cb
+    let coeffs = list_push(coeffs, s)
+    let extra_err = extra_err + abs(s) * 0.0000000000000010
+  }
+  let err_iv = IvBound { lo: 0.0 - extra_err, hi: extra_err }
+  return TaylorModel {
+    coeffs: coeffs,
+    degree: d,
+    center: a.center,
+    radius: a.radius,
+    rem: iv_add(iv_sub(a.rem, b.rem), err_iv),
+  }
+}
+
+pub fn tm_bound_poly(coeffs: List<Float>, radius: Float) : IvBound {
+  let acc = iv_point(0.0)
+  let d = coeffs.len() - 1
+  let dx = IvBound { lo: 0.0 - radius, hi: radius }
+  let idx = d
+  while idx >= 0 {
+    let acc = iv_add(iv_mul(acc, dx), iv_point(coeffs[idx]))
+    let idx = idx - 1
+  }
+  return acc
+}
+
+pub fn tm_mul(a: TaylorModel, b: TaylorModel) : TaylorModel {
+  let d = min(a.degree, b.degree)
+  let coeffs = []
+  for _i in 0..(d + 1) {
+    let coeffs = list_push(coeffs, 0.0)
+  }
+  let tail_bound = 0.0
+  let r_pow = [1.0]
+  for k in 1..(a.degree + b.degree + 1) {
+    let r_pow = list_push(r_pow, r_pow[k - 1] * a.radius)
+  }
+  for i in 0..(a.degree + 1) {
+    for j in 0..(b.degree + 1) {
+      let prod = a.coeffs[i] * b.coeffs[j]
+      if i + j <= d {
+        let coeffs = list_set(coeffs, i + j, coeffs[i + j] + prod)
+      } else {
+        let tail_bound = tail_bound + abs(prod) * r_pow[i + j]
+      }
+    }
+  }
+  let pa = tm_bound_poly(a.coeffs, a.radius)
+  let pb = tm_bound_poly(b.coeffs, b.radius)
+  let rem_cross = iv_add(
+  iv_add(iv_mul(pa, b.rem), iv_mul(pb, a.rem)),
+  iv_mul(a.rem, b.rem),
+  )
+  let tail_iv = IvBound {
+    lo: round_down(0.0 - tail_bound),
+    hi: round_up(tail_bound),
+  }
+  return TaylorModel {
+    coeffs: coeffs,
+    degree: d,
+    center: a.center,
+    radius: a.radius,
+    rem: iv_add(rem_cross, tail_iv),
+  }
+}
+
+pub fn tm_to_interval(tm: TaylorModel) : IvBound {
+  return iv_add(tm_bound_poly(tm.coeffs, tm.radius), tm.rem)
+}
+
+// ── Verified Root Enclosure Solver (IvBound Newton + Bisection) ───────────
+
+pub fn poly_eval_scalar(coeffs: List<Float>, x: Float) : Float {
+  let acc = 0.0
+  let i = coeffs.len() - 1
+  while i >= 0 {
+    let acc = acc * x + coeffs[i]
+    let i = i - 1
+  }
+  return acc
+}
+
+pub fn poly_eval_interval(coeffs: List<Float>, x: IvBound) : IvBound {
+  let acc = iv_point(0.0)
+  let i = coeffs.len() - 1
+  while i >= 0 {
+    let acc = iv_add(iv_mul(acc, x), iv_point(coeffs[i]))
+    let i = i - 1
+  }
+  return acc
+}
+
+pub fn poly_deriv_interval(coeffs: List<Float>, x: IvBound) : IvBound {
+  if coeffs.len() <= 1 {
+    return iv_point(0.0)
+  }
+  let acc = iv_point(0.0)
+  let i = coeffs.len() - 1
+  while i >= 1 {
+    let dc = coeffs[i] * int_to_float(i)
+    let acc = iv_add(iv_mul(acc, x), iv_point(dc))
+    let i = i - 1
+  }
+  return acc
+}
+
+/// Single IvBound Newton step on polynomial `coeffs` over box `x`.
+/// Returns `(possible_root, unique_root_proven, refined_box)`.
+pub fn interval_newton_step(coeffs: List<Float>, x: IvBound) : (Bool, Bool, IvBound) {
+  let fx = poly_eval_interval(coeffs, x)
+  if !iv_contains(fx, 0.0) {
+    return (false, false, x)
+  }
+  let m = iv_mid(x)
+  let fm = poly_eval_scalar(coeffs, m)
+  let fm_iv = IvBound { lo: round_down(fm), hi: round_up(fm) }
+  let dfx = poly_deriv_interval(coeffs, x)
+  let div_res = iv_div(fm_iv, dfx)
+  if !div_res[0] {
+    return (true, false, x)
+  }
+  let nx = iv_sub(iv_point(m), div_res[1])
+  let inter = iv_intersect(nx, x)
+  if !inter[0] {
+    return (false, false, x)
+  }
+  let unique = iv_strict_subset(nx, x)
+  return (true, unique, inter[1])
+}
+
+/// Finds all verified root enclosures of polynomial `coeffs` in `domain`.
+pub fn verify_all_roots_poly(
+coeffs: List<Float>,
+domain: IvBound,
+tol: Float,
+max_depth: Int,
+) : List<RootEnclosure> {
+  let queue_box = [domain]
+  let queue_depth = [0]
+  let head = 0
+  let results = []
+
+  while head < queue_box.len() {
+    let cur = queue_box[head]
+    let depth = queue_depth[head]
+    let head = head + 1
+
+    let step = interval_newton_step(coeffs, cur)
+    if step[0] {
+      let cur = step[2]
+      if step[1] {
+        let iter = 0
+        let refining = true
+        while iter < 12 && refining {
+          if iv_width(cur) <= tol {
+            let refining = false
+          } else {
+            let next_step = interval_newton_step(coeffs, cur)
+            if !next_step[0] {
+              let refining = false
+            } else {
+              let cur = next_step[2]
+            }
+          }
+          let iter = iter + 1
+        }
+        let results = list_push(results, RootEnclosure { box_iv: cur, unique_verified: true })
+      } else {
+        if iv_width(cur) <= tol || depth >= max_depth {
+          let results = list_push(results, RootEnclosure { box_iv: cur, unique_verified: false })
+        } else {
+          let m = iv_mid(cur)
+          let queue_box = list_push(queue_box, IvBound { lo: cur.lo, hi: m })
+          let queue_depth = list_push(queue_depth, depth + 1)
+          let queue_box = list_push(queue_box, IvBound { lo: m, hi: cur.hi })
+          let queue_depth = list_push(queue_depth, depth + 1)
+        }
+      }
+    }
+  }
+  return results
+}

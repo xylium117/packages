@@ -1,0 +1,578 @@
+/// `@veyll/rbac-engine` — High-Speed RBAC + Role-Hierarchy + SoD Engine.
+///
+/// Supports acyclic role inheritance hierarchies, static & dynamic Separation of
+/// Duties (SoD), bounded temporal grants, explicit deny overrides, explainable
+/// decision traces, and structural policy diffs.
+
+use std::collections
+
+// ── Temporal Signals & Formal Constraints ─────────────────────────────────
+
+state RoleCycleCount(t) : Int = 0
+state StaticSodConflict(t) : Int = 0
+state DynamicSodConflict(t) : Int = 0
+state ExpiredGrantAllows(t) : Int = 0
+state ExplicitDeny(t) : Int = 0
+state AllowDecision(t) : Int = 0
+
+constraint RoleGraphAcyclic {
+  forall t: RoleCycleCount(t) == 0
+}
+
+constraint StaticSodDisjoint {
+  forall t: StaticSodConflict(t) == 0
+}
+
+constraint DynamicSodDisjoint {
+  forall t: DynamicSodConflict(t) == 0
+}
+
+constraint ExpiredGrantsDenied {
+  forall t: ExpiredGrantAllows(t) == 0
+}
+
+constraint DenyOverridesAllow {
+  forall t: ExplicitDeny(t) * AllowDecision(t) == 0
+}
+
+branch grant_role_branch(t: Int) {
+  commit ~> StaticSodConflict(t + 1) = 0
+  commit ~> AllowDecision(t + 1) = 1
+  revert ~> StaticSodConflict(t + 1) = StaticSodConflict(t)
+  revert ~> AllowDecision(t + 1) = 0
+}
+
+branch deny_override_branch(t: Int) {
+  commit ~> ExplicitDeny(t + 1) = 1
+  commit ~> AllowDecision(t + 1) = 0
+  revert ~> ExplicitDeny(t + 1) = 0
+  revert ~> AllowDecision(t + 1) = AllowDecision(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct RoleDef {
+  role_id: String,
+  direct_perms: List<String>,
+  parent_roles: List<String>,
+}
+
+pub struct TemporalGrant {
+  subject: String,
+  role_id: String,
+  valid_from_ms: Int,
+  valid_until_ms: Int,
+}
+
+pub struct SodRule {
+  role_a: String,
+  role_b: String,
+  is_dynamic: Bool,
+}
+
+pub struct RbacPolicy {
+  roles: Map<String, RoleDef>,
+  role_ids: List<String>,
+  grants: List<TemporalGrant>,
+  sod_rules: List<SodRule>,
+  deny_entries: Map<String, Bool>,
+}
+
+pub struct MutationResult {
+  policy: RbacPolicy,
+  ok: Bool,
+  reason: String,
+}
+
+pub struct DecisionTrace {
+  allowed: Bool,
+  reason: String,
+  effective_roles: List<String>,
+  matched_perm: String,
+  sod_violations: List<String>,
+  checked_at_ms: Int,
+}
+
+pub struct PolicyDiff {
+  added_roles: List<String>,
+  removed_roles: List<String>,
+  modified_roles: List<String>,
+  added_grants: Int,
+  removed_grants: Int,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  if n < 0 {
+    return "-" + fmt_pos_int(0 - n)
+  }
+  return fmt_pos_int(n)
+}
+
+fn fmt_pos_int(n: Int) : String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = n
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  return out
+}
+
+pub fn perm_key(resource: String, action: String) : String {
+  return resource + ":" + action
+}
+
+pub fn deny_key(subject: String, resource: String, action: String) : String {
+  return subject + "|" + resource + ":" + action
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let i = 0
+  while i < xs.len() {
+    if xs[i] == target {
+      return true
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+pub fn new_rbac_policy() : RbacPolicy {
+  return RbacPolicy {
+    roles: map_new(),
+    role_ids: [],
+    grants: [],
+    sod_rules: [],
+    deny_entries: map_new(),
+  }
+}
+
+// ── Role Hierarchy & Cycle Detection ──────────────────────────────────────
+
+fn can_reach_role(
+roles: Map<String, RoleDef>,
+start_role: String,
+target_role: String
+) : Bool {
+  let visited: Map<String, Bool> = map_new()
+  let queue: List<String> = [start_role]
+  let q_idx = 0
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    if cur == target_role {
+      return true
+    }
+    if !map_get(visited, cur).is_some() {
+      let visited = map_set(visited, cur, true)
+      let parents = match map_get(roles, cur) {
+        Option::Some(rdef) => rdef.parent_roles,
+        Option::None => [],
+      }
+      let i = 0
+      while i < parents.len() {
+        let p = parents[i]
+        if !map_get(visited, p).is_some() {
+          let queue = push(queue, p)
+        }
+        let i = i + 1
+      }
+    }
+  }
+  return false
+}
+
+pub fn add_role(
+pol: RbacPolicy,
+role_id: String,
+direct_perms: List<String>,
+parent_roles: List<String>
+) : MutationResult {
+  let i = 0
+  while i < parent_roles.len() {
+    let p = parent_roles[i]
+    if p == role_id {
+      return MutationResult {
+        policy: pol,
+        ok: false,
+        reason: "self_inheritance_cycle",
+      }
+    }
+    if can_reach_role(pol.roles, p, role_id) {
+      return MutationResult {
+        policy: pol,
+        ok: false,
+        reason: "role_hierarchy_cycle",
+      }
+    }
+    let i = i + 1
+  }
+  let rdef = RoleDef {
+    role_id: role_id,
+    direct_perms: direct_perms,
+    parent_roles: parent_roles,
+  }
+  let next_ids = pol.role_ids
+  if !map_get(pol.roles, role_id).is_some() {
+    let next_ids = push(next_ids, role_id)
+  }
+  let next_pol = RbacPolicy {
+    roles: map_set(pol.roles, role_id, rdef),
+    role_ids: next_ids,
+    grants: pol.grants,
+    sod_rules: pol.sod_rules,
+    deny_entries: pol.deny_entries,
+  }
+  return MutationResult {
+    policy: next_pol,
+    ok: true,
+    reason: "role_added",
+  }
+}
+
+pub fn add_sod_rule(
+pol: RbacPolicy,
+role_a: String,
+role_b: String,
+is_dynamic: Bool
+) : RbacPolicy {
+  let rule = SodRule {
+    role_a: role_a,
+    role_b: role_b,
+    is_dynamic: is_dynamic,
+  }
+  return RbacPolicy {
+    roles: pol.roles,
+    role_ids: pol.role_ids,
+    grants: pol.grants,
+    sod_rules: push(pol.sod_rules, rule),
+    deny_entries: pol.deny_entries,
+  }
+}
+
+pub fn add_deny_rule(
+pol: RbacPolicy,
+subject: String,
+resource: String,
+action: String
+) : RbacPolicy {
+  let dk = deny_key(subject, resource, action)
+  return RbacPolicy {
+    roles: pol.roles,
+    role_ids: pol.role_ids,
+    grants: pol.grants,
+    sod_rules: pol.sod_rules,
+    deny_entries: map_set(pol.deny_entries, dk, true),
+  }
+}
+
+// ── Temporal Grants & Static SoD Enforcement ──────────────────────────────
+
+pub fn expand_role_ancestors(pol: RbacPolicy, seed_roles: List<String>) : List<String> {
+  let visited: Map<String, Bool> = map_new()
+  let queue: List<String> = []
+  let i = 0
+  while i < seed_roles.len() {
+    let queue = push(queue, seed_roles[i])
+    let i = i + 1
+  }
+  let out: List<String> = []
+  let q_idx = 0
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    if !map_get(visited, cur).is_some() {
+      let visited = map_set(visited, cur, true)
+      let out = push(out, cur)
+      let parents = match map_get(pol.roles, cur) {
+        Option::Some(rdef) => rdef.parent_roles,
+        Option::None => [],
+      }
+      let j = 0
+      while j < parents.len() {
+        let p = parents[j]
+        if !map_get(visited, p).is_some() {
+          let queue = push(queue, p)
+        }
+        let j = j + 1
+      }
+    }
+  }
+  return out
+}
+
+pub fn active_grants_for_subject(
+pol: RbacPolicy,
+subject: String,
+now_ms: Int
+) : List<String> {
+  let seeds: List<String> = []
+  let i = 0
+  while i < pol.grants.len() {
+    let g = pol.grants[i]
+    if g.subject == subject {
+      let active = g.valid_from_ms <= now_ms
+      if active {
+        if g.valid_until_ms < 0 || now_ms < g.valid_until_ms {
+          let seeds = push(seeds, g.role_id)
+        }
+      }
+    }
+    let i = i + 1
+  }
+  return expand_role_ancestors(pol, seeds)
+}
+
+fn check_sod_list(
+sod_rules: List<SodRule>,
+roles: List<String>,
+check_dynamic: Bool
+) : List<String> {
+  let violations: List<String> = []
+  let i = 0
+  while i < sod_rules.len() {
+    let r = sod_rules[i]
+    if r.is_dynamic == check_dynamic {
+      if str_in_list(roles, r.role_a) && str_in_list(roles, r.role_b) {
+        let violations = push(violations, r.role_a + "<->" + r.role_b)
+      }
+    }
+    let i = i + 1
+  }
+  return violations
+}
+
+pub fn grant_role(
+pol: RbacPolicy,
+subject: String,
+role_id: String,
+valid_from_ms: Int,
+valid_until_ms: Int
+) : MutationResult {
+  if !map_get(pol.roles, role_id).is_some() {
+    return MutationResult {
+      policy: pol,
+      ok: false,
+      reason: "unknown_role",
+    }
+  }
+  if valid_until_ms >= 0 && valid_until_ms <= valid_from_ms {
+    return MutationResult {
+      policy: pol,
+      ok: false,
+      reason: "invalid_temporal_window",
+    }
+  }
+  let existing_seeds: List<String> = [role_id]
+  let i = 0
+  while i < pol.grants.len() {
+    let g = pol.grants[i]
+    if g.subject == subject {
+      let existing_seeds = push(existing_seeds, g.role_id)
+    }
+    let i = i + 1
+  }
+  let all_roles = expand_role_ancestors(pol, existing_seeds)
+  let static_viols = check_sod_list(pol.sod_rules, all_roles, false)
+  if static_viols.len() > 0 {
+    return MutationResult {
+      policy: pol,
+      ok: false,
+      reason: "static_sod_violation:" + static_viols[0],
+    }
+  }
+  let ng = TemporalGrant {
+    subject: subject,
+    role_id: role_id,
+    valid_from_ms: valid_from_ms,
+    valid_until_ms: valid_until_ms,
+  }
+  let next_pol = RbacPolicy {
+    roles: pol.roles,
+    role_ids: pol.role_ids,
+    grants: push(pol.grants, ng),
+    sod_rules: pol.sod_rules,
+    deny_entries: pol.deny_entries,
+  }
+  return MutationResult {
+    policy: next_pol,
+    ok: true,
+    reason: "granted",
+  }
+}
+
+// ── Explainable Access Evaluation ─────────────────────────────────────────
+
+pub fn evaluate_access(
+pol: RbacPolicy,
+subject: String,
+session_roles: List<String>,
+resource: String,
+action: String,
+now_ms: Int
+) : DecisionTrace {
+  let dk = deny_key(subject, resource, action)
+  if map_get(pol.deny_entries, dk).is_some() {
+    return DecisionTrace {
+      allowed: false,
+      reason: "explicit_deny_override",
+      effective_roles: [],
+      matched_perm: "",
+      sod_violations: [],
+      checked_at_ms: now_ms,
+    }
+  }
+  let eff = active_grants_for_subject(pol, subject, now_ms)
+  if eff.len() == 0 {
+    return DecisionTrace {
+      allowed: false,
+      reason: "no_active_grants",
+      effective_roles: [],
+      matched_perm: "",
+      sod_violations: [],
+      checked_at_ms: now_ms,
+    }
+  }
+  let active_session: List<String> = []
+  if session_roles.len() == 0 {
+    let active_session = eff
+  } else {
+    let si = 0
+    while si < session_roles.len() {
+      let sr = session_roles[si]
+      if str_in_list(eff, sr) {
+        let active_session = push(active_session, sr)
+      }
+      let si = si + 1
+    }
+    let active_session = expand_role_ancestors(pol, active_session)
+  }
+  let dyn_viols = check_sod_list(pol.sod_rules, active_session, true)
+  if dyn_viols.len() > 0 {
+    return DecisionTrace {
+      allowed: false,
+      reason: "dynamic_sod_violation",
+      effective_roles: active_session,
+      matched_perm: "",
+      sod_violations: dyn_viols,
+      checked_at_ms: now_ms,
+    }
+  }
+  let target_perm = perm_key(resource, action)
+  let wild_perm = perm_key(resource, "*")
+  let found_reason = ""
+  let found_perm = ""
+  let ri = 0
+  while ri < active_session.len() && found_reason == "" {
+    let rname = active_session[ri]
+    let dperms = match map_get(pol.roles, rname) {
+      Option::Some(rdef) => rdef.direct_perms,
+      Option::None => [],
+    }
+    if str_in_list(dperms, target_perm) {
+      let found_reason = "permitted_by_role:" + rname
+      let found_perm = target_perm
+    } else {
+      if str_in_list(dperms, wild_perm) {
+        let found_reason = "permitted_by_wildcard:" + rname
+        let found_perm = wild_perm
+      }
+    }
+    let ri = ri + 1
+  }
+  if found_reason != "" {
+    return DecisionTrace {
+      allowed: true,
+      reason: found_reason,
+      effective_roles: active_session,
+      matched_perm: found_perm,
+      sod_violations: [],
+      checked_at_ms: now_ms,
+    }
+  }
+  return DecisionTrace {
+    allowed: false,
+    reason: "missing_permission",
+    effective_roles: active_session,
+    matched_perm: "",
+    sod_violations: [],
+    checked_at_ms: now_ms,
+  }
+}
+
+// ── Policy Diff ───────────────────────────────────────────────────────────
+
+fn perms_equal(a: List<String>, b: List<String>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  let i = 0
+  while i < a.len() {
+    if !str_in_list(b, a[i]) {
+      return false
+    }
+    let i = i + 1
+  }
+  return true
+}
+
+pub fn diff_policies(old_pol: RbacPolicy, new_pol: RbacPolicy) : PolicyDiff {
+  let added: List<String> = []
+  let removed: List<String> = []
+  let modified: List<String> = []
+
+  let i = 0
+  while i < new_pol.role_ids.len() {
+    let rid = new_pol.role_ids[i]
+    if !map_get(old_pol.roles, rid).is_some() {
+      let added = push(added, rid)
+    } else {
+      if map_get(new_pol.roles, rid).is_some() {
+        let old_r = match map_get(old_pol.roles, rid) {
+          Option::Some(r) => r,
+          Option::None => RoleDef { role_id: "", direct_perms: [], parent_roles: [] },
+        }
+        let new_r = match map_get(new_pol.roles, rid) {
+          Option::Some(r) => r,
+          Option::None => RoleDef { role_id: "", direct_perms: [], parent_roles: [] },
+        }
+        if !perms_equal(old_r.direct_perms, new_r.direct_perms) || !perms_equal(old_r.parent_roles, new_r.parent_roles) {
+          let modified = push(modified, rid)
+        }
+      }
+    }
+    let i = i + 1
+  }
+
+  let j = 0
+  while j < old_pol.role_ids.len() {
+    let rid = old_pol.role_ids[j]
+    if !map_get(new_pol.roles, rid).is_some() {
+      let removed = push(removed, rid)
+    }
+    let j = j + 1
+  }
+
+  let g_diff = new_pol.grants.len() - old_pol.grants.len()
+  let ag = 0
+  let rg = 0
+  if g_diff > 0 {
+    let ag = g_diff
+  } else {
+    let rg = 0 - g_diff
+  }
+  return PolicyDiff {
+    added_roles: added,
+    removed_roles: removed,
+    modified_roles: modified,
+    added_grants: ag,
+    removed_grants: rg,
+  }
+}

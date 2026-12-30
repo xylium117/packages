@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/message-broker"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Partitioned commit-log message broker with consumer groups, rebalancing, exactly-once transactions, retention, and key compaction."
+license = "MIT OR Apache-2.0"
+keywords = ["message-broker", "kafka", "commit-log", "transactions", "consumer-groups", "compaction", "weave"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/compacted-log" = { version = "1.0.0", path = "../compacted-log" }
+"@veyll/two-phase-commit" = { version = "1.0.0", path = "../two-phase-commit" }
+"@veyll/outbox-laws" = { version = "1.0.0", path = "../outbox-laws" }
+
+[constraints]
+MonotonicPartitionOffsets = "forall t: HighWatermark(t) >= 0 && NextAppendOffset(t) >= HighWatermark(t)"
+ConsumerLagNonNegative = "forall t: CommittedConsumerOffset(t) <= HighWatermark(t)"
+NoDuplicateTxCommit = "forall t: DuplicateTxCommits(t) == 0"
+BoundedRetentionBytes = "forall t: BrokerTotalBytes(t) >= 0"
+SinglePartitionOwner = "forall t: MultiOwnerPartitions(t) == 0"

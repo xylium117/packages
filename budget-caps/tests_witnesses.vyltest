@@ -1,0 +1,72 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/budget-caps`.
+
+use std::decimal
+use std::graph
+use std::collections
+use src::lib
+
+branch encumber_and_spend(enc: Int, spend: Int) {
+  commit ~> Encumbered(t + 1) = Encumbered(t) + enc
+  commit ~> ActualSpend(t + 1) = ActualSpend(t) + spend
+  revert ~> Encumbered(t + 1) = Encumbered(t)
+  revert ~> ActualSpend(t + 1) = ActualSpend(t)
+}
+
+test witness_temporal_budget_spend {
+  encumber_and_spend(1000, 1500)
+  assert Encumbered(1) + ActualSpend(1) <= EffectiveCap(1)
+  assert Encumbered(1) == 3000 && ActualSpend(1) == 4500
+}
+
+test witness_hierarchy_rollover_override_and_burn {
+  let org = BudgetNode {
+    node_id: "org",
+    base_budget: decimal_cents(1000000),
+    rollover: decimal_cents(50000),
+    emergency_override: decimal_zero(),
+    encumbered: decimal_cents(100000),
+    actual_spend: decimal_cents(200000),
+  }
+  let eng = BudgetNode {
+    node_id: "eng",
+    base_budget: decimal_cents(600000),
+    rollover: decimal_zero(),
+    emergency_override: decimal_zero(),
+    encumbered: decimal_cents(50000),
+    actual_spend: decimal_cents(150000),
+  }
+  let ops = BudgetNode {
+    node_id: "ops",
+    base_budget: decimal_cents(400000),
+    rollover: decimal_zero(),
+    emergency_override: decimal_zero(),
+    encumbered: decimal_cents(50000),
+    actual_spend: decimal_cents(50000),
+  }
+  let g = graph_add_edge(graph_add_edge(graph_new(), "org", "eng"), "org", "ops")
+  assert budget_tree_valid([org, eng, ops], g)
+
+  assert rollover_amount_valid(
+    RolloverPolicy::CappedRollover,
+    decimal_cents(100000),
+    1000,
+    decimal_cents(800000),
+    decimal_cents(80000),
+  )
+  assert rollover_amount_valid(
+    RolloverPolicy::UseItOrLoseIt,
+    decimal_cents(100000),
+    0,
+    decimal_cents(800000),
+    decimal_zero(),
+  )
+
+  let ovr = OverrideRequest {
+    node_id: "eng",
+    override_amount: decimal_cents(50000),
+    required_quorum: 2,
+  }
+  assert emergency_override_valid(ovr, [10, 20])
+  assert burn_rate_alert_triggered(decimal_cents(85000), decimal_cents(100000), 8000)
+  assert !burn_rate_alert_triggered(decimal_cents(75000), decimal_cents(100000), 8000)
+}

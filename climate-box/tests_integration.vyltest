@@ -1,0 +1,23 @@
+use src::lib
+
+test integration_zero_emissions_equilibrium {
+  let p = default_climate_params()
+  let st0 = initial_climate_state(p)
+  let rep = run_climate_trajectory(st0, p, 0.0, 0.5, 20)
+  assert rep.cstate.year == 10.0
+  assert rep.energy_drift_rel < 0.00001
+  assert rep.cstate.t_surface_k > 286.0
+  assert rep.cstate.t_surface_k < 289.0
+  assert rep.cstate.c_atm_gtc + rep.cstate.c_ocean_up_gtc + rep.cstate.c_ocean_deep_gtc > 38589.0
+
+  record_climate_step(10, 287500, 277000, 0, 3500)
+  assert TempSurfaceMilliK(1) >= 150000
+  assert TempDeepMilliK(1) >= 200000
+}
+
+test integration_2x_co2_forcing_magnitude {
+  let p = default_climate_params()
+  let f2x = co2_radiative_forcing(560.0, p)
+  assert f2x > 3.6
+  assert f2x < 3.8
+}

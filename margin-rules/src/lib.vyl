@@ -1,0 +1,235 @@
+/// `@veyll/margin-rules` — Formal Portfolio Margin, SPAN & Liquidation Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`
+/// and `std::temporal`.
+
+use std::decimal
+use std::temporal
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum MarginTier {
+  RetailStandard,
+  PortfolioMargin,
+  InstitutionalClearing,
+}
+
+pub struct SpanScenario {
+  scenario_id: Int,
+  price_move_bps: Int,
+  vol_shift_bps: Int,
+  projected_loss: Decimal,
+}
+
+pub struct MarginAccount {
+  tier: MarginTier,
+  equity: Decimal,
+  initial_margin: Decimal,
+  maintenance_margin: Decimal,
+  gross_notional: Decimal,
+  concentration_addon: Decimal,
+}
+
+pub struct CrossMarginPair {
+  leg_a_margin: Decimal,
+  leg_b_margin: Decimal,
+  correlation_bps: Int,
+  claimed_offset: Decimal,
+  max_offset_bps: Int,
+}
+
+pub struct LiquidationStep {
+  tick: Int,
+  liquidated_notional: Decimal,
+  max_step_notional: Decimal,
+  equity_before: Decimal,
+  equity_after: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state AccountEquity(t) : Int = 100000
+state MaintenanceMargin(t) : Int = 60000
+state InitialMargin(t) : Int = 80000
+state NewTradeMarginRequired(t) : Int = 0
+state AvailableExcessMargin(t) : Int = 20000
+state CrossMarginOffset(t) : Int = 5000
+state MaxOffsetCap(t) : Int = 15000
+state SpanWorstCaseLoss(t) : Int = 55000
+state MarginCallAgeTicks(t) : Int = 0
+state MaxCallGraceTicks(t) : Int = 3
+state LiquidatedNotional(t) : Int = 0
+state MaxLiquidationPerTick(t) : Int = 25000
+state PostLiquidationEquity(t) : Int = 100000
+state GrossNotional(t) : Int = 400000
+state MaxLeverageFactor(t) : Int = 10
+state TotalMarginRequired(t) : Int = 85000
+state BaseMargin(t) : Int = 80000
+state ConcentrationAddOn(t) : Int = 5000
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Account equity must remain at or above maintenance margin.
+constraint EquityAboveMaintenance {
+  forall t: AccountEquity(t) >= MaintenanceMargin(t)
+}
+
+/// Opening a new position requires initial margin <= available excess margin.
+constraint InitialMarginOnOpen {
+  forall t: NewTradeMarginRequired(t) <= AvailableExcessMargin(t)
+}
+
+/// Maintenance margin requirement cannot exceed initial margin requirement.
+constraint MaintenanceBelowInitial {
+  forall t: MaintenanceMargin(t) <= InitialMargin(t)
+}
+
+/// Cross-margin correlation offset cannot exceed the risk-engine cap.
+constraint CrossMarginOffsetBounded {
+  forall t: CrossMarginOffset(t) <= MaxOffsetCap(t)
+}
+
+/// Account equity must cover the worst-case SPAN scenario matrix loss.
+constraint SpanWorstLossCovered {
+  forall t: AccountEquity(t) >= SpanWorstCaseLoss(t)
+}
+
+/// Intraday margin calls must be cured or liquidated within the grace window.
+constraint IntradayCallDeadlineRespected {
+  forall t: MarginCallAgeTicks(t) <= MaxCallGraceTicks(t)
+}
+
+/// Single-tick liquidation notional is bounded to prevent market-impact cascades.
+constraint LiquidationStepBounded {
+  forall t: LiquidatedNotional(t) <= MaxLiquidationPerTick(t)
+}
+
+/// Account equity after liquidation must remain non-negative (no negative-equitysocialization).
+constraint PostLiquidationSolvent {
+  forall t: PostLiquidationEquity(t) >= 0
+}
+
+/// Gross notional exposure cannot exceed equity * max leverage factor.
+constraint LeverageCeilingRespected {
+  forall t: GrossNotional(t) <= AccountEquity(t) * MaxLeverageFactor(t)
+}
+
+/// Total margin includes base margin plus any concentration add-on.
+constraint ConcentrationAddOnCovered {
+  forall t: TotalMarginRequired(t) >= BaseMargin(t) + ConcentrationAddOn(t)
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+/// Maximum allowed leverage multiplier by margin tier.
+pub fn max_leverage_for_tier(tier: MarginTier) : Int {
+  return match tier {
+    MarginTier::RetailStandard => 4,
+    MarginTier::PortfolioMargin => 10,
+    MarginTier::InstitutionalClearing => 20,
+  }
+}
+
+/// Verify initial/maintenance hierarchy, equity coverage, concentration add-on, and leverage ceiling.
+pub fn margin_account_valid(acct: MarginAccount) : Bool {
+  if dec_is_negative(acct.equity) || dec_is_negative(acct.initial_margin) || dec_is_negative(acct.maintenance_margin) {
+    return false
+  }
+  if dec_is_negative(acct.gross_notional) || dec_is_negative(acct.concentration_addon) {
+    return false
+  }
+  if dec_gt(acct.maintenance_margin, acct.initial_margin) {
+    return false
+  }
+  let total_maint = dec_add(acct.maintenance_margin, acct.concentration_addon)
+  if dec_lt(acct.equity, total_maint) {
+    return false
+  }
+  let max_lev = decimal_from_int(max_leverage_for_tier(acct.tier))
+  let max_notional = dec_mul(acct.equity, max_lev)
+  return dec_le(acct.gross_notional, max_notional)
+}
+
+/// Compute worst-case (maximum) projected loss across a SPAN scenario matrix.
+pub fn span_worst_loss(scenarios: List<SpanScenario>) : Option<Decimal> {
+  let n = scenarios.len()
+  if n == 0 {
+    return Option::None
+  }
+  let worst = scenarios[0].projected_loss
+  for i in 1..n {
+    if dec_gt(scenarios[i].projected_loss, worst) {
+      let worst = scenarios[i].projected_loss
+    }
+  }
+  return Option::Some(worst)
+}
+
+/// Verify account equity covers the worst-case SPAN scenario loss.
+pub fn span_matrix_covered(equity: Decimal, scenarios: List<SpanScenario>) : Bool {
+  if dec_is_negative(equity) {
+    return false
+  }
+  return match span_worst_loss(scenarios) {
+    Option::Some(worst) => dec_ge(equity, worst),
+    Option::None => false,
+  }
+}
+
+/// Verify cross-margin offset is non-negative, bounded by `max_offset_bps` of the smaller leg,
+/// and only granted when correlation >= 7000 bps (0.70).
+pub fn cross_margin_offset_valid(pair: CrossMarginPair) : Bool {
+  if dec_is_negative(pair.leg_a_margin) || dec_is_negative(pair.leg_b_margin) || dec_is_negative(pair.claimed_offset) {
+    return false
+  }
+  if pair.max_offset_bps < 0 || pair.max_offset_bps > 10000 {
+    return false
+  }
+  if pair.correlation_bps < 7000 {
+    return dec_is_zero(pair.claimed_offset)
+  }
+  let smaller = dec_min(pair.leg_a_margin, pair.leg_b_margin)
+  return match dec_percent_bps(smaller, pair.max_offset_bps, RoundingMode::Floor) {
+    Option::Some(cap) => dec_le(pair.claimed_offset, cap),
+    Option::None => false,
+  }
+}
+
+/// Verify intraday margin call is resolved within `max_grace_ticks` with zero remaining shortfall.
+pub fn intraday_call_valid(
+call_tick: Int,
+resolved_tick: Int,
+max_grace_ticks: Int,
+remaining_shortfall: Decimal
+) : Bool {
+  if call_tick < 0 || resolved_tick < call_tick || max_grace_ticks < 0 {
+    return false
+  }
+  if resolved_tick - call_tick > max_grace_ticks {
+    return false
+  }
+  return dec_le(remaining_shortfall, decimal_zero())
+}
+
+/// Verify a liquidation cascade step-by-step: bounded per-tick notional, non-negative post-equity,
+/// and bounded equity trajectory via `std::temporal::bounded_delta`.
+pub fn liquidation_cascade_valid(
+steps: List<LiquidationStep>,
+equity_trace: List<Int>,
+max_equity_step: Int
+) : Bool {
+  let n = steps.len()
+  if n == 0 || max_equity_step < 0 {
+    return false
+  }
+  for i in 0..n {
+    let s = steps[i]
+    if dec_is_negative(s.liquidated_notional) || dec_gt(s.liquidated_notional, s.max_step_notional) {
+      return false
+    }
+    if dec_is_negative(s.equity_after) {
+      return false
+    }
+  }
+  return bounded_delta(equity_trace, max_equity_step)
+}

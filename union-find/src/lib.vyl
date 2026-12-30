@@ -1,0 +1,403 @@
+use std::collections
+
+state DsuUnions(t) : Int = 0
+state DsuRollbacks(t) : Int = 0
+state ComponentCount(t) : Int = 0
+
+constraint NonNegativeUnions {
+  forall t: DsuUnions(t) >= 0
+}
+
+constraint NonNegativeRollbacks {
+  forall t: DsuRollbacks(t) >= 0
+}
+
+constraint NonNegativeComponents {
+  forall t: ComponentCount(t) >= 0
+}
+
+branch dsu_union_branch(merged: Int) {
+  commit ~> DsuUnions(t + 1) = DsuUnions(t) + merged
+  commit ~> ComponentCount(t + 1) = if ComponentCount(t) >= merged { ComponentCount(t) - merged } else { 0 }
+  revert ~> DsuUnions(t + 1) = DsuUnions(t)
+  revert ~> DsuRollbacks(t + 1) = DsuRollbacks(t) + 1
+  revert ~> ComponentCount(t + 1) = ComponentCount(t) + merged
+}
+
+struct UndoEntry {
+  child: Int,
+  root: Int,
+  prev_root_size: Int,
+  merged: Bool,
+}
+
+pub struct RollbackDSU {
+  n: Int,
+  components: Int,
+  parent: List<Int>,
+  size: List<Int>,
+  history: List<UndoEntry>,
+}
+
+pub struct WeightedDSU {
+  n: Int,
+  components: Int,
+  parent: List<Int>,
+  size: List<Int>,
+  potential: List<Int>,
+}
+
+pub struct WeightedFindResult {
+  root: Int,
+  offset: Int,
+}
+
+pub struct DynConnEvent {
+  u: Int,
+  v: Int,
+  start_time: Int,
+  end_time: Int,
+}
+
+pub struct DynConnQuery {
+  time_idx: Int,
+  u: Int,
+  v: Int,
+}
+
+pub fn dsu_new(n: Int) : RollbackDSU {
+  let parent : List<Int> = []
+  let size : List<Int> = []
+  for i in 0..n {
+    let parent = list_push(parent, i)
+    let size = list_push(size, 1)
+  }
+  return RollbackDSU {
+    n: n,
+    components: n,
+    parent: parent,
+    size: size,
+    history: [],
+  }
+}
+
+pub fn dsu_find(dsu: RollbackDSU, x: Int) : Int {
+  let cur = x
+  while dsu.parent[cur] != cur {
+    let cur = dsu.parent[cur]
+  }
+  return cur
+}
+
+pub fn dsu_connected(dsu: RollbackDSU, u: Int, v: Int) : Bool {
+  if u < 0 || u >= dsu.n || v < 0 || v >= dsu.n {
+    return false
+  }
+  return dsu_find(dsu, u) == dsu_find(dsu, v)
+}
+
+pub fn dsu_component_size(dsu: RollbackDSU, x: Int) : Int {
+  if x < 0 || x >= dsu.n {
+    return 0
+  }
+  let r = dsu_find(dsu, x)
+  return dsu.size[r]
+}
+
+pub fn dsu_snapshot(dsu: RollbackDSU) : Int {
+  return dsu.history.len()
+}
+
+pub fn dsu_union(dsu: RollbackDSU, u: Int, v: Int) : (Bool, RollbackDSU) {
+  if u < 0 || u >= dsu.n || v < 0 || v >= dsu.n {
+    return (false, dsu)
+  }
+  let ru = dsu_find(dsu, u)
+  let rv = dsu_find(dsu, v)
+  if ru == rv {
+    let entry = UndoEntry { child: ru, root: ru, prev_root_size: dsu.size[ru], merged: false }
+    let next_dsu = RollbackDSU {
+      n: dsu.n,
+      components: dsu.components,
+      parent: dsu.parent,
+      size: dsu.size,
+      history: list_push(dsu.history, entry),
+    }
+    return (false, next_dsu)
+  }
+  if dsu.size[ru] < dsu.size[rv] {
+    let tmp = ru
+    let ru = rv
+    let rv = tmp
+  }
+  let entry = UndoEntry { child: rv, root: ru, prev_root_size: dsu.size[ru], merged: true }
+  let next_parent = list_set(dsu.parent, rv, ru)
+  let next_size = list_set(dsu.size, ru, dsu.size[ru] + dsu.size[rv])
+  let next_dsu = RollbackDSU {
+    n: dsu.n,
+    components: dsu.components - 1,
+    parent: next_parent,
+    size: next_size,
+    history: list_push(dsu.history, entry),
+  }
+  return (true, next_dsu)
+}
+
+pub fn dsu_rollback_to(dsu_in: RollbackDSU, snap: Int) : RollbackDSU {
+  let target = if snap < 0 { 0 } else { snap }
+  let dsu = dsu_in
+  while dsu.history.len() > target {
+    let last_idx = dsu.history.len() - 1
+    let entry = dsu.history[last_idx]
+    let next_hist = list_slice(dsu.history, 0, last_idx)
+    if entry.merged {
+      let next_parent = list_set(dsu.parent, entry.child, entry.child)
+      let next_size = list_set(dsu.size, entry.root, entry.prev_root_size)
+      let dsu = RollbackDSU {
+        n: dsu.n,
+        components: dsu.components + 1,
+        parent: next_parent,
+        size: next_size,
+        history: next_hist,
+      }
+    } else {
+      let dsu = RollbackDSU {
+        n: dsu.n,
+        components: dsu.components,
+        parent: dsu.parent,
+        size: dsu.size,
+        history: next_hist,
+      }
+    }
+  }
+  return dsu
+}
+
+pub fn wdsu_new(n: Int) : WeightedDSU {
+  let parent : List<Int> = []
+  let size : List<Int> = []
+  let potential : List<Int> = []
+  for i in 0..n {
+    let parent = list_push(parent, i)
+    let size = list_push(size, 1)
+    let potential = list_push(potential, 0)
+  }
+  return WeightedDSU {
+    n: n,
+    components: n,
+    parent: parent,
+    size: size,
+    potential: potential,
+  }
+}
+
+pub fn wdsu_find(wdsu: WeightedDSU, x: Int) : (WeightedFindResult, WeightedDSU) {
+  let cur = x
+  let acc = 0
+  while wdsu.parent[cur] != cur {
+    let acc = acc + wdsu.potential[cur]
+    let cur = wdsu.parent[cur]
+  }
+  let root = cur
+  let node = x
+  let rem = acc
+  let parent = wdsu.parent
+  let potential = wdsu.potential
+  while parent[node] != root {
+    let p = parent[node]
+    let orig_pot = potential[node]
+    let potential = list_set(potential, node, rem)
+    let parent = list_set(parent, node, root)
+    let rem = rem - orig_pot
+    let node = p
+  }
+  let next_w = WeightedDSU {
+    n: wdsu.n,
+    components: wdsu.components,
+    parent: parent,
+    size: wdsu.size,
+    potential: potential,
+  }
+  return (WeightedFindResult { root: root, offset: acc }, next_w)
+}
+
+// Enforces val[u] - val[v] == diff.
+// Returns (1, wdsu) if merged, (0, wdsu) if consistent, (-1, wdsu) if contradiction.
+pub fn wdsu_union_diff(wdsu_in: WeightedDSU, u: Int, v: Int, diff: Int) : (Int, WeightedDSU) {
+  if u < 0 || u >= wdsu_in.n || v < 0 || v >= wdsu_in.n {
+    return (-1, wdsu_in)
+  }
+  let r1 = wdsu_find(wdsu_in, u)
+  let fu = r1[0]
+  let w1 = r1[1]
+  let r2 = wdsu_find(w1, v)
+  let fv = r2[0]
+  let w2 = r2[1]
+  if fu.root == fv.root {
+    if fu.offset - fv.offset == diff {
+      return (0, w2)
+    }
+    return (-1, w2)
+  }
+  let parent = w2.parent
+  let potential = w2.potential
+  let size = w2.size
+  if size[fu.root] >= size[fv.root] {
+    let parent = list_set(parent, fv.root, fu.root)
+    let potential = list_set(potential, fv.root, fu.offset - fv.offset - diff)
+    let size = list_set(size, fu.root, size[fu.root] + size[fv.root])
+  } else {
+    let parent = list_set(parent, fu.root, fv.root)
+    let potential = list_set(potential, fu.root, fv.offset - fu.offset + diff)
+    let size = list_set(size, fv.root, size[fv.root] + size[fu.root])
+  }
+  let next_w = WeightedDSU {
+    n: w2.n,
+    components: w2.components - 1,
+    parent: parent,
+    size: size,
+    potential: potential,
+  }
+  return (1, next_w)
+}
+
+pub fn wdsu_diff(wdsu: WeightedDSU, u: Int, v: Int) : (WeightedFindResult, WeightedDSU) {
+  if u < 0 || u >= wdsu.n || v < 0 || v >= wdsu.n {
+    return (WeightedFindResult { root: -1, offset: 0 }, wdsu)
+  }
+  let r1 = wdsu_find(wdsu, u)
+  let fu = r1[0]
+  let w1 = r1[1]
+  let r2 = wdsu_find(w1, v)
+  let fv = r2[0]
+  let w2 = r2[1]
+  if fu.root != fv.root {
+    return (WeightedFindResult { root: -1, offset: 0 }, w2)
+  }
+  return (WeightedFindResult { root: fu.root, offset: fu.offset - fv.offset }, w2)
+}
+
+fn seg_add_interval(
+tree_u: List<List<Int>>,
+tree_v: List<List<Int>>,
+node: Int,
+l: Int,
+r: Int,
+ql: Int,
+qr: Int,
+u: Int,
+v: Int
+) : (List<List<Int>>, List<List<Int>>) {
+  if ql >= r || qr <= l {
+    return (tree_u, tree_v)
+  }
+  if ql <= l && r <= qr {
+    let tu = list_set(tree_u, node, list_push(tree_u[node], u))
+    let tv = list_set(tree_v, node, list_push(tree_v[node], v))
+    return (tu, tv)
+  }
+  let mid = l + (r - l) / 2
+  let left_res = seg_add_interval(tree_u, tree_v, 2 * node, l, mid, ql, qr, u, v)
+  return seg_add_interval(left_res[0], left_res[1], 2 * node + 1, mid, r, ql, qr, u, v)
+}
+
+fn seg_dfs_solve(
+dsu_in: RollbackDSU,
+tree_u: List<List<Int>>,
+tree_v: List<List<Int>>,
+query_u: List<Int>,
+query_v: List<Int>,
+has_query: List<Bool>,
+answers_in: List<Bool>,
+node: Int,
+l: Int,
+r: Int
+) : (RollbackDSU, List<Bool>) {
+  let snap = dsu_snapshot(dsu_in)
+  let eu = tree_u[node]
+  let ev = tree_v[node]
+  let dsu = dsu_in
+  for i in 0..eu.len() {
+    let ures = dsu_union(dsu, eu[i], ev[i])
+    let dsu = ures[1]
+  }
+  let answers = answers_in
+  if r - l == 1 {
+    if has_query[l] {
+      let answers = list_set(answers, l, dsu_connected(dsu, query_u[l], query_v[l]))
+    }
+  } else {
+    let mid = l + (r - l) / 2
+    let left_res = seg_dfs_solve(dsu, tree_u, tree_v, query_u, query_v, has_query, answers, 2 * node, l, mid)
+    let right_res = seg_dfs_solve(left_res[0], tree_u, tree_v, query_u, query_v, has_query, left_res[1], 2 * node + 1, mid, r)
+    let dsu = right_res[0]
+    let answers = right_res[1]
+  }
+  let dsu = dsu_rollback_to(dsu, snap)
+  return (dsu, answers)
+}
+
+pub fn dynamic_connectivity_solve(
+n: Int,
+timeline_len: Int,
+events: List<DynConnEvent>,
+queries: List<DynConnQuery>
+) : List<Bool> {
+  if timeline_len <= 0 || n <= 0 {
+    return []
+  }
+  let tree_size = 4 * timeline_len + 4
+  let tree_u : List<List<Int>> = []
+  let tree_v : List<List<Int>> = []
+  for _i in 0..tree_size {
+    let ru : List<Int> = []
+    let rv : List<Int> = []
+    let tree_u = list_push(tree_u, ru)
+    let tree_v = list_push(tree_v, rv)
+  }
+
+  for i in 0..events.len() {
+    let ev = events[i]
+    let ql = clamp_int(ev.start_time, 0, timeline_len)
+    let qr = clamp_int(ev.end_time, 0, timeline_len)
+    if ql < qr {
+      let added = seg_add_interval(tree_u, tree_v, 1, 0, timeline_len, ql, qr, ev.u, ev.v)
+      let tree_u = added[0]
+      let tree_v = added[1]
+    }
+  }
+
+  let query_u : List<Int> = []
+  let query_v : List<Int> = []
+  let has_query : List<Bool> = []
+  let answers : List<Bool> = []
+  for _t in 0..timeline_len {
+    let query_u = list_push(query_u, 0)
+    let query_v = list_push(query_v, 0)
+    let has_query = list_push(has_query, false)
+    let answers = list_push(answers, false)
+  }
+  for i in 0..queries.len() {
+    let q = queries[i]
+    if q.time_idx >= 0 && q.time_idx < timeline_len {
+      let query_u = list_set(query_u, q.time_idx, q.u)
+      let query_v = list_set(query_v, q.time_idx, q.v)
+      let has_query = list_set(has_query, q.time_idx, true)
+    }
+  }
+
+  let dsu = dsu_new(n)
+  let solved = seg_dfs_solve(dsu, tree_u, tree_v, query_u, query_v, has_query, answers, 1, 0, timeline_len)
+  let final_ans = solved[1]
+
+  let out : List<Bool> = []
+  for i in 0..queries.len() {
+    let q = queries[i]
+    if q.time_idx >= 0 && q.time_idx < timeline_len {
+      let out = list_push(out, final_ans[q.time_idx])
+    } else {
+      let out = list_push(out, false)
+    }
+  }
+  return out
+}

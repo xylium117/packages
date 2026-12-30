@@ -1,0 +1,387 @@
+/// `@veyll/event-store` — Production CQRS Event Store (Weave).
+///
+/// Implements optimistic concurrency stream appends, schema upcasters,
+/// aggregate snapshots, deterministic projection cursors, and GDPR
+/// crypto-shredding of subject-bound payloads.
+
+use std::collections
+use std::io
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state GlobalSequence(t) : Int = 0
+state SnapshotCount(t) : Int = 0
+state ShreddedKeys(t) : Int = 0
+state ProjectionOffset(t) : Int = 0
+
+constraint NonNegativeGlobalSeq {
+  forall t: GlobalSequence(t) >= 0
+}
+
+constraint NonNegativeSnapshots {
+  forall t: SnapshotCount(t) >= 0
+}
+
+constraint NonNegativeShreddedKeys {
+  forall t: ShreddedKeys(t) >= 0
+}
+
+constraint NonNegativeProjOffset {
+  forall t: ProjectionOffset(t) >= 0
+}
+
+branch append_event_op(n: Int) {
+  commit ~> GlobalSequence(t + 1) = GlobalSequence(t) + max(0, n)
+  revert ~> GlobalSequence(t + 1) = GlobalSequence(t)
+}
+
+branch save_snapshot_op() {
+  commit ~> SnapshotCount(t + 1) = SnapshotCount(t) + 1
+  revert ~> SnapshotCount(t + 1) = SnapshotCount(t)
+}
+
+branch shred_subject_op() {
+  commit ~> ShreddedKeys(t + 1) = ShreddedKeys(t) + 1
+  revert ~> ShreddedKeys(t + 1) = ShreddedKeys(t)
+}
+
+branch advance_projection_op(next_off: Int) {
+  commit ~> ProjectionOffset(t + 1) = max(ProjectionOffset(t), next_off)
+  revert ~> ProjectionOffset(t + 1) = ProjectionOffset(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum EventStoreError {
+  ConcurrencyConflict,
+  InvalidExpectedVersion,
+  SubjectAlreadyShredded,
+  SubjectNotFound,
+  InvalidUpcastTarget,
+}
+
+pub struct StoredEvent {
+  global_seq: Int,
+  stream_id: String,
+  stream_ver: Int,
+  event_type: String,
+  schema_ver: Int,
+  payload: String,
+  subject_id: String,
+  shredded: Bool,
+}
+
+pub struct StreamSnapshot {
+  stream_id: String,
+  version: Int,
+  snapshot_payload: String,
+}
+
+pub struct SubjectKey {
+  subject_id: String,
+  active: Bool,
+  key_tag: String,
+}
+
+pub struct ProjectionCursor {
+  name: String,
+  last_seq: Int,
+  processed_count: Int,
+}
+
+pub struct EventStore {
+  events: List<StoredEvent>,
+  snapshots: List<StreamSnapshot>,
+  keys: List<SubjectKey>,
+  cursors: List<ProjectionCursor>,
+  global_seq: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn stream_current_version(events: List<StoredEvent>, stream_id: String) : Int {
+  let ver = 0
+  let n = events.len()
+  for i in 0..n {
+    if events[i].stream_id == stream_id {
+      if events[i].stream_ver > ver {
+        let ver = events[i].stream_ver
+      }
+    }
+  }
+  return ver
+}
+
+fn find_subject_idx(keys: List<SubjectKey>, subject_id: String) : Int {
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i].subject_id == subject_id {
+      return i
+    }
+  }
+  return -1
+}
+
+fn find_cursor_idx(cursors: List<ProjectionCursor>, name: String) : Int {
+  let n = cursors.len()
+  for i in 0..n {
+    if cursors[i].name == name {
+      return i
+    }
+  }
+  return -1
+}
+
+// ── Core Event Store Operations ────────────────────────────────────────────
+
+/// Create an empty CQRS event store.
+pub fn es_new() : EventStore {
+  return EventStore {
+    events: [],
+    snapshots: [],
+    keys: [],
+    cursors: [],
+    global_seq: 0,
+  }
+}
+
+/// Append an event to `stream_id` with optimistic concurrency check against `expected_ver`.
+pub fn es_append(
+store: EventStore,
+stream_id: String,
+expected_ver: Int,
+event_type: String,
+schema_ver: Int,
+payload: String,
+subject_id: String
+) : Result<(EventStore, Int), EventStoreError> {
+  if expected_ver < 0 {
+    return Result::Err(EventStoreError::InvalidExpectedVersion)
+  }
+  let cur_ver = stream_current_version(store.events, stream_id)
+  if cur_ver != expected_ver {
+    return Result::Err(EventStoreError::ConcurrencyConflict)
+  }
+
+  let next_keys = store.keys
+  let k_idx = find_subject_idx(next_keys, subject_id)
+  if k_idx >= 0 {
+    if !next_keys[k_idx].active {
+      return Result::Err(EventStoreError::SubjectAlreadyShredded)
+    }
+  } else {
+    let sk = SubjectKey {
+      subject_id: subject_id,
+      active: true,
+      key_tag: "dek:" + subject_id,
+    }
+    let next_keys = push(next_keys, sk)
+  }
+
+  let next_seq = store.global_seq + 1
+  let next_ver = cur_ver + 1
+  let ev = StoredEvent {
+    global_seq: next_seq,
+    stream_id: stream_id,
+    stream_ver: next_ver,
+    event_type: event_type,
+    schema_ver: max(1, schema_ver),
+    payload: payload,
+    subject_id: subject_id,
+    shredded: false,
+  }
+  let next_store = EventStore {
+    events: push(store.events, ev),
+    snapshots: store.snapshots,
+    keys: next_keys,
+    cursors: store.cursors,
+    global_seq: next_seq,
+  }
+  return Result::Ok((next_store, next_seq))
+}
+
+/// Upcast an event to `target_schema_ver`, preserving shredded redaction.
+pub fn es_upcast_event(ev: StoredEvent, target_schema_ver: Int) : Result<StoredEvent, EventStoreError> {
+  if target_schema_ver < ev.schema_ver {
+    return Result::Err(EventStoreError::InvalidUpcastTarget)
+  }
+  if target_schema_ver == ev.schema_ver {
+    return Result::Ok(ev)
+  }
+  let next_payload = if ev.shredded {
+    "[SHREDDED]"
+  } else {
+    ev.payload + "|v" + fmt_int(target_schema_ver)
+  }
+  return Result::Ok(StoredEvent {
+    global_seq: ev.global_seq,
+    stream_id: ev.stream_id,
+    stream_ver: ev.stream_ver,
+    event_type: ev.event_type,
+    schema_ver: target_schema_ver,
+    payload: next_payload,
+    subject_id: ev.subject_id,
+    shredded: ev.shredded,
+  })
+}
+
+/// Save a materialized aggregate snapshot for `stream_id` at `version`.
+pub fn es_save_snapshot(
+store: EventStore,
+stream_id: String,
+version: Int,
+snapshot_payload: String
+) : EventStore {
+  let snap = StreamSnapshot {
+    stream_id: stream_id,
+    version: max(0, version),
+    snapshot_payload: snapshot_payload,
+  }
+  return EventStore {
+    events: store.events,
+    snapshots: push(store.snapshots, snap),
+    keys: store.keys,
+    cursors: store.cursors,
+    global_seq: store.global_seq,
+  }
+}
+
+/// Read events for `stream_id` starting at `from_ver` (inclusive), redacting shredded subjects.
+pub fn es_read_stream(store: EventStore, stream_id: String, from_ver: Int) : List<StoredEvent> {
+  let out : List<StoredEvent> = []
+  let n = store.events.len()
+  for i in 0..n {
+    let ev = store.events[i]
+    if ev.stream_id == stream_id {
+      if ev.stream_ver >= from_ver {
+        let k_idx = find_subject_idx(store.keys, ev.subject_id)
+        let is_shredded = if k_idx >= 0 { !store.keys[k_idx].active } else { ev.shredded }
+        let safe_payload = if is_shredded { "[SHREDDED]" } else { ev.payload }
+        let out = push(out, StoredEvent {
+          global_seq: ev.global_seq,
+          stream_id: ev.stream_id,
+          stream_ver: ev.stream_ver,
+          event_type: ev.event_type,
+          schema_ver: ev.schema_ver,
+          payload: safe_payload,
+          subject_id: ev.subject_id,
+          shredded: is_shredded,
+        })
+      }
+    }
+  }
+  return out
+}
+
+/// Advance a named projection cursor over all unseen events.
+pub fn es_run_projection(store: EventStore, proj_name: String) : (EventStore, Int) {
+  let c_idx = find_cursor_idx(store.cursors, proj_name)
+  let last_seq = if c_idx >= 0 { store.cursors[c_idx].last_seq } else { 0 }
+  let prev_proc = if c_idx >= 0 { store.cursors[c_idx].processed_count } else { 0 }
+  let newly_processed = 0
+  let max_seq = last_seq
+  let n = store.events.len()
+  for i in 0..n {
+    let ev = store.events[i]
+    if ev.global_seq > last_seq {
+      let newly_processed = newly_processed + 1
+      if ev.global_seq > max_seq {
+        let max_seq = ev.global_seq
+      }
+    }
+  }
+  let updated_cursor = ProjectionCursor {
+    name: proj_name,
+    last_seq: max_seq,
+    processed_count: prev_proc + newly_processed,
+  }
+  let next_cursors = if c_idx >= 0 {
+    list_set(store.cursors, c_idx, updated_cursor)
+  } else {
+    push(store.cursors, updated_cursor)
+  }
+  let next_store = EventStore {
+    events: store.events,
+    snapshots: store.snapshots,
+    keys: store.keys,
+    cursors: next_cursors,
+    global_seq: store.global_seq,
+  }
+  return (next_store, newly_processed)
+}
+
+/// GDPR crypto-shredding: destroy the subject's encryption key and redact stored payloads.
+pub fn es_crypto_shred(store: EventStore, subject_id: String) : Result<EventStore, EventStoreError> {
+  let k_idx = find_subject_idx(store.keys, subject_id)
+  if k_idx < 0 {
+    return Result::Err(EventStoreError::SubjectNotFound)
+  }
+  let dead_key = SubjectKey {
+    subject_id: subject_id,
+    active: false,
+    key_tag: "",
+  }
+  let next_keys = list_set(store.keys, k_idx, dead_key)
+  let next_events : List<StoredEvent> = []
+  let n = store.events.len()
+  for i in 0..n {
+    let ev = store.events[i]
+    if ev.subject_id == subject_id {
+      let next_events = push(next_events, StoredEvent {
+        global_seq: ev.global_seq,
+        stream_id: ev.stream_id,
+        stream_ver: ev.stream_ver,
+        event_type: ev.event_type,
+        schema_ver: ev.schema_ver,
+        payload: "[SHREDDED]",
+        subject_id: ev.subject_id,
+        shredded: true,
+      })
+    } else {
+      let next_events = push(next_events, ev)
+    }
+  }
+  return Result::Ok(EventStore {
+    events: next_events,
+    snapshots: store.snapshots,
+    keys: next_keys,
+    cursors: store.cursors,
+    global_seq: store.global_seq,
+  })
+}
+
+/// Verify structural invariants of the event store.
+pub fn es_invariants_hold(store: EventStore) : Bool {
+  if store.global_seq < 0 {
+    return false
+  }
+  let n = store.events.len()
+  for i in 1..n {
+    if store.events[i].global_seq <= store.events[i - 1].global_seq {
+      return false
+    }
+  }
+  return true
+}

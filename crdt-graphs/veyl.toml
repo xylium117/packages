@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/crdt-graphs"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Add/remove-wins DAG & general graph CRDTs with deterministic cycle-breaking, topological ordering preservation, and merge diffs."
+license = "MIT OR Apache-2.0"
+keywords = ["crdt", "graph", "dag", "cycle-breaking", "topological-sort", "add-wins", "remove-wins"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeVertices = "forall t: VertexCount(t) >= 0"
+NonNegativeEdges = "forall t: EdgeCount(t) >= 0"
+DagAcyclic = "forall t: IsAcyclic(t) == 1"
+PositiveGraphEpoch = "forall t: GraphEpoch(t) >= 1"

@@ -1,0 +1,23 @@
+use src::lib
+
+pub fn run_demo() : Int {
+  let st = new_rebac_store(16, 8)
+  let doc_impl: Map<String, List<String>> = map_set(map_new(), "viewer", ["editor", "owner"])
+  let st = define_namespace(st, "doc", doc_impl, ["parent"])
+  let st = define_namespace(st, "folder", doc_impl, [])
+
+  let st = write_tuple(st, "group", "eng", "member", "user", "alice", "")
+  let st = write_tuple(st, "folder", "root", "editor", "group", "eng", "member")
+  let st = write_tuple(st, "doc", "spec", "parent", "folder", "root", "")
+
+  let c1 = check(st, "doc", "spec", "viewer", "user", "alice", st.current_zookie)
+  let st = c1.store
+  if c1.allowed {
+    return st.current_zookie
+  }
+  return 0
+}
+
+test demo_rebac_engine {
+  assert run_demo() == 3
+}

@@ -1,0 +1,47 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/pbft-core`.
+
+use src::lib
+
+test pruned_bft_view_checkpoint_and_slashing_bounds {
+  // Decreasing view violates MonotonicView -> pruned
+  advance_view(2)
+  advance_view(1)
+  assert PbftView(2) == 2
+
+  // Checkpoint beyond commit_seq (0) violates CheckpointWithinSequence -> pruned
+  advance_checkpoint(3)
+  assert PbftCheckpointSeq(3) == 0
+
+  // Slashed count > f (1) violates SlashedNodesBounded -> pruned
+  slash_equivocator(2)
+  assert PbftSlashedCount(4) == 0
+}
+
+test adversarial_insufficient_qc_and_invalid_checkpoint {
+  // Cluster < 4 rejected
+  assert pbft_new(3).is_none()
+
+  let empty = PbftCluster {
+    cluster_size: 4,
+    fault_bound: 1,
+    view: 0,
+    commit_seq: 0,
+    checkpoint_seq: 0,
+    high_qc: Option::None,
+    qcs: [],
+    votes: [],
+    checkpoints: [],
+    slashed_validators: []
+  }
+  let c0 = match pbft_new(4) { Option::Some(c) => c, Option::None => empty }
+  // Only 2 votes (< 2f+1 = 3) cannot form QC
+  let r0 = submit_vote(c0, 0, 0, 1, 999)
+  let r1 = submit_vote(r0[0], 1, 0, 1, 999)
+  assert form_qc(r1[0], 0, 1, 999, Phase::Commit).is_none()
+
+  // Checkpoint beyond commit_seq rejected
+  assert record_checkpoint(r1[0], 1, 888, [0, 1, 2]).is_none()
+
+  // View change to same or lower view rejected
+  assert view_change(r1[0], 0, [0, 1, 2]).is_none()
+}

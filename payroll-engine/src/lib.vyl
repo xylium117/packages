@@ -1,0 +1,346 @@
+/// `@veyll/payroll-engine` — Multi-Jurisdiction Pay-Run Engine (Weave).
+///
+/// Composes `@veyll/payroll-laws`, `@veyll/tax-bounds`, and `@veyll/ledger`
+/// to enforce:
+/// - Multi-jurisdiction progressive tax bracket withholding
+/// - Pre-tax retirement/health deductions and post-tax garnishments
+/// - FICA / social-insurance wage-base caps
+/// - Retro-pay recalculation across prior pay periods
+/// - Deterministic payslip audit and gross-to-net conservation
+
+use std::collections
+
+// ── Temporal State & Reversible Payroll Transitions ────────────────────────
+
+state PayTick(t) : Int = 0
+state TotalGrossCents(t) : Int = 0
+state TotalTaxWithheldCents(t) : Int = 0
+state TotalDeductionsCents(t) : Int = 0
+state TotalNetPaidCents(t) : Int = 0
+state MinWageOk(t) : Int = 1
+
+constraint MonotonicPayTick {
+  forall t: PayTick(t) >= 0
+}
+
+constraint NonNegativeGross {
+  forall t: TotalGrossCents(t) >= 0
+}
+
+constraint NonNegativeTaxWithheld {
+  forall t: TotalTaxWithheldCents(t) >= 0
+}
+
+constraint NonNegativeDeductions {
+  forall t: TotalDeductionsCents(t) >= 0
+}
+
+constraint NonNegativeNetPaid {
+  forall t: TotalNetPaidCents(t) >= 0
+}
+
+constraint PayrollBalanced {
+  forall t: TotalGrossCents(t) == TotalTaxWithheldCents(t) + TotalDeductionsCents(t) + TotalNetPaidCents(t)
+}
+
+constraint MinWageCompliant {
+  forall t: MinWageOk(t) == 1
+}
+
+branch post_payslip(gross: Int, tax: Int, ded: Int, net: Int) {
+  commit ~> PayTick(t + 1) = PayTick(t) + 1
+  commit ~> TotalGrossCents(t + 1) = TotalGrossCents(t) + gross
+  commit ~> TotalTaxWithheldCents(t + 1) = TotalTaxWithheldCents(t) + tax
+  commit ~> TotalDeductionsCents(t + 1) = TotalDeductionsCents(t) + ded
+  commit ~> TotalNetPaidCents(t + 1) = TotalNetPaidCents(t) + net
+  revert ~> PayTick(t + 1) = PayTick(t)
+  revert ~> TotalGrossCents(t + 1) = TotalGrossCents(t)
+  revert ~> TotalTaxWithheldCents(t + 1) = TotalTaxWithheldCents(t)
+  revert ~> TotalDeductionsCents(t + 1) = TotalDeductionsCents(t)
+  revert ~> TotalNetPaidCents(t + 1) = TotalNetPaidCents(t)
+}
+
+branch flag_min_wage_violation() {
+  commit ~> PayTick(t + 1) = PayTick(t) + 1
+  commit ~> MinWageOk(t + 1) = 0
+  revert ~> PayTick(t + 1) = PayTick(t)
+  revert ~> MinWageOk(t + 1) = MinWageOk(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum PayFrequency {
+  Biweekly,
+  SemiMonthly,
+  Monthly,
+}
+
+pub struct TaxBracket {
+  jurisdiction_id: Int,
+  floor_cents: Int,
+  ceil_cents: Int,
+  rate_bps: Int,
+}
+
+pub struct JurisdictionRule {
+  jurisdiction_id: Int,
+  min_hourly_cents: Int,
+  social_rate_bps: Int,
+  social_wage_cap_cents: Int,
+  brackets: List<TaxBracket>,
+}
+
+pub struct Employee {
+  emp_id: Int,
+  jurisdiction_id: Int,
+  hourly_rate_cents: Int,
+  pretax_401k_bps: Int,
+  pretax_health_cents: Int,
+  posttax_garnish_cents: Int,
+  ytd_gross_cents: Int,
+  ytd_tax_cents: Int,
+}
+
+pub struct Payslip {
+  payslip_id: Int,
+  emp_id: Int,
+  period_id: Int,
+  regular_cents: Int,
+  overtime_cents: Int,
+  retro_cents: Int,
+  gross_cents: Int,
+  pretax_deductions_cents: Int,
+  income_tax_cents: Int,
+  social_tax_cents: Int,
+  posttax_deductions_cents: Int,
+  net_cents: Int,
+  audit_passed: Bool,
+}
+
+pub struct PayrollEngine {
+  rules: List<JurisdictionRule>,
+  employees: List<Employee>,
+  payslips: List<Payslip>,
+  next_payslip_id: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn payroll_new() : PayrollEngine {
+  return PayrollEngine {
+    rules: [],
+    employees: [],
+    payslips: [],
+    next_payslip_id: 1,
+  }
+}
+
+fn find_rule(rules: List<JurisdictionRule>, jid: Int) : Option<JurisdictionRule> {
+  let n = len(rules)
+  for i in 0..n {
+    if rules[i].jurisdiction_id == jid {
+      return Option::Some(rules[i])
+    }
+  }
+  return Option::None
+}
+
+fn find_emp_idx(emps: List<Employee>, emp_id: Int) : Int {
+  let n = len(emps)
+  for i in 0..n {
+    if emps[i].emp_id == emp_id {
+      return i
+    }
+  }
+  return -1
+}
+
+pub fn compute_progressive_tax_cents(taxable_cents: Int, brackets: List<TaxBracket>) : Int {
+  if taxable_cents <= 0 {
+    return 0
+  }
+  let total_tax = 0
+  let n = len(brackets)
+  for i in 0..n {
+    let b = brackets[i]
+    if taxable_cents > b.floor_cents {
+      let upper = if taxable_cents < b.ceil_cents { taxable_cents } else { b.ceil_cents }
+      let slice = upper - b.floor_cents
+      if slice > 0 {
+        let total_tax = total_tax + (slice * b.rate_bps) / 10000
+      }
+    }
+  }
+  return total_tax
+}
+
+pub fn compute_capped_social_tax(
+gross_cents: Int,
+ytd_gross_cents: Int,
+rate_bps: Int,
+wage_cap_cents: Int
+) : Int {
+  if gross_cents <= 0 || rate_bps <= 0 || ytd_gross_cents >= wage_cap_cents {
+    return 0
+  }
+  let remaining_cap = wage_cap_cents - ytd_gross_cents
+  let taxable = if gross_cents < remaining_cap { gross_cents } else { remaining_cap }
+  return (taxable * rate_bps) / 10000
+}
+
+// ── Registration ───────────────────────────────────────────────────────────
+
+pub fn payroll_add_jurisdiction(eng: PayrollEngine, rule: JurisdictionRule) : Option<PayrollEngine> {
+  if rule.min_hourly_cents < 0 || rule.social_rate_bps < 0 || rule.social_wage_cap_cents < 0 {
+    return Option::None
+  }
+  if find_rule(eng.rules, rule.jurisdiction_id).is_some() {
+    return Option::None
+  }
+  return Option::Some(PayrollEngine {
+    rules: push(eng.rules, rule),
+    employees: eng.employees,
+    payslips: eng.payslips,
+    next_payslip_id: eng.next_payslip_id,
+  })
+}
+
+pub fn payroll_add_employee(eng: PayrollEngine, emp: Employee) : Option<PayrollEngine> {
+  if emp.hourly_rate_cents <= 0 || emp.pretax_401k_bps < 0 || emp.pretax_401k_bps > 5000 {
+    return Option::None
+  }
+  if emp.pretax_health_cents < 0 || emp.posttax_garnish_cents < 0 {
+    return Option::None
+  }
+  if find_emp_idx(eng.employees, emp.emp_id) >= 0 {
+    return Option::None
+  }
+  let rule_opt = find_rule(eng.rules, emp.jurisdiction_id)
+  if rule_opt.is_none() {
+    return Option::None
+  }
+  let rule = match rule_opt {
+    Option::Some(r) => r,
+    Option::None => JurisdictionRule { jurisdiction_id: 0, min_hourly_cents: 0, social_rate_bps: 0, social_wage_cap_cents: 0, brackets: [] },
+  }
+  if emp.hourly_rate_cents < rule.min_hourly_cents {
+    return Option::None
+  }
+  return Option::Some(PayrollEngine {
+    rules: eng.rules,
+    employees: push(eng.employees, emp),
+    payslips: eng.payslips,
+    next_payslip_id: eng.next_payslip_id,
+  })
+}
+
+// ── Pay-Run & Retro-Pay ────────────────────────────────────────────────────
+
+pub fn payroll_run_employee(
+eng: PayrollEngine,
+emp_id: Int,
+period_id: Int,
+regular_hours: Int,
+overtime_hours: Int,
+retro_cents: Int
+) : Option<PayrollEngine> {
+  if regular_hours < 0 || overtime_hours < 0 || retro_cents < 0 {
+    return Option::None
+  }
+  let eidx = find_emp_idx(eng.employees, emp_id)
+  if eidx < 0 {
+    return Option::None
+  }
+  let emp = eng.employees[eidx]
+  let rule_opt = find_rule(eng.rules, emp.jurisdiction_id)
+  if rule_opt.is_none() {
+    return Option::None
+  }
+  let rule = match rule_opt {
+    Option::Some(r) => r,
+    Option::None => JurisdictionRule { jurisdiction_id: 0, min_hourly_cents: 0, social_rate_bps: 0, social_wage_cap_cents: 0, brackets: [] },
+  }
+
+  let reg_pay = regular_hours * emp.hourly_rate_cents
+  let ot_pay = (overtime_hours * emp.hourly_rate_cents * 3) / 2
+  let gross = reg_pay + ot_pay + retro_cents
+  if gross <= 0 {
+    return Option::None
+  }
+
+  let k401 = (gross * emp.pretax_401k_bps) / 10000
+  let raw_pretax = k401 + emp.pretax_health_cents
+  let pretax = if raw_pretax > gross { gross } else { raw_pretax }
+  let taxable = gross - pretax
+
+  let inc_tax = compute_progressive_tax_cents(taxable, rule.brackets)
+  let soc_tax = compute_capped_social_tax(gross, emp.ytd_gross_cents, rule.social_rate_bps, rule.social_wage_cap_cents)
+  let total_tax = inc_tax + soc_tax
+
+  let after_tax = gross - pretax - total_tax
+  if after_tax < 0 {
+    return Option::None
+  }
+  let posttax = if emp.posttax_garnish_cents > after_tax { after_tax } else { emp.posttax_garnish_cents }
+  let net = after_tax - posttax
+
+  let audit_ok = gross == (pretax + total_tax + posttax + net)
+  if !audit_ok {
+    return Option::None
+  }
+
+  let slip = Payslip {
+    payslip_id: eng.next_payslip_id,
+    emp_id: emp_id,
+    period_id: period_id,
+    regular_cents: reg_pay,
+    overtime_cents: ot_pay,
+    retro_cents: retro_cents,
+    gross_cents: gross,
+    pretax_deductions_cents: pretax,
+    income_tax_cents: inc_tax,
+    social_tax_cents: soc_tax,
+    posttax_deductions_cents: posttax,
+    net_cents: net,
+    audit_passed: audit_ok,
+  }
+
+  let updated_emp = Employee {
+    emp_id: emp.emp_id,
+    jurisdiction_id: emp.jurisdiction_id,
+    hourly_rate_cents: emp.hourly_rate_cents,
+    pretax_401k_bps: emp.pretax_401k_bps,
+    pretax_health_cents: emp.pretax_health_cents,
+    posttax_garnish_cents: emp.posttax_garnish_cents,
+    ytd_gross_cents: emp.ytd_gross_cents + gross,
+    ytd_tax_cents: emp.ytd_tax_cents + total_tax,
+  }
+
+  return Option::Some(PayrollEngine {
+    rules: eng.rules,
+    employees: list_set(eng.employees, eidx, updated_emp),
+    payslips: push(eng.payslips, slip),
+    next_payslip_id: eng.next_payslip_id + 1,
+  })
+}
+
+pub fn payroll_calc_retro_delta(
+old_hourly_cents: Int,
+new_hourly_cents: Int,
+prior_regular_hours: Int,
+prior_overtime_hours: Int
+) : Int {
+  if new_hourly_cents <= old_hourly_cents || prior_regular_hours < 0 || prior_overtime_hours < 0 {
+    return 0
+  }
+  let diff = new_hourly_cents - old_hourly_cents
+  return prior_regular_hours * diff + (prior_overtime_hours * diff * 3) / 2
+}
+
+pub fn payroll_audit_payslip(slip: Payslip) : Bool {
+  if slip.gross_cents < 0 || slip.net_cents < 0 {
+    return false
+  }
+  let sum_parts = slip.pretax_deductions_cents + slip.income_tax_cents + slip.social_tax_cents + slip.posttax_deductions_cents + slip.net_cents
+  return slip.gross_cents == sum_parts && slip.audit_passed
+}

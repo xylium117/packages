@@ -1,0 +1,249 @@
+/// `@veyll/derivatives-laws` — Formal Derivatives Pricing, Greeks & Settlement Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::math`.
+
+use std::decimal
+use std::math
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum OptionKind {
+  Call,
+  Put,
+}
+
+pub enum ExerciseStyle {
+  European,
+  American,
+}
+
+pub struct ParityQuote {
+  call_price: Decimal,
+  put_price: Decimal,
+  spot_price: Decimal,
+  strike_price: Decimal,
+  discount_factor: Decimal,
+}
+
+pub struct GreeksSnapshot {
+  call_delta: Decimal,
+  put_delta: Decimal,
+  gamma: Decimal,
+  vega: Decimal,
+}
+
+pub struct OptionExercise {
+  kind: OptionKind,
+  style: ExerciseStyle,
+  current_tick: Int,
+  expiry_tick: Int,
+  spot_price: Decimal,
+  strike_price: Decimal,
+}
+
+pub struct FuturesContract {
+  spot_price: Decimal,
+  futures_price: Decimal,
+  ticks_to_expiry: Int,
+  max_carry_basis: Decimal,
+}
+
+pub struct InterestRateSwap {
+  fixed_notional: Decimal,
+  float_notional: Decimal,
+  fixed_rate_bps: Int,
+  float_rate_bps: Int,
+  receive_leg: Decimal,
+  pay_leg: Decimal,
+  net_settlement: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ParityResidualBps(t) : Int = 0
+state MaxParitySpreadBps(t) : Int = 10
+state LongOptionGamma(t) : Int = 50
+state CallDeltaBps(t) : Int = 5000
+state PutDeltaBps(t) : Int = -5000
+state ExerciseExecuted(t) : Int = 0
+state CurrentTick(t) : Int = 10
+state ExpiryTick(t) : Int = 100
+state IsExpiryTick(t) : Int = 0
+state FuturesBasisAbs(t) : Int = 0
+state MaxExpiryBasis(t) : Int = 5
+state SwapFixedNotional(t) : Int = 1000000
+state SwapFloatNotional(t) : Int = 1000000
+state SwapReceiveLeg(t) : Int = 5000
+state SwapPayLeg(t) : Int = 5000
+state SwapNetSettlement(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Put-call parity residual must stay within arbitrage tolerance bounds.
+constraint PutCallParityBounded {
+  forall t: ParityResidualBps(t) >= -MaxParitySpreadBps(t) && ParityResidualBps(t) <= MaxParitySpreadBps(t)
+}
+
+/// Long option gamma must be non-negative (convexity in spot).
+constraint OptionGammaNonNegative {
+  forall t: LongOptionGamma(t) >= 0
+}
+
+/// Call option delta must lie in [0, 1] ([0, 10000] bps).
+constraint CallDeltaBounded {
+  forall t: CallDeltaBps(t) >= 0 && CallDeltaBps(t) <= 10000
+}
+
+/// Put option delta must lie in [-1, 0] ([-10000, 0] bps).
+constraint PutDeltaBounded {
+  forall t: PutDeltaBps(t) >= -10000 && PutDeltaBps(t) <= 0
+}
+
+/// Option exercise is forbidden after the contract expiry tick.
+constraint ExerciseBeforeDeadline {
+  forall t: ExerciseExecuted(t) == 0 || CurrentTick(t) <= ExpiryTick(t)
+}
+
+/// At expiry, futures-spot basis must converge within settlement tolerance.
+constraint FuturesBasisConverges {
+  forall t: IsExpiryTick(t) == 0 || FuturesBasisAbs(t) <= MaxExpiryBasis(t)
+}
+
+/// Fixed and floating legs of a vanilla swap must share identical notional.
+constraint SwapNotionalMatched {
+  forall t: SwapFixedNotional(t) == SwapFloatNotional(t)
+}
+
+/// Net swap settlement must equal receive leg minus pay leg.
+constraint SwapNetCashflowConserved {
+  forall t: SwapNetSettlement(t) == SwapReceiveLeg(t) - SwapPayLeg(t)
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify European put-call parity: `|(C - P) - (S - K * df)| <= tol`.
+pub fn put_call_parity_holds(q: ParityQuote, tol: Decimal) : Bool {
+  if dec_is_negative(q.call_price) || dec_is_negative(q.put_price) {
+    return false
+  }
+  if !dec_is_positive(q.spot_price) || !dec_is_positive(q.strike_price) || !dec_is_positive(q.discount_factor) {
+    return false
+  }
+  if dec_is_negative(tol) {
+    return false
+  }
+  let lhs = dec_sub(q.call_price, q.put_price)
+  let pv_k = dec_mul(q.strike_price, q.discount_factor)
+  let rhs = dec_sub(q.spot_price, pv_k)
+  return dec_le(dec_abs(dec_sub(lhs, rhs)), tol)
+}
+
+/// Verify Greeks bounds: Call delta in [0, 1], Put delta in [-1, 0], and non-negative Gamma/Vega for long positions.
+pub fn greeks_bounds_valid(g: GreeksSnapshot, is_long: Bool) : Bool {
+  let zero = decimal_zero()
+  let one = decimal_from_int(1)
+  let neg_one = decimal_from_int(-1)
+  if dec_lt(g.call_delta, zero) || dec_gt(g.call_delta, one) {
+    return false
+  }
+  if dec_lt(g.put_delta, neg_one) || dec_gt(g.put_delta, zero) {
+    return false
+  }
+  if is_long && (dec_is_negative(g.gamma) || dec_is_negative(g.vega)) {
+    return false
+  }
+  return true
+}
+
+/// Verify call prices are monotonically non-increasing as strike price increases.
+pub fn call_price_monotonic_in_strike(strikes: List<Decimal>, call_prices: List<Decimal>) : Bool {
+  let n = strikes.len()
+  if n <= 1 || n != call_prices.len() {
+    return n == call_prices.len()
+  }
+  for i in 1..n {
+    if dec_le(strikes[i], strikes[i - 1]) {
+      return false
+    }
+    if dec_gt(call_prices[i], call_prices[i - 1]) {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify butterfly convexity of call prices across three equally spaced strikes `k1 < k2 < k3`: `C1 - 2*C2 + C3 >= 0`.
+pub fn call_price_convex_in_strike(
+k1: Decimal,
+k2: Decimal,
+k3: Decimal,
+c1: Decimal,
+c2: Decimal,
+c3: Decimal
+) : Bool {
+  if !dec_lt(k1, k2) || !dec_lt(k2, k3) {
+    return false
+  }
+  let d1 = dec_sub(k2, k1)
+  let d2 = dec_sub(k3, k2)
+  if !dec_eq(d1, d2) {
+    return false
+  }
+  let two_c2 = dec_mul(decimal_from_int(2), c2)
+  let butterfly = dec_sub(dec_add(c1, c3), two_c2)
+  return !dec_is_negative(butterfly)
+}
+
+/// Verify option exercise respects style deadline and positive intrinsic value.
+pub fn option_exercise_valid(ex: OptionExercise) : Bool {
+  if ex.current_tick < 0 || ex.expiry_tick < 0 {
+    return false
+  }
+  let timing_ok = match ex.style {
+    ExerciseStyle::European => ex.current_tick == ex.expiry_tick,
+    ExerciseStyle::American => ex.current_tick <= ex.expiry_tick,
+  }
+  if !timing_ok {
+    return false
+  }
+  return match ex.kind {
+    OptionKind::Call => dec_gt(ex.spot_price, ex.strike_price),
+    OptionKind::Put => dec_gt(ex.strike_price, ex.spot_price),
+  }
+}
+
+/// Verify futures-spot basis converges at expiry (`ticks_to_expiry == 0`) and stays within carry bounds before expiry.
+pub fn futures_convergence_valid(f: FuturesContract, max_expiry_basis: Decimal) : Bool {
+  if f.ticks_to_expiry < 0 || dec_is_negative(max_expiry_basis) || dec_is_negative(f.max_carry_basis) {
+    return false
+  }
+  let basis = dec_abs(dec_sub(f.futures_price, f.spot_price))
+  if f.ticks_to_expiry == 0 {
+    return dec_le(basis, max_expiry_basis)
+  }
+  return dec_le(basis, f.max_carry_basis)
+}
+
+/// Verify vanilla interest-rate swap notional matching and net cashflow conservation.
+pub fn swap_cashflow_matching_valid(sw: InterestRateSwap) : Bool {
+  if !dec_is_positive(sw.fixed_notional) || !dec_eq(sw.fixed_notional, sw.float_notional) {
+    return false
+  }
+  if sw.fixed_rate_bps < 0 || sw.float_rate_bps < 0 {
+    return false
+  }
+  return dec_eq(sw.net_settlement, dec_sub(sw.receive_leg, sw.pay_leg))
+}
+
+/// Verify interval put-call parity overlap using `std::math::Interval`.
+pub fn interval_parity_bound_valid(
+call_iv: Interval,
+put_iv: Interval,
+fwd_minus_pv_k: Float
+) : Bool {
+  if !call_iv.is_valid() || !put_iv.is_valid() {
+    return false
+  }
+  let diff_iv = call_iv.sub(put_iv)
+  return diff_iv.contains(fwd_minus_pv_k)
+}

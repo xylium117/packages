@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/deadline-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Real-time EDF/RMS schedulability bounds, hard/soft/firm deadlines, grace windows, jitter envelopes, priority-inheritance limits, and WCET margins."
+license = "MIT OR Apache-2.0"
+keywords = ["real-time", "edf", "rms", "schedulability", "wcet", "jitter", "priority-inheritance"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+HardDeadlineMet = "forall t: CompletionTick(t) <= AbsoluteDeadline(t)"
+GraceWindowBounded = "forall t: SoftOverrunTicks(t) <= GraceWindowTicks(t)"
+EdfUtilizationBound = "forall t: TotalUtilizationBps(t) <= 10000"
+RmsUtilizationBound = "forall t: RmsUtilizationBps(t) <= RmsLiuLaylandCapBps(t)"
+JitterEnvelopeBounded = "forall t: ReleaseJitterTicks(t) <= MaxJitterTicks(t)"
+PriorityInheritanceBounded = "forall t: BlockingTicks(t) <= MaxBlockingTicks(t)"
+WcetMarginPreserved = "forall t: ObservedExecTicks(t) <= WcetCeilingTicks(t)"
+FirmDeadlineValueGuard = "forall t: LateFirmAccepted(t) == 0"
+PeriodPositive = "forall t: TaskPeriodTicks(t) >= 1"
+SlackNonNegative = "forall t: RemainingSlackTicks(t) >= 0"

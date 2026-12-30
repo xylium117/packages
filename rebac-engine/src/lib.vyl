@@ -1,0 +1,593 @@
+/// `@veyll/rebac-engine` — Zanzibar-Style Relationship-Based Authorization Engine.
+///
+/// Implements relation tuples, namespace relation rewrites, tuple-to-userset
+/// parent inheritance, bounded-depth graph traversal (`check`, `expand`,
+/// `list_objects`), monotonic zookie consistency tokens, and deterministic LRU caching.
+
+use std::collections
+
+// ── Temporal Signals & Formal Constraints ─────────────────────────────────
+
+state UnverifiedRebacGrant(t) : Int = 0
+state CurrentZookie(t) : Int = 0
+state TraversalDepth(t) : Int = 0
+state MaxTraversalDepth(t) : Int = 16
+state CacheEntries(t) : Int = 0
+state MaxCacheCapacity(t) : Int = 64
+
+constraint RebacPathRequired {
+  forall t: UnverifiedRebacGrant(t) == 0
+}
+
+constraint ZookieMonotonic {
+  forall t: CurrentZookie(t) >= 0
+}
+
+constraint BoundedTraversalDepth {
+  forall t: TraversalDepth(t) <= MaxTraversalDepth(t)
+}
+
+constraint CacheBoundedCapacity {
+  forall t: CacheEntries(t) <= MaxCacheCapacity(t)
+}
+
+branch zookie_write_branch(t: Int) {
+  commit ~> CurrentZookie(t + 1) = CurrentZookie(t) + 1
+  revert ~> CurrentZookie(t + 1) = CurrentZookie(t)
+}
+
+branch cache_insert_branch(t: Int) {
+  commit ~> CacheEntries(t + 1) = CacheEntries(t) + 1
+  revert ~> CacheEntries(t + 1) = CacheEntries(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct RelationTuple {
+  obj_ns: String,
+  obj_id: String,
+  relation: String,
+  subj_ns: String,
+  subj_id: String,
+  subj_rel: String,
+}
+
+pub struct NamespaceConfig {
+  ns_name: String,
+  implied_by: Map<String, List<String>>,
+  parent_relations: List<String>,
+}
+
+pub struct CacheEntry {
+  cache_key: String,
+  zookie: Int,
+  allowed: Bool,
+  last_tick: Int,
+}
+
+pub struct RebacStore {
+  tuples: List<RelationTuple>,
+  namespaces: Map<String, NamespaceConfig>,
+  current_zookie: Int,
+  cache: Map<String, CacheEntry>,
+  cache_keys: List<String>,
+  max_cache_size: Int,
+  max_depth: Int,
+  tick: Int,
+}
+
+pub struct CheckResult {
+  store: RebacStore,
+  allowed: Bool,
+  zookie: Int,
+  cache_hit: Bool,
+  depth_reached: Int,
+  reason: String,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  if n < 0 {
+    return "-" + fmt_pos_int(0 - n)
+  }
+  return fmt_pos_int(n)
+}
+
+fn fmt_pos_int(n: Int) : String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = n
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  return out
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let i = 0
+  while i < xs.len() {
+    if xs[i] == target {
+      return true
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+pub fn obj_ref(ns: String, id: String) : String {
+  return ns + ":" + id
+}
+
+pub fn check_cache_key(
+obj_ns: String,
+obj_id: String,
+rel: String,
+subj_ns: String,
+subj_id: String
+) : String {
+  return obj_ns + ":" + obj_id + "#" + rel + "@" + subj_ns + ":" + subj_id
+}
+
+pub fn new_rebac_store(max_cache_size: Int, max_depth: Int) : RebacStore {
+  return RebacStore {
+    tuples: [],
+    namespaces: map_new(),
+    current_zookie: 0,
+    cache: map_new(),
+    cache_keys: [],
+    max_cache_size: max_cache_size,
+    max_depth: max_depth,
+    tick: 0,
+  }
+}
+
+pub fn define_namespace(
+store: RebacStore,
+ns_name: String,
+implied_by: Map<String, List<String>>,
+parent_relations: List<String>
+) : RebacStore {
+  let cfg = NamespaceConfig {
+    ns_name: ns_name,
+    implied_by: implied_by,
+    parent_relations: parent_relations,
+  }
+  return RebacStore {
+    tuples: store.tuples,
+    namespaces: map_set(store.namespaces, ns_name, cfg),
+    current_zookie: store.current_zookie,
+    cache: store.cache,
+    cache_keys: store.cache_keys,
+    max_cache_size: store.max_cache_size,
+    max_depth: store.max_depth,
+    tick: store.tick,
+  }
+}
+
+// ── Tuple Mutations (Zookie-Tracked) ──────────────────────────────────────
+
+fn tuple_equals(a: RelationTuple, b: RelationTuple) : Bool {
+  return a.obj_ns == b.obj_ns
+  && a.obj_id == b.obj_id
+  && a.relation == b.relation
+  && a.subj_ns == b.subj_ns
+  && a.subj_id == b.subj_id
+  && a.subj_rel == b.subj_rel
+}
+
+pub fn write_tuple(
+store: RebacStore,
+obj_ns: String,
+obj_id: String,
+rel: String,
+subj_ns: String,
+subj_id: String,
+subj_rel: String
+) : RebacStore {
+  let t = RelationTuple {
+    obj_ns: obj_ns,
+    obj_id: obj_id,
+    relation: rel,
+    subj_ns: subj_ns,
+    subj_id: subj_id,
+    subj_rel: subj_rel,
+  }
+  let i = 0
+  while i < store.tuples.len() {
+    if tuple_equals(store.tuples[i], t) {
+      return store
+    }
+    let i = i + 1
+  }
+  return RebacStore {
+    tuples: push(store.tuples, t),
+    namespaces: store.namespaces,
+    current_zookie: store.current_zookie + 1,
+    cache: store.cache,
+    cache_keys: store.cache_keys,
+    max_cache_size: store.max_cache_size,
+    max_depth: store.max_depth,
+    tick: store.tick,
+  }
+}
+
+pub fn delete_tuple(
+store: RebacStore,
+obj_ns: String,
+obj_id: String,
+rel: String,
+subj_ns: String,
+subj_id: String,
+subj_rel: String
+) : RebacStore {
+  let target = RelationTuple {
+    obj_ns: obj_ns,
+    obj_id: obj_id,
+    relation: rel,
+    subj_ns: subj_ns,
+    subj_id: subj_id,
+    subj_rel: subj_rel,
+  }
+  let next_tuples: List<RelationTuple> = []
+  let removed = false
+  let i = 0
+  while i < store.tuples.len() {
+    let cur = store.tuples[i]
+    if tuple_equals(cur, target) {
+      let removed = true
+    } else {
+      let next_tuples = push(next_tuples, cur)
+    }
+    let i = i + 1
+  }
+  if !removed {
+    return store
+  }
+  return RebacStore {
+    tuples: next_tuples,
+    namespaces: store.namespaces,
+    current_zookie: store.current_zookie + 1,
+    cache: store.cache,
+    cache_keys: store.cache_keys,
+    max_cache_size: store.max_cache_size,
+    max_depth: store.max_depth,
+    tick: store.tick,
+  }
+}
+
+// ── Deterministic LRU Cache ───────────────────────────────────────────────
+
+fn put_lru_cache(
+store: RebacStore,
+ck: String,
+zookie: Int,
+allowed: Bool
+) : RebacStore {
+  if store.max_cache_size <= 0 {
+    return store
+  }
+  let next_tick = store.tick + 1
+  let entry = CacheEntry {
+    cache_key: ck,
+    zookie: zookie,
+    allowed: allowed,
+    last_tick: next_tick,
+  }
+  let next_cache = map_set(store.cache, ck, entry)
+  let next_keys = store.cache_keys
+  if !str_in_list(next_keys, ck) {
+    let next_keys = push(next_keys, ck)
+  }
+  if next_keys.len() > store.max_cache_size {
+    let victim_idx = 0
+    let victim_tick = next_tick + 1
+    let i = 0
+    while i < next_keys.len() {
+      let k = next_keys[i]
+      match map_get(next_cache, k) {
+        Option::Some(ce) => {
+          if ce.last_tick < victim_tick {
+            let victim_tick = ce.last_tick
+            let victim_idx = i
+          }
+        },
+        Option::None => {},
+      }
+      let i = i + 1
+    }
+    let trimmed_keys: List<String> = []
+    let j = 0
+    while j < next_keys.len() {
+      if j != victim_idx {
+        let trimmed_keys = push(trimmed_keys, next_keys[j])
+      }
+      let j = j + 1
+    }
+    let next_keys = trimmed_keys
+  }
+  return RebacStore {
+    tuples: store.tuples,
+    namespaces: store.namespaces,
+    current_zookie: store.current_zookie,
+    cache: next_cache,
+    cache_keys: next_keys,
+    max_cache_size: store.max_cache_size,
+    max_depth: store.max_depth,
+    tick: next_tick,
+  }
+}
+
+// ── Graph Traversal: Check, Expand, List-Objects ──────────────────────────
+
+struct TraversalNode {
+  ns: String,
+  id: String,
+  rel: String,
+  depth: Int,
+}
+
+fn check_graph(
+store: RebacStore,
+obj_ns: String,
+obj_id: String,
+rel: String,
+subj_ns: String,
+subj_id: String
+) : CheckResult {
+  let queue: List<TraversalNode> = [
+  TraversalNode { ns: obj_ns, id: obj_id, rel: rel, depth: 0 }
+  ]
+  let visited: Map<String, Bool> = map_new()
+  let q_idx = 0
+  let max_d = 0
+
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    if cur.depth > max_d {
+      let max_d = cur.depth
+    }
+    let vkey = cur.ns + ":" + cur.id + "#" + cur.rel
+    if !map_get(visited, vkey).is_some() {
+      let visited = map_set(visited, vkey, true)
+      if cur.depth <= store.max_depth {
+        // 1. Direct tuples & userset indirections
+        let ti = 0
+        while ti < store.tuples.len() {
+          let t = store.tuples[ti]
+          if t.obj_ns == cur.ns && t.obj_id == cur.id && t.relation == cur.rel {
+            if t.subj_ns == subj_ns && t.subj_id == subj_id && t.subj_rel == "" {
+              return CheckResult {
+                store: store,
+                allowed: true,
+                zookie: store.current_zookie,
+                cache_hit: false,
+                depth_reached: cur.depth,
+                reason: "direct_or_userset_path",
+              }
+            }
+            if t.subj_rel != "" && cur.depth + 1 <= store.max_depth {
+              let queue = push(queue, TraversalNode {
+                ns: t.subj_ns,
+                id: t.subj_id,
+                rel: t.subj_rel,
+                depth: cur.depth + 1,
+              })
+            }
+          }
+          let ti = ti + 1
+        }
+        // 2. Namespace relation rewrites & tuple-to-userset parent inheritance
+        if map_get(store.namespaces, cur.ns).is_some() {
+          let ncfg = match map_get(store.namespaces, cur.ns) {
+            Option::Some(nc) => nc,
+            Option::None => NamespaceConfig { ns_name: "", implied_by: map_new(), parent_relations: [] },
+          }
+          let parents = match map_get(ncfg.implied_by, cur.rel) {
+            Option::Some(ps) => ps,
+            Option::None => [],
+          }
+          let pi = 0
+          while pi < parents.len() {
+            if cur.depth + 1 <= store.max_depth {
+              let queue = push(queue, TraversalNode {
+                ns: cur.ns,
+                id: cur.id,
+                rel: parents[pi],
+                depth: cur.depth + 1,
+              })
+            }
+            let pi = pi + 1
+          }
+          let pri = 0
+          while pri < ncfg.parent_relations.len() {
+            let prel = ncfg.parent_relations[pri]
+            let tj = 0
+            while tj < store.tuples.len() {
+              let pt = store.tuples[tj]
+              if pt.obj_ns == cur.ns && pt.obj_id == cur.id && pt.relation == prel {
+                if cur.depth + 1 <= store.max_depth {
+                  let queue = push(queue, TraversalNode {
+                    ns: pt.subj_ns,
+                    id: pt.subj_id,
+                    rel: cur.rel,
+                    depth: cur.depth + 1,
+                  })
+                }
+              }
+              let tj = tj + 1
+            }
+            let pri = pri + 1
+          }
+        }
+      }
+    }
+  }
+  return CheckResult {
+    store: store,
+    allowed: false,
+    zookie: store.current_zookie,
+    cache_hit: false,
+    depth_reached: max_d,
+    reason: "no_relationship_path",
+  }
+}
+
+pub fn check(
+store: RebacStore,
+obj_ns: String,
+obj_id: String,
+rel: String,
+subj_ns: String,
+subj_id: String,
+min_zookie: Int
+) : CheckResult {
+  let ck = check_cache_key(obj_ns, obj_id, rel, subj_ns, subj_id)
+  if str_in_list(store.cache_keys, ck) && map_get(store.cache, ck).is_some() {
+    let ce = match map_get(store.cache, ck) {
+      Option::Some(entry) => entry,
+      Option::None => CacheEntry { cache_key: "", zookie: -1, allowed: false, last_tick: 0 },
+    }
+    if ce.zookie >= min_zookie && ce.zookie == store.current_zookie {
+      let next_tick = store.tick + 1
+      let refreshed = CacheEntry {
+        cache_key: ce.cache_key,
+        zookie: ce.zookie,
+        allowed: ce.allowed,
+        last_tick: next_tick,
+      }
+      let hit_store = RebacStore {
+        tuples: store.tuples,
+        namespaces: store.namespaces,
+        current_zookie: store.current_zookie,
+        cache: map_set(store.cache, ck, refreshed),
+        cache_keys: store.cache_keys,
+        max_cache_size: store.max_cache_size,
+        max_depth: store.max_depth,
+        tick: next_tick,
+      }
+      return CheckResult {
+        store: hit_store,
+        allowed: ce.allowed,
+        zookie: ce.zookie,
+        cache_hit: true,
+        depth_reached: 0,
+        reason: "zookie_cache_hit",
+      }
+    }
+  }
+
+  let res = check_graph(store, obj_ns, obj_id, rel, subj_ns, subj_id)
+  let updated_store = put_lru_cache(store, ck, store.current_zookie, res.allowed)
+  return CheckResult {
+    store: updated_store,
+    allowed: res.allowed,
+    zookie: store.current_zookie,
+    cache_hit: false,
+    depth_reached: res.depth_reached,
+    reason: res.reason,
+  }
+}
+
+pub fn expand(
+store: RebacStore,
+obj_ns: String,
+obj_id: String,
+rel: String
+) : List<String> {
+  let queue: List<TraversalNode> = [
+  TraversalNode { ns: obj_ns, id: obj_id, rel: rel, depth: 0 }
+  ]
+  let visited: Map<String, Bool> = map_new()
+  let subjects: List<String> = []
+  let q_idx = 0
+
+  while q_idx < queue.len() {
+    let cur = queue[q_idx]
+    let q_idx = q_idx + 1
+    let vkey = cur.ns + ":" + cur.id + "#" + cur.rel
+    if !map_get(visited, vkey).is_some() {
+      let visited = map_set(visited, vkey, true)
+      if cur.depth <= store.max_depth {
+        let ti = 0
+        while ti < store.tuples.len() {
+          let t = store.tuples[ti]
+          if t.obj_ns == cur.ns && t.obj_id == cur.id && t.relation == cur.rel {
+            if t.subj_rel == "" {
+              let sref = obj_ref(t.subj_ns, t.subj_id)
+              if !str_in_list(subjects, sref) {
+                let subjects = push(subjects, sref)
+              }
+            } else {
+              let queue = push(queue, TraversalNode {
+                ns: t.subj_ns,
+                id: t.subj_id,
+                rel: t.subj_rel,
+                depth: cur.depth + 1,
+              })
+            }
+          }
+          let ti = ti + 1
+        }
+        if map_get(store.namespaces, cur.ns).is_some() {
+          let ncfg = match map_get(store.namespaces, cur.ns) {
+            Option::Some(nc) => nc,
+            Option::None => NamespaceConfig { ns_name: "", implied_by: map_new(), parent_relations: [] },
+          }
+          let parents = match map_get(ncfg.implied_by, cur.rel) {
+            Option::Some(ps) => ps,
+            Option::None => [],
+          }
+          let pi = 0
+          while pi < parents.len() {
+            let queue = push(queue, TraversalNode {
+              ns: cur.ns,
+              id: cur.id,
+              rel: parents[pi],
+              depth: cur.depth + 1,
+            })
+            let pi = pi + 1
+          }
+        }
+      }
+    }
+  }
+  return subjects
+}
+
+pub fn list_objects(
+store: RebacStore,
+obj_ns: String,
+rel: String,
+subj_ns: String,
+subj_id: String
+) : List<String> {
+  let candidates: List<String> = []
+  let i = 0
+  while i < store.tuples.len() {
+    let t = store.tuples[i]
+    if t.obj_ns == obj_ns {
+      if !str_in_list(candidates, t.obj_id) {
+        let candidates = push(candidates, t.obj_id)
+      }
+    }
+    let i = i + 1
+  }
+  let allowed_ids: List<String> = []
+  let j = 0
+  while j < candidates.len() {
+    let oid = candidates[j]
+    let res = check_graph(store, obj_ns, oid, rel, subj_ns, subj_id)
+    if res.allowed {
+      let allowed_ids = push(allowed_ids, oid)
+    }
+    let j = j + 1
+  }
+  return allowed_ids
+}

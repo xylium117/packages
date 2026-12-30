@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x4c8cdf98d934a61d8fb154251d623cdc5f8855f53560d035c7db0cd140d522bc",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "FactorizationsDone",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0x42649807603f6566ab9d326870cfb6375ed7ef0564087e576d95f422f7b5179a",
+  "proof": {
+    "key": "FactorizationsDone",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          150,
+          95,
+          216,
+          91,
+          82,
+          254,
+          159,
+          108,
+          184,
+          97,
+          16,
+          102,
+          18,
+          46,
+          13,
+          39,
+          156,
+          234,
+          184,
+          0,
+          233,
+          21,
+          138,
+          61,
+          166,
+          182,
+          251,
+          241,
+          88,
+          194,
+          59,
+          182
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x8ec0bfc03670933703c245d64c740553ef6f9579dacfb17e3d422e58e336d3ba"
+}

@@ -1,0 +1,659 @@
+/// `@veyll/varint-codec` — Bounded Binary & Varint Codecs (Strand).
+///
+/// Implements fuzz-grade, strictly bounded encoders and decoders:
+/// 1. Unsigned & Signed LEB128 (`leb128_encode_u64`, `leb128_decode_u64`, `sleb128_*`)
+/// 2. ZigZag signed-to-unsigned mapping (`zigzag_encode`, `zigzag_decode`)
+/// 3. Protobuf Wire Format (`proto_encode_fields`, `proto_decode_fields`)
+/// 4. Canonical CBOR (RFC 8949 subset, `cbor_encode`, `cbor_decode`) with flat arena & depth bounds
+/// 5. Canonical Binary Frame (`canon_encode_frame`, `canon_decode_frame`) with integrity checksum
+
+use std::encoding
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state CodecTick(t) : Int = 0
+state BytesProcessed(t) : Int = 0
+state NestingDepth(t) : Int = 0
+state MaxNestingLimit(t) : Int = 32
+
+constraint NonNegativeTick {
+  forall t: CodecTick(t) >= 0
+}
+
+constraint NonNegativeBytes {
+  forall t: BytesProcessed(t) >= 0
+}
+
+constraint DepthWithinBounds {
+  forall t: NestingDepth(t) >= 0 && NestingDepth(t) <= MaxNestingLimit(t)
+}
+
+constraint ValidMaxLimit {
+  forall t: MaxNestingLimit(t) > 0
+}
+
+branch record_codec_op(byte_delta: Int, depth: Int) {
+  commit ~> CodecTick(t + 1) = CodecTick(t) + 1
+  commit ~> BytesProcessed(t + 1) = BytesProcessed(t) + byte_delta
+  commit ~> NestingDepth(t + 1) = depth
+  revert ~> CodecTick(t + 1) = CodecTick(t)
+  revert ~> BytesProcessed(t + 1) = BytesProcessed(t)
+  revert ~> NestingDepth(t + 1) = NestingDepth(t)
+}
+
+// ── Shared Types ───────────────────────────────────────────────────────────
+
+pub struct DecodeBounds {
+  max_bytes: Int,
+  max_depth: Int,
+  max_items: Int,
+}
+
+pub struct VarintDecode {
+  value: Int,
+  next_offset: Int,
+}
+
+pub struct ProtoField {
+  field_num: Int,
+  wire_type: Int,
+  varint_val: Int,
+  bytes_val: List<Int>,
+}
+
+/// Flat arena node for CBOR:
+/// kind: 0 = uint, 1 = nint (stored as negative Int), 2 = bytes, 4 = array (children indices)
+pub struct CborNode {
+  kind: Int,
+  int_val: Int,
+  bytes_val: List<Int>,
+  children: List<Int>,
+}
+
+pub struct CborDoc {
+  nodes: List<CborNode>,
+  root: Int,
+}
+
+pub struct CanonFrame {
+  version: Int,
+  tag: Int,
+  payload: List<Int>,
+  checksum: Int,
+}
+
+pub fn default_bounds() : DecodeBounds {
+  return DecodeBounds {
+    max_bytes: 65536,
+    max_depth: 32,
+    max_items: 4096,
+  }
+}
+
+fn all_bytes_valid(bs: List<Int>) : Bool {
+  for i in 0..bs.len() {
+    if bs[i] < 0 || bs[i] > 255 {
+      return false
+    }
+  }
+  return true
+}
+
+// ── 1. ZigZag & LEB128 ─────────────────────────────────────────────────────
+
+pub fn zigzag_encode(n: Int) : Int {
+  if n >= 0 {
+    return n * 2
+  }
+  return (-n) * 2 - 1
+}
+
+pub fn zigzag_decode(u: Int) : Option<Int> {
+  if u < 0 {
+    return Option::None
+  }
+  if u % 2 == 0 {
+    return Option::Some(u / 2)
+  }
+  return Option::Some(-((u + 1) / 2))
+}
+
+pub fn leb128_encode_u64(val: Int) : Option<List<Int>> {
+  if val < 0 {
+    return Option::None
+  }
+  if val == 0 {
+    return Option::Some([0])
+  }
+  let out : List<Int> = []
+  let rem = val
+  while rem > 0 {
+    let low = rem % 128
+    let rem = rem / 128
+    if rem > 0 {
+      let out = list_push(out, low + 128)
+    } else {
+      let out = list_push(out, low)
+    }
+  }
+  return Option::Some(out)
+}
+
+pub fn leb128_decode_u64(bytes: List<Int>, offset: Int) : Option<VarintDecode> {
+  if offset < 0 || offset >= bytes.len() {
+    return Option::None
+  }
+  let result = 0
+  let mult = 1
+  let idx = offset
+  let count = 0
+  let done = false
+  while !done {
+    if idx >= bytes.len() || count >= 10 {
+      return Option::None
+    }
+    let b = bytes[idx]
+    if b < 0 || b > 255 {
+      return Option::None
+    }
+    let low = b % 128
+    // Reject non-canonical trailing zero byte when multi-byte
+    if b < 128 {
+      if count > 0 {
+        if low == 0 {
+          return Option::None
+        }
+      }
+      let result = result + low * mult
+      let idx = idx + 1
+      let done = true
+    } else {
+      let result = result + low * mult
+      let mult = mult * 128
+      let idx = idx + 1
+      let count = count + 1
+    }
+  }
+  return Option::Some(VarintDecode {
+    value: result,
+    next_offset: idx,
+  })
+}
+
+pub fn sleb128_encode(val: Int) : List<Int> {
+  let zz = zigzag_encode(val)
+  return match leb128_encode_u64(zz) {
+    Option::Some(bs) => bs,
+    Option::None => [0],
+  }
+}
+
+pub fn sleb128_decode(bytes: List<Int>, offset: Int) : Option<VarintDecode> {
+  let dec_opt = leb128_decode_u64(bytes, offset)
+  return match dec_opt {
+    Option::Some(d) => match zigzag_decode(d.value) {
+      Option::Some(sv) => Option::Some(VarintDecode { value: sv, next_offset: d.next_offset }),
+      Option::None => Option::None,
+    },
+    Option::None => Option::None,
+  }
+}
+
+// ── 2. Protobuf Wire Format ────────────────────────────────────────────────
+
+fn encode_u32_le(val: Int) : List<Int> {
+  let b0 = val % 256
+  let b1 = (val / 256) % 256
+  let b2 = (val / 65536) % 256
+  let b3 = (val / 16777216) % 256
+  return [b0, b1, b2, b3]
+}
+
+fn decode_u32_le(bytes: List<Int>, offset: Int) : Option<Int> {
+  if offset < 0 || offset + 4 > bytes.len() {
+    return Option::None
+  }
+  for i in 0..4 {
+    let b = bytes[offset + i]
+    if b < 0 || b > 255 {
+      return Option::None
+    }
+  }
+  let v = bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+  return Option::Some(v)
+}
+
+pub fn proto_encode_fields(fields: List<ProtoField>) : Option<List<Int>> {
+  let out : List<Int> = []
+  for i in 0..fields.len() {
+    let f = fields[i]
+    if f.field_num <= 0 {
+      return Option::None
+    }
+    let valid_wt = f.wire_type == 0 || f.wire_type == 2 || f.wire_type == 5
+    if !valid_wt {
+      return Option::None
+    }
+    let tag = f.field_num * 8 + f.wire_type
+    let tag_bs = match leb128_encode_u64(tag) {
+      Option::Some(bs) => bs,
+      Option::None => [],
+    }
+    if tag_bs.len() == 0 {
+      return Option::None
+    }
+    let out = list_concat(out, tag_bs)
+    if f.wire_type == 0 {
+      let v_opt = leb128_encode_u64(f.varint_val)
+      let v_bs = match v_opt { Option::Some(bs) => bs, Option::None => [] }
+      if v_bs.len() == 0 {
+        return Option::None
+      }
+      let out = list_concat(out, v_bs)
+    } else if f.wire_type == 2 {
+      if !all_bytes_valid(f.bytes_val) {
+        return Option::None
+      }
+      let len_bs = match leb128_encode_u64(f.bytes_val.len()) {
+        Option::Some(bs) => bs,
+        Option::None => [],
+      }
+      if len_bs.len() == 0 {
+        return Option::None
+      }
+      let out = list_concat(out, len_bs)
+      let out = list_concat(out, f.bytes_val)
+    } else {
+      if f.varint_val < 0 {
+        return Option::None
+      }
+      let out = list_concat(out, encode_u32_le(f.varint_val))
+    }
+  }
+  return Option::Some(out)
+}
+
+pub fn proto_decode_fields(bytes: List<Int>, bounds: DecodeBounds) : Option<List<ProtoField>> {
+  if bytes.len() > bounds.max_bytes || bounds.max_bytes < 0 || bounds.max_items < 0 {
+    return Option::None
+  }
+  let fields : List<ProtoField> = []
+  let offset = 0
+  while offset < bytes.len() {
+    if fields.len() >= bounds.max_items {
+      return Option::None
+    }
+    let tag_dec = match leb128_decode_u64(bytes, offset) {
+      Option::Some(d) => d,
+      Option::None => VarintDecode { value: -1, next_offset: -1 },
+    }
+    if tag_dec.next_offset < 0 {
+      return Option::None
+    }
+    let tag = tag_dec.value
+    let field_num = tag / 8
+    let wire_type = tag % 8
+    if field_num <= 0 {
+      return Option::None
+    }
+    let offset = tag_dec.next_offset
+    if wire_type == 0 {
+      let v_dec = match leb128_decode_u64(bytes, offset) {
+        Option::Some(d) => d,
+        Option::None => VarintDecode { value: -1, next_offset: -1 },
+      }
+      if v_dec.next_offset < 0 {
+        return Option::None
+      }
+      let fields = list_push(fields, ProtoField {
+        field_num: field_num,
+        wire_type: 0,
+        varint_val: v_dec.value,
+        bytes_val: [],
+      })
+      let offset = v_dec.next_offset
+    } else if wire_type == 2 {
+      let len_dec = match leb128_decode_u64(bytes, offset) {
+        Option::Some(d) => d,
+        Option::None => VarintDecode { value: -1, next_offset: -1 },
+      }
+      if len_dec.next_offset < 0 || len_dec.value < 0 {
+        return Option::None
+      }
+      let start = len_dec.next_offset
+      let end = start + len_dec.value
+      if end > bytes.len() {
+        return Option::None
+      }
+      let payload = list_slice(bytes, start, end)
+      if !all_bytes_valid(payload) {
+        return Option::None
+      }
+      let fields = list_push(fields, ProtoField {
+        field_num: field_num,
+        wire_type: 2,
+        varint_val: 0,
+        bytes_val: payload,
+      })
+      let offset = end
+    } else if wire_type == 5 {
+      let v_opt = decode_u32_le(bytes, offset)
+      let v = match v_opt { Option::Some(x) => x, Option::None => -1 }
+      if v < 0 {
+        return Option::None
+      }
+      let fields = list_push(fields, ProtoField {
+        field_num: field_num,
+        wire_type: 5,
+        varint_val: v,
+        bytes_val: [],
+      })
+      let offset = offset + 4
+    } else {
+      return Option::None
+    }
+  }
+  return Option::Some(fields)
+}
+
+// ── 3. Canonical CBOR (RFC 8949 Subset) ────────────────────────────────────
+
+fn cbor_encode_head(major: Int, arg: Int) : Option<List<Int>> {
+  if arg < 0 {
+    return Option::None
+  }
+  let base = major * 32
+  if arg < 24 {
+    return Option::Some([base + arg])
+  }
+  if arg < 256 {
+    return Option::Some([base + 24, arg])
+  }
+  if arg < 65536 {
+    return Option::Some([base + 25, arg / 256, arg % 256])
+  }
+  if arg < 4294967296 {
+    let b0 = (arg / 16777216) % 256
+    let b1 = (arg / 65536) % 256
+    let b2 = (arg / 256) % 256
+    let b3 = arg % 256
+    return Option::Some([base + 26, b0, b1, b2, b3])
+  }
+  return Option::None
+}
+
+fn cbor_encode_node(doc: CborDoc, idx: Int, depth: Int, bounds: DecodeBounds) : Option<List<Int>> {
+  if depth > bounds.max_depth || idx < 0 || idx >= doc.nodes.len() {
+    return Option::None
+  }
+  let node = doc.nodes[idx]
+  if node.kind == 0 {
+    return cbor_encode_head(0, node.int_val)
+  }
+  if node.kind == 1 {
+    if node.int_val >= 0 {
+      return Option::None
+    }
+    let mag = (-1) - node.int_val
+    return cbor_encode_head(1, mag)
+  }
+  if node.kind == 2 {
+    if !all_bytes_valid(node.bytes_val) {
+      return Option::None
+    }
+    let hdr = match cbor_encode_head(2, node.bytes_val.len()) {
+      Option::Some(h) => h,
+      Option::None => [],
+    }
+    if hdr.len() == 0 {
+      return Option::None
+    }
+    return Option::Some(list_concat(hdr, node.bytes_val))
+  }
+  if node.kind == 4 {
+    let hdr = match cbor_encode_head(4, node.children.len()) {
+      Option::Some(h) => h,
+      Option::None => [],
+    }
+    if hdr.len() == 0 {
+      return Option::None
+    }
+    let out = hdr
+    for i in 0..node.children.len() {
+      let child_bs = match cbor_encode_node(doc, node.children[i], depth + 1, bounds) {
+        Option::Some(bs) => bs,
+        Option::None => [],
+      }
+      if child_bs.len() == 0 {
+        return Option::None
+      }
+      let out = list_concat(out, child_bs)
+    }
+    return Option::Some(out)
+  }
+  return Option::None
+}
+
+pub fn cbor_encode(doc: CborDoc, bounds: DecodeBounds) : Option<List<Int>> {
+  if doc.nodes.len() > bounds.max_items {
+    return Option::None
+  }
+  let res = cbor_encode_node(doc, doc.root, 0, bounds)
+  return match res {
+    Option::Some(bs) => if bs.len() <= bounds.max_bytes { Option::Some(bs) } else { Option::None },
+    Option::None => Option::None,
+  }
+}
+
+struct CborHead {
+  major: Int,
+  arg: Int,
+  next_offset: Int,
+}
+
+fn cbor_decode_head(bytes: List<Int>, offset: Int) : Option<CborHead> {
+  if offset < 0 || offset >= bytes.len() {
+    return Option::None
+  }
+  let ib = bytes[offset]
+  if ib < 0 || ib > 255 {
+    return Option::None
+  }
+  let major = ib / 32
+  let addl = ib % 32
+  if addl < 24 {
+    return Option::Some(CborHead { major: major, arg: addl, next_offset: offset + 1 })
+  }
+  if addl == 24 {
+    if offset + 2 > bytes.len() {
+      return Option::None
+    }
+    let v = bytes[offset + 1]
+    // Canonical shortest-form check: must be >= 24
+    if v < 24 || v > 255 {
+      return Option::None
+    }
+    return Option::Some(CborHead { major: major, arg: v, next_offset: offset + 2 })
+  }
+  if addl == 25 {
+    if offset + 3 > bytes.len() {
+      return Option::None
+    }
+    let b0 = bytes[offset + 1]
+    let b1 = bytes[offset + 2]
+    if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 {
+      return Option::None
+    }
+    let v = b0 * 256 + b1
+    if v < 256 {
+      return Option::None
+    }
+    return Option::Some(CborHead { major: major, arg: v, next_offset: offset + 3 })
+  }
+  if addl == 26 {
+    if offset + 5 > bytes.len() {
+      return Option::None
+    }
+    let b0 = bytes[offset + 1]
+    let b1 = bytes[offset + 2]
+    let b2 = bytes[offset + 3]
+    let b3 = bytes[offset + 4]
+    if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255 {
+      return Option::None
+    }
+    let v = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+    if v < 65536 {
+      return Option::None
+    }
+    return Option::Some(CborHead { major: major, arg: v, next_offset: offset + 5 })
+  }
+  return Option::None
+}
+
+struct CborParseState {
+  ok: Bool,
+  nodes: List<CborNode>,
+  node_idx: Int,
+  next_offset: Int,
+}
+
+fn cbor_decode_rec(bytes: List<Int>, offset: Int, depth: Int, nodes: List<CborNode>, bounds: DecodeBounds) : CborParseState {
+  if depth > bounds.max_depth || nodes.len() >= bounds.max_items {
+    return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+  }
+  let head_opt = cbor_decode_head(bytes, offset)
+  let head = match head_opt {
+    Option::Some(h) => h,
+    Option::None => CborHead { major: -1, arg: -1, next_offset: -1 },
+  }
+  if head.next_offset < 0 {
+    return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+  }
+  if head.major == 0 {
+    let idx = nodes.len()
+    let next_nodes = list_push(nodes, CborNode { kind: 0, int_val: head.arg, bytes_val: [], children: [] })
+    return CborParseState { ok: true, nodes: next_nodes, node_idx: idx, next_offset: head.next_offset }
+  }
+  if head.major == 1 {
+    let idx = nodes.len()
+    let next_nodes = list_push(nodes, CborNode { kind: 1, int_val: (-1) - head.arg, bytes_val: [], children: [] })
+    return CborParseState { ok: true, nodes: next_nodes, node_idx: idx, next_offset: head.next_offset }
+  }
+  if head.major == 2 {
+    let start = head.next_offset
+    let end = start + head.arg
+    if end > bytes.len() {
+      return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+    }
+    let payload = list_slice(bytes, start, end)
+    if !all_bytes_valid(payload) {
+      return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+    }
+    let idx = nodes.len()
+    let next_nodes = list_push(nodes, CborNode { kind: 2, int_val: 0, bytes_val: payload, children: [] })
+    return CborParseState { ok: true, nodes: next_nodes, node_idx: idx, next_offset: end }
+  }
+  if head.major == 4 {
+    if head.arg > bounds.max_items {
+      return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+    }
+    let cur_nodes = nodes
+    let cur_off = head.next_offset
+    let child_indices : List<Int> = []
+    for i in 0..head.arg {
+      let st = cbor_decode_rec(bytes, cur_off, depth + 1, cur_nodes, bounds)
+      if !st.ok {
+        return st
+      }
+      let cur_nodes = st.nodes
+      let cur_off = st.next_offset
+      let child_indices = list_push(child_indices, st.node_idx)
+    }
+    if cur_nodes.len() >= bounds.max_items {
+      return CborParseState { ok: false, nodes: cur_nodes, node_idx: -1, next_offset: cur_off }
+    }
+    let idx = cur_nodes.len()
+    let next_nodes = list_push(cur_nodes, CborNode { kind: 4, int_val: 0, bytes_val: [], children: child_indices })
+    return CborParseState { ok: true, nodes: next_nodes, node_idx: idx, next_offset: cur_off }
+  }
+  return CborParseState { ok: false, nodes: nodes, node_idx: -1, next_offset: offset }
+}
+
+pub fn cbor_decode(bytes: List<Int>, bounds: DecodeBounds) : Option<CborDoc> {
+  if bytes.len() == 0 || bytes.len() > bounds.max_bytes {
+    return Option::None
+  }
+  let st = cbor_decode_rec(bytes, 0, 0, [], bounds)
+  if !st.ok || st.next_offset != bytes.len() {
+    return Option::None
+  }
+  return Option::Some(CborDoc {
+    nodes: st.nodes,
+    root: st.node_idx,
+  })
+}
+
+// ── 4. Canonical Binary Frame ──────────────────────────────────────────────
+
+fn frame_checksum(tag: Int, payload: List<Int>) : Int {
+  let acc = (2166136261 + tag * 16777619) % 4294967296
+  for i in 0..payload.len() {
+    let acc = ((acc * 16777619) + payload[i] + i + 1) % 4294967296
+  }
+  return acc
+}
+
+pub fn canon_encode_frame(tag: Int, payload: List<Int>) : Option<List<Int>> {
+  if tag < 0 || tag > 255 || !all_bytes_valid(payload) {
+    return Option::None
+  }
+  let len_bs = [
+  (payload.len() / 16777216) % 256,
+  (payload.len() / 65536) % 256,
+  (payload.len() / 256) % 256,
+  payload.len() % 256,
+  ]
+  let csum = frame_checksum(tag, payload)
+  let csum_bs = [
+  (csum / 16777216) % 256,
+  (csum / 65536) % 256,
+  (csum / 256) % 256,
+  csum % 256,
+  ]
+  // Magic: 0x56 0x43 ('V', 'C'), version: 1
+  let header = [86, 67, 1, tag]
+  let with_len = list_concat(header, len_bs)
+  let with_payload = list_concat(with_len, payload)
+  return Option::Some(list_concat(with_payload, csum_bs))
+}
+
+pub fn canon_decode_frame(bytes: List<Int>, max_len: Int) : Option<CanonFrame> {
+  if bytes.len() < 12 || max_len < 0 {
+    return Option::None
+  }
+  if !all_bytes_valid(bytes) {
+    return Option::None
+  }
+  if bytes[0] != 86 || bytes[1] != 67 || bytes[2] != 1 {
+    return Option::None
+  }
+  let tag = bytes[3]
+  let plen = bytes[4] * 16777216 + bytes[5] * 65536 + bytes[6] * 256 + bytes[7]
+  if plen < 0 || plen > max_len || bytes.len() != 12 + plen {
+    return Option::None
+  }
+  let payload = list_slice(bytes, 8, 8 + plen)
+  let c_off = 8 + plen
+  let got_csum = bytes[c_off] * 16777216 + bytes[c_off + 1] * 65536 + bytes[c_off + 2] * 256 + bytes[c_off + 3]
+  let expected = frame_checksum(tag, payload)
+  if got_csum != expected {
+    return Option::None
+  }
+  return Option::Some(CanonFrame {
+    version: 1,
+    tag: tag,
+    payload: payload,
+    checksum: got_csum,
+  })
+}

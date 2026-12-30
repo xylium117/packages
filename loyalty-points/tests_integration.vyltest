@@ -1,0 +1,51 @@
+/// Integration tests for `@veyll/loyalty-points`.
+
+use src::lib
+
+test fifo_and_lifo_redemption_opposite_order {
+  let lots: List<PointsLot> = [
+    PointsLot { lot_id: "L1", issued_at_day: 1, expires_at_day: 100, original_pts: 1000, remaining_pts: 1000, partner_id: "P1", cents_per_100pts: 100 },
+    PointsLot { lot_id: "L2", issued_at_day: 10, expires_at_day: 200, original_pts: 1000, remaining_pts: 1000, partner_id: "P2", cents_per_100pts: 200 },
+  ]
+
+  let fifo = redeem_from_lots(lots, ConsumeOrder::FIFO, 1200, 20, AccountStatus::Active)
+  assert fifo.succeeded
+  assert fifo.updated_lots[0].remaining_pts == 0
+  assert fifo.updated_lots[1].remaining_pts == 800
+  assert fifo.partner_clearing_cents == 1400
+
+  let lifo = redeem_from_lots(lots, ConsumeOrder::LIFO, 1200, 20, AccountStatus::Active)
+  assert lifo.succeeded
+  assert lifo.updated_lots[0].remaining_pts == 800
+  assert lifo.updated_lots[1].remaining_pts == 0
+  assert lifo.partner_clearing_cents == 2200
+}
+
+test expiry_sweep_and_breakage_forecast {
+  let lots: List<PointsLot> = [
+    PointsLot { lot_id: "OLD", issued_at_day: 1, expires_at_day: 30, original_pts: 500, remaining_pts: 500, partner_id: "P1", cents_per_100pts: 100 },
+    PointsLot { lot_id: "NEW", issued_at_day: 20, expires_at_day: 120, original_pts: 1000, remaining_pts: 1000, partner_id: "P1", cents_per_100pts: 100 },
+  ]
+  let swept = expire_lots_at_day(lots, 50)
+  assert swept[0].remaining_pts == 0
+  assert swept[1].remaining_pts == 1000
+
+  let bf = forecast_breakage(swept, 50, 80, 2000)
+  assert bf.total_active_pts == 1000
+  assert bf.expected_breakage_pts == 200
+  assert bf.liability_cents == 800
+}
+
+test branch_fraud_freeze_and_redemption_guard {
+  let frozen = eval_freeze_for_fraud(AccountStatus::Active, 9000, 7500)
+  let is_frozen = match frozen {
+    AccountStatus::FrozenFraud => true,
+    _ => false,
+  }
+  assert is_frozen
+  assert eval_redeem_points(1000, 200, frozen) == 1000
+  assert eval_redeem_points(1000, 200, AccountStatus::Active) == 800
+  freeze_for_fraud(9000, 7500)
+  redeem_points_tx(1000, 200)
+  revert_points_tx(1000)
+}

@@ -1,0 +1,57 @@
+/// Integration & Replay Verification Suite for `@veyll/cache-cluster`.
+
+use src::lib
+
+fn verify_read_through_and_hot_replication() : Bool {
+  let c = cluster_new(["s0", "s1", "s2"], 8, 2, 2)
+  let c = seed_backing_store(c, "hot:item", "v99")
+
+  let g1 = get_read_through(c, "hot:item", 100, 1)
+  let c = g1[0]
+  let r1 = g1[1]
+  let g2 = get_read_through(c, "hot:item", 100, 2)
+  let c = g2[0]
+  let r2 = g2[1]
+  if r1.hit || !r2.hit { return false }
+
+  let c_fail = set_shard_health(c, r2.served_by_shard, false)
+  let g3 = get_read_through(c_fail, "hot:item", 100, 3)
+  let r3 = g3[1]
+  return r3.hit && r3.from_hot_replica && r3.value == "v99"
+}
+
+fn verify_write_behind_and_singleflight() : Bool {
+  let c = cluster_new(["s0", "s1"], 4, 3, 2)
+  let p1 = put_write_behind(c, "k1", "v1", 50, 10)
+  let c = p1[0]
+  let ok1 = p1[1]
+  let p2 = put_write_behind(c, "k2", "v2", 50, 10)
+  let c = p2[0]
+  let ok2 = p2[1]
+  if !ok1 || !ok2 { return false }
+
+  let fl = flush_write_behind_batch(c)
+  let c = fl[0]
+  let batch = fl[1]
+  if batch.flushed_keys.len() != 2 { return false }
+
+  let sf1 = begin_singleflight(c, "miss:key")
+  let c = sf1[0]
+  let coal1 = sf1[1]
+  let sf2 = begin_singleflight(c, "miss:key")
+  let c = sf2[0]
+  let coal2 = sf2[1]
+  return !coal1 && coal2 && c.coalesced_total == 1
+}
+
+test verified_hot_key_and_write_behind {
+  assert verify_read_through_and_hot_replication()
+  assert verify_write_behind_and_singleflight()
+  cache_insert_key()
+  queue_write_behind(2)
+  flush_write_behind(2)
+  replicate_hot_key(1)
+  assert TotalCachedKeys(4) == 1
+  assert DirtyWriteBehindKeys(4) == 0
+  assert HotKeyReplicas(4) == 1
+}

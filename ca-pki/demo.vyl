@@ -1,0 +1,39 @@
+/// End-to-end demonstration of `@veyll/ca-pki`.
+
+use src::lib
+
+fn unwrap_pki(opt: Option<PkiAuthority>, fb: PkiAuthority) : PkiAuthority {
+  return match opt {
+    Option::Some(p) => p,
+    Option::None => fb,
+  }
+}
+
+fn is_valid_status(st: CertStatus) : Bool {
+  return match st {
+    CertStatus::Valid => true,
+    CertStatus::Revoked => false,
+    CertStatus::Expired => false,
+  }
+}
+
+fn run_ca_pki_demo() : Bool {
+  let p0 = pki_new("Veyll Root CA", "internal.veyll", 3600000, 1000)
+  let p1 = unwrap_pki(issue_intermediate_ca(p0, "Prod Intermediate", "PUB-INT-1", "SER-0", 7200000, 1100), p0)
+  let csr = CsrRequest {
+    common_name: "api.internal.veyll",
+    san_domain: "api.internal.veyll",
+    public_key: "PUB-LEAF-1",
+    issuer_serial: "SER-1",
+    requested_ttl_ms: 1800000,
+  }
+  let p2 = unwrap_pki(submit_csr_and_issue(p1, csr, 1200), p1)
+  let st_ok = verify_cert_chain(p2, "SER-2", 1500)
+  let staple = generate_ocsp_staple(p2, "SER-2", 1500, 60000)
+
+  return is_valid_status(st_ok) && is_valid_status(staple.status)
+}
+
+test demo_ca_pki_lifecycle {
+  assert run_ca_pki_demo()
+}

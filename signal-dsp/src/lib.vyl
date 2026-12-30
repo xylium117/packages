@@ -1,0 +1,362 @@
+/// `@veyll/signal-dsp` — Real-Time Deterministic DSP Suite (Weave).
+
+use std::math
+use std::collections
+
+state DspFrameCount(t) : Int = 0
+state RingBuffered(t) : Int = 0
+state RingCapacity(t) : Int = 4096
+state ParsevalErrMicro(t) : Int = 0
+state ParsevalTolMicro(t) : Int = 1000
+
+constraint FrameCountNonNeg {
+  forall t: DspFrameCount(t) >= 0
+}
+
+constraint RingBounded {
+  forall t: RingBuffered(t) >= 0 && RingBuffered(t) <= RingCapacity(t)
+}
+
+constraint ParsevalBounded {
+  forall t: ParsevalErrMicro(t) >= 0 && ParsevalErrMicro(t) <= ParsevalTolMicro(t)
+}
+
+branch record_dsp_frame(frames: Int, buffered: Int, parseval_err_u: Int) {
+  commit ~> DspFrameCount(t + 1) = DspFrameCount(t) + frames
+  commit ~> RingBuffered(t + 1) = buffered
+  commit ~> ParsevalErrMicro(t + 1) = parseval_err_u
+  revert ~> DspFrameCount(t + 1) = DspFrameCount(t)
+  revert ~> RingBuffered(t + 1) = RingBuffered(t)
+  revert ~> ParsevalErrMicro(t + 1) = ParsevalErrMicro(t)
+}
+
+pub enum WindowType {
+  Rect,
+  Hann,
+  Hamming,
+  Blackman,
+}
+
+pub struct Cpx {
+  re: Float,
+  im: Float,
+}
+
+pub struct BiquadCoeffs {
+  b0: Float,
+  b1: Float,
+  b2: Float,
+  a1: Float,
+  a2: Float,
+}
+
+pub struct SpectralMetrics {
+  total_energy_time: Float,
+  total_energy_freq: Float,
+  parseval_rel_err: Float,
+  peak_bin: Int,
+  spectral_centroid_bin: Float,
+}
+
+fn pi_val() : Float {
+  return 3.141592653589793
+}
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+fn sin_approx(x_in: Float) : Float {
+  let pi = pi_val()
+  let two_pi = 2.0 * pi
+  let x = x_in
+  while x > pi {
+    let x = x - two_pi
+  }
+  while x < -pi {
+    let x = x + two_pi
+  }
+  if x > pi * 0.5 {
+    let x = pi - x
+  } else if x < -pi * 0.5 {
+    let x = -pi - x
+  }
+  let x2 = x * x
+  let x3 = x2 * x
+  let x5 = x3 * x2
+  let x7 = x5 * x2
+  let x9 = x7 * x2
+  return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0
+}
+
+fn cos_approx(x_in: Float) : Float {
+  return sin_approx(x_in + pi_val() * 0.5)
+}
+
+pub fn atan2_approx(y: Float, x: Float) : Float {
+  let pi = pi_val()
+  if x == 0.0 && y == 0.0 {
+    return 0.0
+  }
+  let ax = abs_f(x)
+  let ay = abs_f(y)
+  let mn = if ax < ay { ax } else { ay }
+  let mx = if ax > ay { ax } else { ay }
+  let a = mn / mx
+  let s = a * a
+  let r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a
+  let r2 = if ay > ax { pi * 0.5 - r } else { r }
+  let r3 = if x < 0.0 { pi - r2 } else { r2 }
+  if y < 0.0 {
+    return -r3
+  }
+  return r3
+}
+
+pub fn make_window(n: Int, kind: WindowType) : List<Float> {
+  let w : List<Float> = []
+  if n <= 0 {
+    return w
+  }
+  if n == 1 {
+    return [1.0]
+  }
+  let pi = pi_val()
+  let denom = int_to_float(n - 1)
+  let i = 0
+  while i < n {
+    let phase = (2.0 * pi * int_to_float(i)) / denom
+    let val = match kind {
+      WindowType::Rect => 1.0,
+      WindowType::Hann => 0.5 * (1.0 - cos_approx(phase)),
+      WindowType::Hamming => 0.54 - 0.46 * cos_approx(phase),
+      WindowType::Blackman => 0.42 - 0.5 * cos_approx(phase) + 0.08 * cos_approx(2.0 * phase),
+    }
+    let w = push(w, val)
+    let i = i + 1
+  }
+  return w
+}
+
+pub fn apply_window(sig: List<Float>, win: List<Float>) : List<Float> {
+  let n = if sig.len() < win.len() { sig.len() } else { win.len() }
+  let out : List<Float> = []
+  let i = 0
+  while i < n {
+    let out = push(out, sig[i] * win[i])
+    let i = i + 1
+  }
+  return out
+}
+
+pub fn design_fir_lowpass(taps: Int, cutoff_norm: Float, kind: WindowType) : List<Float> {
+  // cutoff_norm in (0, 0.5) where 0.5 is Nyquist.
+  if taps <= 0 {
+    return []
+  }
+  let win = make_window(taps, kind)
+  let pi = pi_val()
+  let mid = int_to_float(taps - 1) * 0.5
+  let h : List<Float> = []
+  let sum = 0.0
+  let i = 0
+  while i < taps {
+    let m = int_to_float(i) - mid
+    let sinc = if abs_f(m) < 0.000001 {
+      2.0 * cutoff_norm
+    } else {
+      sin_approx(2.0 * pi * cutoff_norm * m) / (pi * m)
+    }
+    let coeff = sinc * win[i]
+    let h = push(h, coeff)
+    let sum = sum + coeff
+    let i = i + 1
+  }
+  if abs_f(sum) < 0.000001 {
+    return h
+  }
+  let norm : List<Float> = []
+  let j = 0
+  while j < taps {
+    let norm = push(norm, h[j] / sum)
+    let j = j + 1
+  }
+  return norm
+}
+
+pub fn apply_fir(sig: List<Float>, kernel: List<Float>) : List<Float> {
+  let n = sig.len()
+  let k_len = kernel.len()
+  let out : List<Float> = []
+  let i = 0
+  while i < n {
+    let acc = 0.0
+    let k = 0
+    while k < k_len {
+      if i - k >= 0 {
+        let acc = acc + kernel[k] * sig[i - k]
+      }
+      let k = k + 1
+    }
+    let out = push(out, acc)
+    let i = i + 1
+  }
+  return out
+}
+
+pub fn design_biquad_lowpass(sample_rate_hz: Float, cutoff_hz: Float, q_factor: Float) : BiquadCoeffs {
+  let pi = pi_val()
+  let w0 = 2.0 * pi * (cutoff_hz / sample_rate_hz)
+  let cos_w0 = cos_approx(w0)
+  let sin_w0 = sin_approx(w0)
+  let alpha = sin_w0 / (2.0 * q_factor)
+  let a0 = 1.0 + alpha
+  return BiquadCoeffs {
+    b0: ((1.0 - cos_w0) * 0.5) / a0,
+    b1: (1.0 - cos_w0) / a0,
+    b2: ((1.0 - cos_w0) * 0.5) / a0,
+    a1: (-2.0 * cos_w0) / a0,
+    a2: (1.0 - alpha) / a0,
+  }
+}
+
+pub fn apply_biquad(sig: List<Float>, c: BiquadCoeffs) : List<Float> {
+  let out : List<Float> = []
+  let z1 = 0.0
+  let z2 = 0.0
+  let i = 0
+  while i < sig.len() {
+    let x = sig[i]
+    let y = c.b0 * x + z1
+    let z1 = c.b1 * x - c.a1 * y + z2
+    let z2 = c.b2 * x - c.a2 * y
+    let out = push(out, y)
+    let i = i + 1
+  }
+  return out
+}
+
+pub fn resample_linear(sig: List<Float>, target_len: Int) : List<Float> {
+  let n = sig.len()
+  if n == 0 || target_len <= 0 {
+    return []
+  }
+  if n == 1 || target_len == 1 {
+    return [sig[0]]
+  }
+  let out : List<Float> = []
+  let scale = int_to_float(n - 1) / int_to_float(target_len - 1)
+  let i = 0
+  while i < target_len {
+    let pos = int_to_float(i) * scale
+    let idx = 0
+    while idx + 1 < n && int_to_float(idx + 1) <= pos {
+      let idx = idx + 1
+    }
+    let frac = pos - int_to_float(idx)
+    let v0 = sig[idx]
+    let v1 = if idx + 1 < n { sig[idx + 1] } else { v0 }
+    let out = push(out, v0 + frac * (v1 - v0))
+    let i = i + 1
+  }
+  return out
+}
+
+pub fn unwrap_phase(phases: List<Float>) : List<Float> {
+  let n = phases.len()
+  if n == 0 {
+    return []
+  }
+  let pi = pi_val()
+  let two_pi = 2.0 * pi
+  let out : List<Float> = [phases[0]]
+  let offset = 0.0
+  let i = 1
+  while i < n {
+    let diff = phases[i] - phases[i - 1]
+    if diff > pi {
+      let offset = offset - two_pi
+    } else if diff < -pi {
+      let offset = offset + two_pi
+    }
+    let out = push(out, phases[i] + offset)
+    let i = i + 1
+  }
+  return out
+}
+
+pub fn dft_complex(sig: List<Float>) : List<Cpx> {
+  let n = sig.len()
+  let out : List<Cpx> = []
+  if n == 0 {
+    return out
+  }
+  let pi = pi_val()
+  let k = 0
+  while k < n {
+    let re = 0.0
+    let im = 0.0
+    let t = 0
+    while t < n {
+      let angle = -2.0 * pi * int_to_float(k * t) / int_to_float(n)
+      let re = re + sig[t] * cos_approx(angle)
+      let im = im + sig[t] * sin_approx(angle)
+      let t = t + 1
+    }
+    let out = push(out, Cpx { re: re, im: im })
+    let k = k + 1
+  }
+  return out
+}
+
+pub fn compute_spectral_metrics(sig: List<Float>) : SpectralMetrics {
+  let n = sig.len()
+  if n == 0 {
+    return SpectralMetrics {
+      total_energy_time: 0.0,
+      total_energy_freq: 0.0,
+      parseval_rel_err: 0.0,
+      peak_bin: 0,
+      spectral_centroid_bin: 0.0,
+    }
+  }
+  let e_time = 0.0
+  let i = 0
+  while i < n {
+    let e_time = e_time + sig[i] * sig[i]
+    let i = i + 1
+  }
+  let spec = dft_complex(sig)
+  let e_freq = 0.0
+  let peak_bin = 0
+  let peak_mag2 = -1.0
+  let weighted_sum = 0.0
+  let mag_sum = 0.0
+  let k = 0
+  while k < n {
+    let mag2 = spec[k].re * spec[k].re + spec[k].im * spec[k].im
+    let e_freq = e_freq + mag2
+    if mag2 > peak_mag2 {
+      let peak_mag2 = mag2
+      let peak_bin = k
+    }
+    let mag = sqrt_f(mag2)
+    let weighted_sum = weighted_sum + int_to_float(k) * mag
+    let mag_sum = mag_sum + mag
+    let k = k + 1
+  }
+  let e_freq_norm = e_freq / int_to_float(n)
+  let rel_err = abs_f(e_time - e_freq_norm) / (e_time + 0.000001)
+  let centroid = if mag_sum > 0.000001 { weighted_sum / mag_sum } else { 0.0 }
+
+  return SpectralMetrics {
+    total_energy_time: e_time,
+    total_energy_freq: e_freq_norm,
+    parseval_rel_err: rel_err,
+    peak_bin: peak_bin,
+    spectral_centroid_bin: centroid,
+  }
+}

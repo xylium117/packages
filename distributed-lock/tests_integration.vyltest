@@ -1,0 +1,58 @@
+/// Integration & Replay Verification Suite (● VERIFIED) for `@veyll/distributed-lock`.
+
+use src::lib
+
+fn check_fencing_and_lease_expiry() : Bool {
+  let s0 = lock_service_new()
+  let r1 = lock_acquire(s0, "shard-0", "c1", 5)
+  let r2 = lock_acquire(r1.service, "shard-0", "c2", 10)
+  let s_exp_opt = lock_advance_tick(r2.service, 5)
+  if s_exp_opt.is_none() { return false }
+  let s_exp = match s_exp_opt { Option::Some(s) => s, Option::None => r2.service }
+  let c1_valid = verify_fencing_token(s_exp, "shard-0", 1)
+  let c2_valid = verify_fencing_token(s_exp, "shard-0", 2)
+  return !c1_valid && c2_valid && verify_audit_replay_monotonic(s_exp.audit_log)
+}
+
+fn check_deadlock_detection_prevents_cycle() : Bool {
+  let s0 = lock_service_new()
+  let a1 = lock_acquire(s0, "res-A", "client-1", 20)
+  let a2 = lock_acquire(a1.service, "res-B", "client-2", 20)
+  let w1 = lock_acquire(a2.service, "res-B", "client-1", 20)
+  let is_queued = match w1.status { AcquireStatus::Queued => true, _ => false }
+  let w2 = lock_acquire(w1.service, "res-A", "client-2", 20)
+  let is_deadlock = match w2.status { AcquireStatus::DeadlockRejected => true, _ => false }
+  return is_queued && is_deadlock
+}
+
+fn check_semaphore_and_renewal() : Bool {
+  let s0_opt = lock_register_resource(lock_service_new(), "sem", 2)
+  if s0_opt.is_none() { return false }
+  let s0 = match s0_opt { Option::Some(s) => s, Option::None => lock_service_new() }
+  let g1 = lock_acquire(s0, "sem", "c1", 5)
+  let g2 = lock_acquire(g1.service, "sem", "c2", 5)
+  let g3 = lock_acquire(g2.service, "sem", "c3", 5)
+  let s_ren_opt = lock_renew(g3.service, "sem", "c1", g1.fencing_token, 20)
+  if s_ren_opt.is_none() { return false }
+  let s_ren = match s_ren_opt { Option::Some(s) => s, Option::None => g3.service }
+  let g3_q = match g3.status { AcquireStatus::Queued => true, _ => false }
+  return g3_q && verify_fencing_token(s_ren, "sem", g1.fencing_token)
+}
+
+test verified_fencing_and_lease_expiry {
+  assert check_fencing_and_lease_expiry()
+  acquire_mutex_branch(1, 2)
+  assert FencingToken(1) >= PrevFencingToken(1)
+}
+
+test verified_deadlock_prevention {
+  assert check_deadlock_detection_prevents_cycle()
+  record_wait_graph(0)
+  assert WaitGraphCycles(1) == 0
+}
+
+test verified_semaphore_and_renewal {
+  assert check_semaphore_and_renewal()
+  acquire_sem_branch(2, 4, 3)
+  assert SemaphoreUsed(1) <= SemaphoreCapacity(1)
+}

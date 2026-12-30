@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/snapshot-delta"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Binary structural-delta encoder (bsdiff/xdelta-style) over VirtualFs snapshots with checksummed patch chains"
+license = "MIT OR Apache-2.0"
+keywords = ["delta", "bsdiff", "xdelta", "snapshot", "virtualfs", "strand"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+MonotonicSnapshotId = "forall t: LatestSnapshotId(t) >= 0"
+NonNegativeChainLen = "forall t: ChainLen(t) >= 0"
+ValidBlockSize = "forall t: BlockSize(t) >= 1"
+NonNegativeDeltaBytes = "forall t: TotalDeltaBytes(t) >= 0"

@@ -1,0 +1,78 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/cron-laws`.
+
+use std::time
+use src::lib
+
+// Adversarial branch: double-execution in a single slot must be PRUNED by SingleRunPerSlot.
+branch adversarial_double_slot_run() {
+  commit ~> SlotRuns(t + 1) = 2
+  revert ~> SlotRuns(t + 1) = SlotRuns(t)
+}
+
+// Adversarial branch: unresolved DST ambiguity must be PRUNED by DstDeterminism.
+branch adversarial_dst_ambiguity() {
+  commit ~> DstAmbiguousUnresolved(t + 1) = 1
+  revert ~> DstAmbiguousUnresolved(t + 1) = DstAmbiguousUnresolved(t)
+}
+
+// Adversarial branch: exceeding catch-up cap must be PRUNED by CatchupBounded.
+branch adversarial_catchup_storm() {
+  commit ~> CatchupBacklog(t + 1) = 12
+  revert ~> CatchupBacklog(t + 1) = CatchupBacklog(t)
+}
+
+test pruned_cron_violations {
+  adversarial_double_slot_run()
+  assert SlotRuns(1) == 1
+  adversarial_dst_ambiguity()
+  assert DstAmbiguousUnresolved(2) == 0
+  adversarial_catchup_storm()
+  assert CatchupBacklog(3) == 0
+}
+
+test counterexamples_calendar_dst_and_slots {
+  // Feb 29 on non-leap year 2026 or 1900
+  let bad_feb = CalendarDateTime {
+    year: 2026,
+    month: 2,
+    day: 29,
+    hour: 12,
+    minute: 0,
+    second: 0,
+    is_leap_second: false,
+  }
+  assert !calendar_datetime_valid(bad_feb)
+
+  // Invalid leap second at 12:00:60 on March 15
+  let bad_leap_sec = CalendarDateTime {
+    year: 2026,
+    month: 3,
+    day: 15,
+    hour: 12,
+    minute: 0,
+    second: 60,
+    is_leap_second: true,
+  }
+  assert !calendar_datetime_valid(bad_leap_sec)
+
+  // Double run in a slot
+  let double_slot = CronSlot {
+    slot_epoch_sec: 1700000000,
+    run_count: 2,
+    in_dst_gap: false,
+    in_dst_fold: false,
+    fold_pass: 0,
+  }
+  assert !single_run_per_slot(double_slot)
+
+  // Fold pass mismatch
+  let wrong_fold = CronSlot {
+    slot_epoch_sec: 1762066800,
+    run_count: 1,
+    in_dst_gap: false,
+    in_dst_fold: true,
+    fold_pass: 2,
+  }
+  assert !dst_slot_deterministic(wrong_fold, DstPolicy::FoldFirstOnly)
+  assert !recurrence_window_valid(100, 100, 60)
+}

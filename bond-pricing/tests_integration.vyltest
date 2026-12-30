@@ -1,0 +1,69 @@
+/// Integration tests for `@veyll/bond-pricing`.
+
+use src::lib
+
+test bootstrapped_zero_curve_prices_par_bond {
+  let par_rates: List<Float> = [0.05, 0.05, 0.05, 0.05]
+  let tenors: List<Float> = [0.5, 1.0, 1.5, 2.0]
+  let curve = bootstrap_zero_curve(par_rates, tenors, 2)
+  assert curve.len() == 4
+
+  let bond = BondSpec {
+    face_value: 100.0,
+    coupon_rate: 0.05,
+    freq_per_year: 2,
+    maturity_years: 2.0,
+    day_count: DayCountConv::Thirty360,
+  }
+  let res = price_bond_with_analytics(bond, curve, 0.05, 0, 180)
+  let err = res.dirty_price - 100.0
+  if err < 0.0 {
+    let err = -err
+  }
+  assert err < 0.01
+  assert res.macaulay_duration > 1.8
+  assert res.convexity > 0.0
+}
+
+test accrued_interest_plus_clean_equals_dirty {
+  let curve: List<YieldCurvePoint> = [
+    YieldCurvePoint { tenor_years: 0.5, zero_rate: 0.04 },
+    YieldCurvePoint { tenor_years: 2.0, zero_rate: 0.05 },
+  ]
+  let bond = BondSpec {
+    face_value: 1000.0,
+    coupon_rate: 0.06,
+    freq_per_year: 2,
+    maturity_years: 2.0,
+    day_count: DayCountConv::ACT365,
+  }
+  let res = price_bond_with_analytics(bond, curve, 0.045, 90, 180)
+  let recon = res.clean_price + res.accrued_interest
+  let diff = recon - res.dirty_price
+  if diff < 0.0 {
+    let diff = -diff
+  }
+  assert diff < 0.0001
+  assert res.accrued_interest > 14.9
+}
+
+test oas_bisection_recovers_positive_spread {
+  let curve: List<YieldCurvePoint> = [
+    YieldCurvePoint { tenor_years: 0.5, zero_rate: 0.04 },
+    YieldCurvePoint { tenor_years: 2.0, zero_rate: 0.04 },
+  ]
+  let bond = BondSpec {
+    face_value: 1000.0,
+    coupon_rate: 0.04,
+    freq_per_year: 2,
+    maturity_years: 2.0,
+    day_count: DayCountConv::Thirty360,
+  }
+  let oas = solve_oas_bps(bond, curve, 980.0, 50)
+  assert oas.oas_bps > 90.0
+  let res_err = oas.residual
+  if res_err < 0.0 {
+    let res_err = -res_err
+  }
+  assert res_err < 0.05
+}

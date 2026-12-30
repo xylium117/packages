@@ -1,0 +1,73 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/saga-laws`.
+
+use std::io
+use std::graph
+use src::lib
+
+// Adversarial branch: two pivots in one saga must be PRUNED by AtMostOnePivot.
+branch adversarial_double_pivot() {
+  commit ~> PivotCount(t + 1) = 2
+  revert ~> PivotCount(t + 1) = PivotCount(t)
+}
+
+// Adversarial branch: incomplete compensation on abort must be PRUNED by CompensationCompleteness.
+branch adversarial_incomplete_compensation() {
+  commit ~> SagaAborted(t + 1) = 1
+  commit ~> AppliedBeforeAbort(t + 1) = 3
+  commit ~> CompensatedSteps(t + 1) = 2
+  revert ~> SagaAborted(t + 1) = SagaAborted(t)
+  revert ~> AppliedBeforeAbort(t + 1) = AppliedBeforeAbort(t)
+  revert ~> CompensatedSteps(t + 1) = CompensatedSteps(t)
+}
+
+// Adversarial branch: out-of-order compensation must be PRUNED by ReverseOrderPreserved.
+branch adversarial_forward_compensation() {
+  commit ~> ReverseOrderViolations(t + 1) = 1
+  revert ~> ReverseOrderViolations(t + 1) = ReverseOrderViolations(t)
+}
+
+// Adversarial branch: dirty read leak must be PRUNED by SemanticIsolationPreserved.
+branch adversarial_dirty_read() {
+  commit ~> DirtyReadLeaks(t + 1) = 1
+  revert ~> DirtyReadLeaks(t + 1) = DirtyReadLeaks(t)
+}
+
+test pruned_adversarial_saga_branches {
+  adversarial_double_pivot()
+  assert PivotCount(1) == 1
+  adversarial_incomplete_compensation()
+  assert SagaAborted(2) == 0
+  adversarial_forward_compensation()
+  assert ReverseOrderViolations(3) == 0
+  adversarial_dirty_read()
+  assert DirtyReadLeaks(4) == 0
+}
+
+test counterexamples_saga_violations {
+  // Compensatable step after pivot is invalid
+  let bad_order = [
+    SagaStep { name: "pivot", kind: StepKind::Pivot, applied: true, compensated: false, semantic_locked: true },
+    SagaStep { name: "late_comp", kind: StepKind::Compensatable, applied: false, compensated: false, semantic_locked: true },
+  ]
+  assert !saga_pivot_boundary_valid(bad_order)
+
+  // Two pivots invalid
+  let two_pivots = [
+    SagaStep { name: "p1", kind: StepKind::Pivot, applied: true, compensated: false, semantic_locked: true },
+    SagaStep { name: "p2", kind: StepKind::Pivot, applied: true, compensated: false, semantic_locked: true },
+  ]
+  assert !saga_pivot_boundary_valid(two_pivots)
+
+  // Forward order instead of LIFO reverse order
+  let a1 = saga_action_new("s1", "f1", "u1")
+  let a2 = saga_action_new("s2", "f2", "u2")
+  let log = saga_log_apply(saga_log_apply(saga_log_new(), a1), a2)
+  assert !saga_reverse_compensation_complete(log, ["u1", "u2"])
+
+  // Cyclic saga graph
+  let cyc = graph_add_edge(graph_add_edge(graph_new(), "a", "b"), "b", "a")
+  assert !saga_dag_acyclic(cyc)
+
+  // Semantic isolation failure
+  assert !semantic_isolation_valid(bad_order, true)
+}

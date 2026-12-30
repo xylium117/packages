@@ -1,0 +1,85 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/retention-laws`.
+
+use std::time
+use std::graph
+use src::lib
+
+// Adversarial branch: deleting under legal hold must be PRUNED by LegalHoldOverridesDelete.
+branch adversarial_delete_under_hold() {
+  commit ~> LegalHoldActive(t + 1) = 1
+  commit ~> Deleted(t + 1) = 1
+  revert ~> LegalHoldActive(t + 1) = LegalHoldActive(t)
+  revert ~> Deleted(t + 1) = Deleted(t)
+}
+
+// Adversarial branch: deleting without archival must be PRUNED by ArchiveBeforeDelete.
+branch adversarial_delete_unarchived() {
+  commit ~> Archived(t + 1) = 0
+  commit ~> AgeTicks(t + 1) = 100
+  commit ~> Deleted(t + 1) = 1
+  revert ~> Archived(t + 1) = Archived(t)
+  revert ~> AgeTicks(t + 1) = AgeTicks(t)
+  revert ~> Deleted(t + 1) = Deleted(t)
+}
+
+// Adversarial branch: leaving orphan children on delete must be PRUNED by CascadeErasureComplete.
+branch adversarial_orphan_children() {
+  commit ~> Deleted(t + 1) = 1
+  commit ~> AgeTicks(t + 1) = 100
+  commit ~> OrphanChildren(t + 1) = 2
+  revert ~> Deleted(t + 1) = Deleted(t)
+  revert ~> AgeTicks(t + 1) = AgeTicks(t)
+  revert ~> OrphanChildren(t + 1) = OrphanChildren(t)
+}
+
+test pruned_retention_violations {
+  adversarial_delete_under_hold()
+  assert Deleted(1) == 0
+  adversarial_delete_unarchived()
+  assert Deleted(2) == 0
+  adversarial_orphan_children()
+  assert OrphanChildren(3) == 0
+}
+
+test counterexamples_retention_and_cascade {
+  let pol = RetentionPolicy {
+    min_audit_ticks: 30,
+    warm_after_ticks: 7,
+    cold_after_ticks: 90,
+    max_ttl_ticks: 365,
+    require_archive_before_delete: true,
+  }
+
+  // Early delete before min_audit_ticks
+  let early = RecordState {
+    record_id: "r1",
+    created_tick: 0,
+    current_tick: 15,
+    tier: Tier::Purged,
+    archived: true,
+    legal_hold: false,
+    deleted: true,
+  }
+  assert !can_delete(early, pol)
+  assert !record_compliant(early, pol)
+
+  // Expired past max_ttl without legal hold and not deleted
+  let stale = RecordState {
+    record_id: "r2",
+    created_tick: 0,
+    current_tick: 400,
+    tier: Tier::Cold,
+    archived: true,
+    legal_hold: false,
+    deleted: false,
+  }
+  assert must_purge(stale, pol)
+  assert !record_compliant(stale, pol)
+
+  // Regressing tier transition Cold -> Hot
+  assert !tier_transition_legal(Tier::Cold, Tier::Hot)
+
+  // Incomplete cascade erasure (missing invoice-1)
+  let g = graph_add_edge(graph_add_edge(graph_new(), "user-1", "order-1"), "order-1", "invoice-1")
+  assert !cascade_erasure_complete(g, "user-1", ["user-1", "order-1"])
+}

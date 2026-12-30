@@ -1,0 +1,70 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/tax-bounds`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch adversarial_excess_loss_offset(extra: Int) {
+  commit ~> AppliedLossOffset(t + 1) = MaxLossOffsetCap(t) + extra
+  revert ~> AppliedLossOffset(t + 1) = 0
+}
+
+branch adversarial_unreconciled_withholding(delta: Int) {
+  commit ~> WithheldTax(t + 1) = WithheldTax(t) + delta
+  revert ~> WithheldTax(t + 1) = WithheldTax(t)
+}
+
+branch adversarial_tax_exceeds_income(extra: Int) {
+  commit ~> TaxLiability(t + 1) = GrossIncome(t) + extra
+  revert ~> TaxLiability(t + 1) = TaxLiability(t)
+}
+
+test pruned_tax_violations {
+  adversarial_excess_loss_offset(5000)
+  assert AppliedLossOffset(1) == 0
+  adversarial_unreconciled_withholding(1000)
+  assert WithheldTax(2) == 22000
+  adversarial_tax_exceeds_income(100)
+  assert TaxLiability(3) == 25000
+}
+
+test counterexamples_brackets_and_withholding_40 {
+  let regressive = [
+    TaxBracket { lower_bound: decimal_zero(), upper_bound: decimal_cents(2000000), rate_bps: 3000, is_top_bracket: false },
+    TaxBracket { lower_bound: decimal_cents(2000000), upper_bound: decimal_zero(), rate_bps: 1000, is_top_bracket: true },
+  ]
+  assert !brackets_well_formed(regressive)
+
+  for k in 1..41 {
+    let bad_rec = WithholdingRecord {
+      tax_liability: decimal_cents(250000),
+      withheld_amount: decimal_cents(200000),
+      estimated_payments: decimal_cents(20000),
+      net_balance_due: decimal_cents(30000 + k * 100),
+    }
+    assert !withholding_reconciled(bad_rec)
+  }
+}
+
+test counterexamples_vat_and_carryforward_40 {
+  for k in 1..21 {
+    let bad_rc = VatInvoice {
+      net_amount: decimal_cents(500000),
+      vat_rate_bps: 2000,
+      is_reverse_charge: true,
+      supplier_charged_vat: decimal_cents(k * 100),
+      recipient_output_vat: decimal_cents(100000),
+      recipient_input_credit: decimal_cents(100000),
+    }
+    assert !vat_invoice_valid(bad_rc)
+
+    let over_cap = LossCarryforward {
+      gross_taxable_before_loss: decimal_cents(1000000),
+      available_loss_pool: decimal_cents(1200000),
+      max_offset_pct_bps: 8000,
+      applied_loss: decimal_cents(800000 + k * 1000),
+      remaining_loss_pool: decimal_cents(400000 - k * 1000),
+    }
+    assert !carryforward_loss_valid(over_cap)
+  }
+}

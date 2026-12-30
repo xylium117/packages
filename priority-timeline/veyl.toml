@@ -1,0 +1,18 @@
+[package]
+name = "@core/priority-timeline"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic discrete-event scheduler supporting calendar queues, pairing/binary heaps, tie-breaking (tick, priority, seq_id), cancellation, and rescheduling."
+license = "MIT OR Apache-2.0"
+keywords = ["scheduler", "discrete-event", "binary-heap", "pairing-heap", "calendar-queue", "timeline"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+MonotonicSimTick = "forall t: SimTick(t) >= 0"
+NonNegativePending = "forall t: PendingEvents(t) >= 0"
+NonNegativeDispatched = "forall t: DispatchedEvents(t) >= 0"
+NonNegativeCancelled = "forall t: CancelledEvents(t) >= 0"
+PositiveSeqId = "forall t: NextSeqId(t) >= 1"

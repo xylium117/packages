@@ -1,0 +1,27 @@
+[package]
+name = "@veyll/job-scheduler"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Distributed DAG workflow and cron scheduler with worker leases, priorities, backfills, retries, SLAs, and dead-letter queues."
+license = "MIT OR Apache-2.0"
+keywords = ["scheduler", "dag", "cron", "leases", "dlq", "backfill", "sla"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/schedule-laws" = { version = "1.0.0", path = "../schedule-laws" }
+"@veyll/lease-timer" = { version = "1.0.0", path = "../lease-timer" }
+"@veyll/retry-backoff" = { version = "1.0.0", path = "../retry-backoff" }
+
+[constraints]
+NonNegativeLeases = "forall t: ActiveLeases(t) >= 0"
+LeaseCapacity = "forall t: ActiveLeases(t) <= MaxLeases(t)"
+NonNegativeQueued = "forall t: QueuedJobs(t) >= 0"
+NonNegativeRunning = "forall t: RunningJobs(t) >= 0"
+NonNegativeCompleted = "forall t: CompletedJobs(t) >= 0"
+NonNegativeDlq = "forall t: DeadLetterCount(t) >= 0"
+ValidBackfillFlag = "forall t: BackfillActive(t) >= 0"
+MaxBackfillFlag = "forall t: BackfillActive(t) <= 1"
+NonNegativeSlaViolations = "forall t: SlaViolations(t) >= 0"

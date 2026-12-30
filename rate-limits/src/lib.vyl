@@ -1,0 +1,258 @@
+/// `@veyll/rate-limits` — Formal Rate Limiting & Traffic Shaping Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal` and `std::time`.
+/// Covers:
+/// - Token Bucket (refill, capacity clamping, atomic debit)
+/// - Leaky Bucket (queue drain rate, overflow rejection)
+/// - Generic Cell Rate Algorithm (GCRA: emission interval T, delay variation tolerance tau, TAT)
+/// - Sliding-Window Log & Sliding-Window Counter approximations
+/// - Multi-Tenant Burst Sharing with guaranteed minimum floors
+/// - Cooldown / Retry-After invariants across arbitrary tick resolutions
+
+use std::temporal
+use std::time
+
+// ── Domain Enums & Config/State Structures ────────────────────────────────
+
+pub enum LimiterKind {
+  TokenBucket,
+  LeakyBucket,
+  Gcra,
+  SlidingWindowLog,
+  SlidingWindowCounter,
+}
+
+pub enum Decision {
+  Allow,
+  Throttle,
+  BurstBorrow,
+}
+
+pub struct TokenBucketState {
+  tokens: Int,
+  capacity: Int,
+  refill_per_tick: Int,
+  last_tick: Int,
+}
+
+pub struct LeakyBucketState {
+  level: Int,
+  capacity: Int,
+  drain_per_tick: Int,
+  last_tick: Int,
+}
+
+pub struct GcraState {
+  tat: Int,
+  emission_interval: Int,
+  burst_tolerance: Int,
+}
+
+pub struct SlidingWindowSample {
+  prev_count: Int,
+  curr_count: Int,
+  window_ticks: Int,
+  elapsed_in_curr: Int,
+  limit: Int,
+}
+
+pub struct TenantAllocation {
+  tenant_id: Int,
+  reserved_floor: Int,
+  burst_borrowed: Int,
+  consumed: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state BucketTokens(t) : Int = 100
+state BucketCapacity(t) : Int = 100
+state QueueLevel(t) : Int = 0
+state QueueCapacity(t) : Int = 50
+state GcraTat(t) : Int = 0
+state WindowRequests(t) : Int = 0
+state WindowLimit(t) : Int = 100
+state SharedPoolUsed(t) : Int = 0
+state SharedPoolCap(t) : Int = 1000
+state TenantReserved(t) : Int = 10
+state TenantMinQuota(t) : Int = 10
+state CooldownViolation(t) : Int = 0
+state RefillPerTick(t) : Int = 10
+state RequestCost(t) : Int = 1
+state BurstUsed(t) : Int = 0
+state BurstMax(t) : Int = 20
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Token bucket balance is always bounded within `[0, BucketCapacity]`.
+constraint TokenBucketBounded {
+  forall t: BucketTokens(t) >= 0 && BucketTokens(t) <= BucketCapacity(t)
+}
+
+/// Leaky bucket queue level is always bounded within `[0, QueueCapacity]`.
+constraint LeakyBucketBounded {
+  forall t: QueueLevel(t) >= 0 && QueueLevel(t) <= QueueCapacity(t)
+}
+
+/// GCRA Theoretical Arrival Time (TAT) is always non-negative.
+constraint GcraTatValid {
+  forall t: GcraTat(t) >= 0
+}
+
+/// Sliding window request count never exceeds the configured limit.
+constraint SlidingWindowCap {
+  forall t: WindowRequests(t) <= WindowLimit(t)
+}
+
+/// Multi-tenant shared burst pool usage never exceeds total pool capacity.
+constraint TenantShareConserved {
+  forall t: SharedPoolUsed(t) <= SharedPoolCap(t)
+}
+
+/// Every tenant retains at least its contracted minimum reserved quota.
+constraint TenantFloorGuaranteed {
+  forall t: TenantReserved(t) >= TenantMinQuota(t)
+}
+
+/// Cooldown / Retry-After period is never violated.
+constraint CooldownRespected {
+  forall t: CooldownViolation(t) == 0
+}
+
+/// Token refill rate per tick is strictly non-negative.
+constraint RefillRateNonNegative {
+  forall t: RefillPerTick(t) >= 0
+}
+
+/// Request cost weight is non-negative.
+constraint AcceptedCostNonNegative {
+  forall t: RequestCost(t) >= 0
+}
+
+/// Burst consumption never exceeds the configured burst ceiling.
+constraint BurstCeilingEnforced {
+  forall t: BurstUsed(t) <= BurstMax(t)
+}
+
+// ── Pure Rate-Limiter Evaluators ───────────────────────────────────────────
+
+/// Advance token bucket from `s.last_tick` to `now_tick` and check if `cost` can be admitted.
+pub fn token_bucket_can_admit(s: TokenBucketState, now_tick: Int, cost: Int) : Bool {
+  if s.capacity <= 0 || s.refill_per_tick < 0 || now_tick < s.last_tick || cost < 0 {
+    return false
+  }
+  let elapsed = now_tick - s.last_tick
+  let refilled = min(s.capacity, s.tokens + elapsed * s.refill_per_tick)
+  return refilled >= cost
+}
+
+/// Compute next token bucket state after admitting `cost` at `now_tick`.
+pub fn token_bucket_consume(s: TokenBucketState, now_tick: Int, cost: Int) : Option<TokenBucketState> {
+  if !token_bucket_can_admit(s, now_tick, cost) {
+    return Option::None
+  }
+  let elapsed = now_tick - s.last_tick
+  let refilled = min(s.capacity, s.tokens + elapsed * s.refill_per_tick)
+  return Option::Some(TokenBucketState {
+    tokens: refilled - cost,
+    capacity: s.capacity,
+    refill_per_tick: s.refill_per_tick,
+    last_tick: now_tick,
+  })
+}
+
+/// Verify leaky bucket state transition: drained by elapsed * rate, then `amount` added without overflow.
+pub fn leaky_bucket_admits(s: LeakyBucketState, now_tick: Int, amount: Int) : Bool {
+  if s.capacity <= 0 || s.drain_per_tick < 0 || now_tick < s.last_tick || amount < 0 {
+    return false
+  }
+  let elapsed = now_tick - s.last_tick
+  let drained = max(0, s.level - elapsed * s.drain_per_tick)
+  return drained + amount <= s.capacity
+}
+
+/// GCRA admission check: arrival `t_arr` is conforming iff `t_arr >= tat - burst_tolerance`.
+pub fn gcra_allows(g: GcraState, t_arr: Int) : Bool {
+  if g.emission_interval <= 0 || g.burst_tolerance < 0 || t_arr < 0 {
+    return false
+  }
+  return t_arr >= g.tat - g.burst_tolerance
+}
+
+/// Compute updated GCRA TAT after admitting a conforming request at `t_arr`.
+pub fn gcra_next_tat(g: GcraState, t_arr: Int) : Option<Int> {
+  if !gcra_allows(g, t_arr) {
+    return Option::None
+  }
+  let base = max(t_arr, g.tat)
+  return Option::Some(base + g.emission_interval)
+}
+
+/// Exact sliding-window log count inside `[now_tick - window_ticks + 1, now_tick]`.
+pub fn sliding_window_log_valid(timestamps: List<Int>, now_tick: Int, window_ticks: Int, limit: Int) : Bool {
+  if window_ticks <= 0 || limit < 0 || now_tick < 0 {
+    return false
+  }
+  let win = time_window(now_tick, window_ticks)
+  let count = 0
+  let n = timestamps.len()
+  for i in 0..n {
+    if time_range_contains(win, timestamps[i]) {
+      let count = count + 1
+    }
+  }
+  return count <= limit
+}
+
+/// Sliding-window counter weighted estimate: `prev_count * (window - elapsed) / window + curr_count <= limit`.
+pub fn sliding_window_counter_allows(sample: SlidingWindowSample) : Bool {
+  if sample.window_ticks <= 0 || sample.elapsed_in_curr < 0 || sample.elapsed_in_curr > sample.window_ticks {
+    return false
+  }
+  if sample.prev_count < 0 || sample.curr_count < 0 || sample.limit < 0 {
+    return false
+  }
+  let weight_num = sample.window_ticks - sample.elapsed_in_curr
+  let weighted_prev = (sample.prev_count * weight_num) / sample.window_ticks
+  return weighted_prev + sample.curr_count <= sample.limit
+}
+
+/// Multi-tenant burst sharing: sum of borrowed burst <= `shared_pool_cap` and every tenant keeps `reserved_floor`.
+pub fn multi_tenant_burst_valid(
+tenants: List<TenantAllocation>,
+shared_pool_cap: Int,
+min_floor: Int
+) : Bool {
+  if shared_pool_cap < 0 || min_floor < 0 {
+    return false
+  }
+  let n = tenants.len()
+  let total_borrowed = 0
+  for i in 0..n {
+    let tn = tenants[i]
+    if tn.reserved_floor < min_floor || tn.burst_borrowed < 0 || tn.consumed < 0 {
+      return false
+    }
+    if tn.consumed > tn.reserved_floor + tn.burst_borrowed {
+      return false
+    }
+    let total_borrowed = total_borrowed + tn.burst_borrowed
+  }
+  return total_borrowed <= shared_pool_cap
+}
+
+/// Cooldown check across arbitrary tick resolution: `now_tick >= last_rejected_tick + cooldown.ticks`.
+pub fn cooldown_elapsed(last_rejected_tick: Int, now_tick: Int, cooldown: Duration) : Bool {
+  if last_rejected_tick < 0 || now_tick < last_rejected_tick {
+    return false
+  }
+  return now_tick - last_rejected_tick >= cooldown.ticks
+}
+
+/// Verify token trajectory never jumps by more than `max_step` per tick (`std::temporal::bounded_delta`).
+pub fn token_trajectory_smooth(tokens_trace: List<Int>, max_step: Int) : Bool {
+  if max_step < 0 {
+    return false
+  }
+  return bounded_delta(tokens_trace, max_step)
+}

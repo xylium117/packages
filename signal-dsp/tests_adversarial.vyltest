@@ -1,0 +1,19 @@
+use src::lib
+
+test adversarial_empty_and_single_sample_dsp {
+  let empty : List<Float> = []
+  assert make_window(0, WindowType::Hann).len() == 0
+  assert resample_linear(empty, 10).len() == 0
+  assert unwrap_phase(empty).len() == 0
+  let m0 = compute_spectral_metrics(empty)
+  assert m0.total_energy_time == 0.0
+  assert m0.parseval_rel_err == 0.0
+
+  let one = [3.25]
+  assert make_window(1, WindowType::Hamming)[0] == 1.0
+  assert resample_linear(one, 5)[0] == 3.25
+
+  record_dsp_frame(1, 0, 0)
+  assert RingBuffered(1) >= 0
+  assert ParsevalErrMicro(1) == 0
+}

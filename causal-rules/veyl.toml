@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/causal-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Happens-before integrity, causal+, read-your-writes, monotonic reads/writes, writes-follow-reads, and no-future-read session consistency specs."
+license = "MIT OR Apache-2.0"
+keywords = ["causal-consistency", "vector-clock", "lamport-clock", "session-guarantees", "distributed-systems"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+HappensBeforeAcyclic = "forall t: CauseClock(t) < EffectClock(t)"
+ReadYourWrites = "forall t: SessionReadClock(t) >= SessionLastWriteClock(t)"
+MonotonicReads = "forall t: CurrentReadClock(t) >= PrevReadClock(t)"
+MonotonicWrites = "forall t: CurrentWriteClock(t) >= PrevWriteClock(t)"
+WritesFollowReads = "forall t: WriteAfterReadClock(t) >= LastObservedReadClock(t)"
+NoFutureReads = "forall t: ObservedClock(t) <= CausalFrontier(t)"

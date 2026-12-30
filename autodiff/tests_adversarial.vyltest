@@ -1,0 +1,40 @@
+use src::lib
+
+test pruned_negative_ad_nodes {
+  record_ad_pass(-1, 1, 0)
+  assert TapeNodesCount(1) == 0
+}
+
+test adversarial_empty_and_out_of_bounds_tape {
+  let t = tape_new()
+  let g_empty = tape_backward(t, VarRef { id: 0 })
+  assert g_empty.len() == 0
+
+  let r1 = tape_var(t, 3.0)
+  let t = r1[0]
+  let x = r1[1]
+  let g_oob = tape_backward(t, VarRef { id: 99 })
+  assert g_oob.len() == 1
+  assert g_oob[x.id] == 0.0
+}
+
+test adversarial_zero_division_and_relu_at_zero {
+  let d = dual_div(dual_var(1.0), dual_const(0.0))
+  assert d.val == 0.0 && d.deriv == 0.0
+
+  let r0 = dual_relu(dual_var(0.0))
+  assert r0.val == 0.0 && r0.deriv == 0.0
+
+  let t = tape_new()
+  let r1 = tape_var(t, 0.0)
+  let t = r1[0]
+  let x = r1[1]
+  let r2 = tape_relu(t, x)
+  let grads = tape_backward(r2[0], r2[1])
+  assert grads[x.id] == 0.0
+
+  let s = dual_sqrt(dual_var(-1.0))
+  assert s.val == 0.0 && s.deriv == 0.0
+  let l = dual_ln(dual_var(0.0))
+  assert l.deriv == 0.0
+}

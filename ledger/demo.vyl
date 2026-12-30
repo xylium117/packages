@@ -1,0 +1,19 @@
+/// Runnable example for `@veyll/ledger` — Multi-currency posting, holds, accruals, and IFRS export.
+
+use std::decimal
+use src::lib
+
+fn main() : Int {
+  let l0 = ledger_new(840)
+  let l1 = match ledger_open_account(l0, 1, 100, 1010, AcctKind::Asset, 840) { Option::Some(x) => x, Option::None => l0 }
+  let l2 = match ledger_open_account(l1, 2, 100, 3010, AcctKind::Equity, 840) { Option::Some(x) => x, Option::None => l1 }
+  let l3 = match ledger_open_account(l2, 3, 100, 4010, AcctKind::Revenue, 840) { Option::Some(x) => x, Option::None => l2 }
+  let legs = [
+  PostingLeg { account_id: 1, side: PostingSide::Debit, amount: decimal_cents(50000), currency_code: 840, fx_rate: decimal_from_int(1), functional_amount: decimal_cents(50000) },
+  PostingLeg { account_id: 2, side: PostingSide::Credit, amount: decimal_cents(50000), currency_code: 840, fx_rate: decimal_from_int(1), functional_amount: decimal_cents(50000) },
+  ]
+  let post = match ledger_post_journal(l3, 100, 1, 1, 202601, legs) { Option::Some(r) => r, Option::None => (l3, 0) }
+  let rpt = ledger_export_report(post[0], 100, Standard::IFRS)
+  assert rpt.equation_balanced
+  return 0
+}

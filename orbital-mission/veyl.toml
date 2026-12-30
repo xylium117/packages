@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/orbital-mission"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-body mission planner: Hohmann and bi-elliptic transfers, Lambert solver, gravity assists, and station-keeping propellant budgets."
+license = "MIT OR Apache-2.0"
+keywords = ["orbital", "mission", "hohmann", "bi-elliptic", "lambert", "gravity-assist", "delta-v"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/orbital-laws" = { version = "1.0.0", path = "../orbital-laws" }
+"@veyll/symplectic" = { version = "1.0.0", path = "../symplectic" }
+"@veyll/interval-arith" = { version = "1.0.0", path = "../interval-arith" }
+
+[constraints]
+MissionBurnsNonNeg = "forall t: MissionBurns(t) >= 0"
+DeltaVBudgetSafe = "forall t: TotalDeltaVMps(t) <= MaxDeltaVMps(t)"
+PropellantRemainingNonNeg = "forall t: PropellantKg(t) >= 0"
+PeriapsisCorridorSafe = "forall t: MinPeriapsisAltKm(t) >= SafeAltFloorKm(t)"

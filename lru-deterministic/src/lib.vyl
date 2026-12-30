@@ -1,0 +1,953 @@
+/// `@core/lru-deterministic` — Deterministic Cache Suite (Strand).
+///
+/// Implements:
+/// - `LruCache`: Exact LRU with monotonic tick ordering
+/// - `LfuCache`: Exact LFU with explicit `(freq, last_tick)` tie-breaking
+/// - `ArcCache`: Adaptive Replacement Cache (`T1`, `T2`, `B1`, `B2`, adaptive `p`)
+/// - `TinyLfuCache`: Count-Min Sketch frequency estimation + periodic halving + admission control
+/// - Shared hit-ratio telemetry and deterministic BLAKE3 snapshotting (`std::hash`)
+
+use std::collections
+use std::core
+use std::hash
+use std::math
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state CacheTick(t) : Int = 0
+state CacheEntries(t) : Int = 0
+state CacheCapacity(t) : Int = 1
+state CacheHits(t) : Int = 0
+state CacheMisses(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: CacheTick(t) >= 0
+}
+
+constraint NonNegativeEntries {
+  forall t: CacheEntries(t) >= 0
+}
+
+constraint BoundedEntries {
+  forall t: CacheEntries(t) <= CacheCapacity(t)
+}
+
+constraint PositiveCapacity {
+  forall t: CacheCapacity(t) >= 1
+}
+
+constraint NonNegativeHits {
+  forall t: CacheHits(t) >= 0
+}
+
+constraint NonNegativeMisses {
+  forall t: CacheMisses(t) >= 0
+}
+
+branch cache_set_cap(cap: Int) {
+  commit ~> CacheCapacity(t + 1) = cap
+  revert ~> CacheCapacity(t + 1) = CacheCapacity(t)
+}
+
+branch cache_access(hit_delta: Int, miss_delta: Int) {
+  commit ~> CacheTick(t + 1) = CacheTick(t) + 1
+  commit ~> CacheHits(t + 1) = CacheHits(t) + hit_delta
+  commit ~> CacheMisses(t + 1) = CacheMisses(t) + miss_delta
+  revert ~> CacheTick(t + 1) = CacheTick(t)
+  revert ~> CacheHits(t + 1) = CacheHits(t)
+  revert ~> CacheMisses(t + 1) = CacheMisses(t)
+}
+
+branch cache_admit(entry_delta: Int) {
+  commit ~> CacheTick(t + 1) = CacheTick(t) + 1
+  commit ~> CacheEntries(t + 1) = CacheEntries(t) + entry_delta
+  revert ~> CacheTick(t + 1) = CacheTick(t)
+  revert ~> CacheEntries(t + 1) = CacheEntries(t)
+}
+
+// ── Shared Telemetry & Snapshot Types ──────────────────────────────────────
+
+pub struct CacheTelemetry {
+  hits: Int,
+  misses: Int,
+  evictions: Int,
+  admitted: Int,
+  rejected: Int,
+}
+
+pub struct CacheEntry {
+  key: String,
+  val: Int,
+  last_tick: Int,
+  freq: Int,
+}
+
+pub struct CacheKv {
+  key: String,
+  val: Int,
+}
+
+pub struct CacheSnapshot {
+  policy: String,
+  capacity: Int,
+  tick: Int,
+  entries: List<CacheKv>,
+  telemetry: CacheTelemetry,
+  digest: String,
+}
+
+fn empty_telemetry() : CacheTelemetry {
+  return CacheTelemetry {
+    hits: 0,
+    misses: 0,
+    evictions: 0,
+    admitted: 0,
+    rejected: 0,
+  }
+}
+
+/// Compute hit ratio `hits / (hits + misses)` in `[0.0, 1.0]`.
+pub fn cache_hit_ratio(tel: CacheTelemetry) : Float {
+  let total = tel.hits + tel.misses
+  if total <= 0 {
+    return 0.0
+  }
+  return int_to_float(tel.hits) / int_to_float(total)
+}
+
+fn find_entry_idx(entries: List<CacheEntry>, key: String) : Int {
+  for i in 0..entries.len() {
+    if entries[i].key == key {
+      return i
+    }
+  }
+  return -1
+}
+
+fn remove_entry_idx(entries: List<CacheEntry>, idx: Int) : List<CacheEntry> {
+  let prefix = list_slice(entries, 0, idx)
+  let suffix = list_slice(entries, idx + 1, entries.len())
+  return list_concat(prefix, suffix)
+}
+
+fn find_lru_idx(entries: List<CacheEntry>) : Int {
+  let best_idx = 0
+  for i in 1..entries.len() {
+    if entries[i].last_tick < entries[best_idx].last_tick {
+      let best_idx = i
+    }
+  }
+  return best_idx
+}
+
+fn find_lfu_idx(entries: List<CacheEntry>) : Int {
+  let best_idx = 0
+  for i in 1..entries.len() {
+    let cur = entries[i]
+    let best = entries[best_idx]
+    if cur.freq < best.freq {
+      let best_idx = i
+    } else {
+      if cur.freq == best.freq {
+        if cur.last_tick < best.last_tick {
+          let best_idx = i
+        }
+      }
+    }
+  }
+  return best_idx
+}
+
+fn build_snapshot(policy: String, cap: Int, tick: Int, entries: List<CacheEntry>, tel: CacheTelemetry) : CacheSnapshot {
+  let m : Map<String, Int> = map_empty()
+  for i in 0..entries.len() {
+    let m = map_insert(m, entries[i].key, entries[i].val)
+  }
+  let ks = map_keys(m)
+  let kvs : List<CacheKv> = []
+  for i in 0..ks.len() {
+    let k = ks[i]
+    let kvs = list_push(kvs, CacheKv { key: k, val: map_get_or_int(m, k, 0) })
+  }
+  let snap_raw = policy + ":" + hash_state(cap) + ":" + hash_state(tick) + ":" + hash_state(kvs)
+  return CacheSnapshot {
+    policy: policy,
+    capacity: cap,
+    tick: tick,
+    entries: kvs,
+    telemetry: tel,
+    digest: blake3_str(snap_raw),
+  }
+}
+
+// ── 1. Deterministic LRU Cache ─────────────────────────────────────────────
+
+pub struct LruCache {
+  capacity: Int,
+  tick: Int,
+  entries: List<CacheEntry>,
+  telemetry: CacheTelemetry,
+}
+
+/// Construct a deterministic `LruCache` with capacity >= 1.
+pub fn lru_new(capacity: Int) : LruCache {
+  return LruCache {
+    capacity: max_int(1, capacity),
+    tick: 0,
+    entries: [],
+    telemetry: empty_telemetry(),
+  }
+}
+
+/// Look up `key` in `LruCache`, advancing tick and updating recency on hit.
+pub fn lru_get(c: LruCache, key: String) : (LruCache, Option<Int>) {
+  let next_tick = c.tick + 1
+  let idx = find_entry_idx(c.entries, key)
+  if idx < 0 {
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses + 1,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected,
+    }
+    return (LruCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: c.entries,
+      telemetry: tel,
+    }, Option::None)
+  }
+  let e = c.entries[idx]
+  let updated = CacheEntry { key: e.key, val: e.val, last_tick: next_tick, freq: e.freq + 1 }
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits + 1,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions,
+    admitted: c.telemetry.admitted,
+    rejected: c.telemetry.rejected,
+  }
+  return (LruCache {
+    capacity: c.capacity,
+    tick: next_tick,
+    entries: list_set(c.entries, idx, updated),
+    telemetry: tel,
+  }, Option::Some(e.val))
+}
+
+/// Insert or update `key -> val` in `LruCache`, evicting the strictly oldest-tick entry if full.
+pub fn lru_put(c: LruCache, key: String, val: Int) : LruCache {
+  let next_tick = c.tick + 1
+  let idx = find_entry_idx(c.entries, key)
+  if idx >= 0 {
+    let e = c.entries[idx]
+    let updated = CacheEntry { key: key, val: val, last_tick: next_tick, freq: e.freq + 1 }
+    return LruCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: list_set(c.entries, idx, updated),
+      telemetry: c.telemetry,
+    }
+  }
+  let next_entries = c.entries
+  let evict_delta = 0
+  if next_entries.len() >= c.capacity {
+    let vic = find_lru_idx(next_entries)
+    let next_entries = remove_entry_idx(next_entries, vic)
+    let evict_delta = 1
+  }
+  let next_entries = list_push(next_entries, CacheEntry {
+    key: key,
+    val: val,
+    last_tick: next_tick,
+    freq: 1,
+  })
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions + evict_delta,
+    admitted: c.telemetry.admitted + 1,
+    rejected: c.telemetry.rejected,
+  }
+  return LruCache {
+    capacity: c.capacity,
+    tick: next_tick,
+    entries: next_entries,
+    telemetry: tel,
+  }
+}
+
+/// Produce a deterministic `CacheSnapshot` for `LruCache`.
+pub fn lru_snapshot(c: LruCache) : CacheSnapshot {
+  return build_snapshot("LRU", c.capacity, c.tick, c.entries, c.telemetry)
+}
+
+// ── 2. Deterministic LFU Cache (Tick Tie-Breaking) ─────────────────────────
+
+pub struct LfuCache {
+  capacity: Int,
+  tick: Int,
+  entries: List<CacheEntry>,
+  telemetry: CacheTelemetry,
+}
+
+/// Construct a deterministic `LfuCache` with capacity >= 1.
+pub fn lfu_new(capacity: Int) : LfuCache {
+  return LfuCache {
+    capacity: max_int(1, capacity),
+    tick: 0,
+    entries: [],
+    telemetry: empty_telemetry(),
+  }
+}
+
+/// Look up `key` in `LfuCache`, incrementing frequency and updating `last_tick`.
+pub fn lfu_get(c: LfuCache, key: String) : (LfuCache, Option<Int>) {
+  let next_tick = c.tick + 1
+  let idx = find_entry_idx(c.entries, key)
+  if idx < 0 {
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses + 1,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected,
+    }
+    return (LfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: c.entries,
+      telemetry: tel,
+    }, Option::None)
+  }
+  let e = c.entries[idx]
+  let updated = CacheEntry { key: e.key, val: e.val, last_tick: next_tick, freq: e.freq + 1 }
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits + 1,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions,
+    admitted: c.telemetry.admitted,
+    rejected: c.telemetry.rejected,
+  }
+  return (LfuCache {
+    capacity: c.capacity,
+    tick: next_tick,
+    entries: list_set(c.entries, idx, updated),
+    telemetry: tel,
+  }, Option::Some(e.val))
+}
+
+/// Insert or update `key -> val` in `LfuCache`, evicting lowest `(freq, last_tick)` if full.
+pub fn lfu_put(c: LfuCache, key: String, val: Int) : LfuCache {
+  let next_tick = c.tick + 1
+  let idx = find_entry_idx(c.entries, key)
+  if idx >= 0 {
+    let e = c.entries[idx]
+    let updated = CacheEntry { key: key, val: val, last_tick: next_tick, freq: e.freq + 1 }
+    return LfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: list_set(c.entries, idx, updated),
+      telemetry: c.telemetry,
+    }
+  }
+  let next_entries = c.entries
+  let evict_delta = 0
+  if next_entries.len() >= c.capacity {
+    let vic = find_lfu_idx(next_entries)
+    let next_entries = remove_entry_idx(next_entries, vic)
+    let evict_delta = 1
+  }
+  let next_entries = list_push(next_entries, CacheEntry {
+    key: key,
+    val: val,
+    last_tick: next_tick,
+    freq: 1,
+  })
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions + evict_delta,
+    admitted: c.telemetry.admitted + 1,
+    rejected: c.telemetry.rejected,
+  }
+  return LfuCache {
+    capacity: c.capacity,
+    tick: next_tick,
+    entries: next_entries,
+    telemetry: tel,
+  }
+}
+
+/// Produce a deterministic `CacheSnapshot` for `LfuCache`.
+pub fn lfu_snapshot(c: LfuCache) : CacheSnapshot {
+  return build_snapshot("LFU", c.capacity, c.tick, c.entries, c.telemetry)
+}
+
+// ── 3. Deterministic ARC (Adaptive Replacement Cache) ──────────────────────
+
+pub struct GhostEntry {
+  key: String,
+  last_tick: Int,
+}
+
+pub struct ArcCache {
+  capacity: Int,
+  p: Int,
+  tick: Int,
+  t1: List<CacheEntry>,
+  t2: List<CacheEntry>,
+  b1: List<GhostEntry>,
+  b2: List<GhostEntry>,
+  telemetry: CacheTelemetry,
+}
+
+/// Construct a deterministic `ArcCache` with capacity >= 1.
+pub fn arc_new(capacity: Int) : ArcCache {
+  return ArcCache {
+    capacity: max_int(1, capacity),
+    p: 0,
+    tick: 0,
+    t1: [],
+    t2: [],
+    b1: [],
+    b2: [],
+    telemetry: empty_telemetry(),
+  }
+}
+
+fn find_ghost_idx(gs: List<GhostEntry>, key: String) : Int {
+  for i in 0..gs.len() {
+    if gs[i].key == key {
+      return i
+    }
+  }
+  return -1
+}
+
+fn remove_ghost_idx(gs: List<GhostEntry>, idx: Int) : List<GhostEntry> {
+  let prefix = list_slice(gs, 0, idx)
+  let suffix = list_slice(gs, idx + 1, gs.len())
+  return list_concat(prefix, suffix)
+}
+
+fn find_lru_ghost_idx(gs: List<GhostEntry>) : Int {
+  let best = 0
+  for i in 1..gs.len() {
+    if gs[i].last_tick < gs[best].last_tick {
+      let best = i
+    }
+  }
+  return best
+}
+
+fn arc_replace(
+t1: List<CacheEntry>,
+t2: List<CacheEntry>,
+b1: List<GhostEntry>,
+b2: List<GhostEntry>,
+p: Int,
+in_b2: Bool,
+tick: Int
+) : (List<CacheEntry>, List<CacheEntry>, List<GhostEntry>, List<GhostEntry>, Int) {
+  let evict_t1 = false
+  if t1.len() > 0 {
+    if t1.len() > p {
+      let evict_t1 = true
+    } else {
+      if in_b2 && t1.len() == p {
+        let evict_t1 = true
+      }
+    }
+  }
+  if evict_t1 {
+    let vic = find_lru_idx(t1)
+    let k = t1[vic].key
+    return (remove_entry_idx(t1, vic), t2, list_push(b1, GhostEntry { key: k, last_tick: tick }), b2, 1)
+  } else {
+    if t2.len() > 0 {
+      let vic = find_lru_idx(t2)
+      let k = t2[vic].key
+      return (t1, remove_entry_idx(t2, vic), b1, list_push(b2, GhostEntry { key: k, last_tick: tick }), 1)
+    }
+    return (t1, t2, b1, b2, 0)
+  }
+}
+
+/// Look up `key` in `ArcCache`, promoting `T1 -> T2` on hit.
+pub fn arc_get(c: ArcCache, key: String) : (ArcCache, Option<Int>) {
+  let next_tick = c.tick + 1
+  let i1 = find_entry_idx(c.t1, key)
+  if i1 >= 0 {
+    let e = c.t1[i1]
+    let next_t1 = remove_entry_idx(c.t1, i1)
+    let next_t2 = list_push(c.t2, CacheEntry { key: e.key, val: e.val, last_tick: next_tick, freq: e.freq + 1 })
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits + 1,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected,
+    }
+    return (ArcCache {
+      capacity: c.capacity,
+      p: c.p,
+      tick: next_tick,
+      t1: next_t1,
+      t2: next_t2,
+      b1: c.b1,
+      b2: c.b2,
+      telemetry: tel,
+    }, Option::Some(e.val))
+  }
+  let i2 = find_entry_idx(c.t2, key)
+  if i2 >= 0 {
+    let e = c.t2[i2]
+    let updated = CacheEntry { key: e.key, val: e.val, last_tick: next_tick, freq: e.freq + 1 }
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits + 1,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected,
+    }
+    return (ArcCache {
+      capacity: c.capacity,
+      p: c.p,
+      tick: next_tick,
+      t1: c.t1,
+      t2: list_set(c.t2, i2, updated),
+      b1: c.b1,
+      b2: c.b2,
+      telemetry: tel,
+    }, Option::Some(e.val))
+  }
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits,
+    misses: c.telemetry.misses + 1,
+    evictions: c.telemetry.evictions,
+    admitted: c.telemetry.admitted,
+    rejected: c.telemetry.rejected,
+  }
+  return (ArcCache {
+    capacity: c.capacity,
+    p: c.p,
+    tick: next_tick,
+    t1: c.t1,
+    t2: c.t2,
+    b1: c.b1,
+    b2: c.b2,
+    telemetry: tel,
+  }, Option::None)
+}
+
+/// Insert or update `key -> val` in `ArcCache`, adapting `p` via ghost lists `B1`/`B2`.
+pub fn arc_put(c: ArcCache, key: String, val: Int) : ArcCache {
+  let next_tick = c.tick + 1
+  let i1 = find_entry_idx(c.t1, key)
+  if i1 >= 0 {
+    let e = c.t1[i1]
+    let next_t1 = remove_entry_idx(c.t1, i1)
+    let next_t2 = list_push(c.t2, CacheEntry { key: key, val: val, last_tick: next_tick, freq: e.freq + 1 })
+    return ArcCache {
+      capacity: c.capacity,
+      p: c.p,
+      tick: next_tick,
+      t1: next_t1,
+      t2: next_t2,
+      b1: c.b1,
+      b2: c.b2,
+      telemetry: c.telemetry,
+    }
+  }
+  let i2 = find_entry_idx(c.t2, key)
+  if i2 >= 0 {
+    let e = c.t2[i2]
+    let updated = CacheEntry { key: key, val: val, last_tick: next_tick, freq: e.freq + 1 }
+    return ArcCache {
+      capacity: c.capacity,
+      p: c.p,
+      tick: next_tick,
+      t1: c.t1,
+      t2: list_set(c.t2, i2, updated),
+      b1: c.b1,
+      b2: c.b2,
+      telemetry: c.telemetry,
+    }
+  }
+
+  let gb1 = find_ghost_idx(c.b1, key)
+  if gb1 >= 0 {
+    let delta = if c.b1.len() >= c.b2.len() { 1 } else { max_int(1, c.b2.len() / max_int(1, c.b1.len())) }
+    let next_p = min_int(c.capacity, c.p + delta)
+    let rep = arc_replace(c.t1, c.t2, remove_ghost_idx(c.b1, gb1), c.b2, next_p, false, next_tick)
+    let next_t2 = list_push(rep[1], CacheEntry { key: key, val: val, last_tick: next_tick, freq: 2 })
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions + rep[4],
+      admitted: c.telemetry.admitted + 1,
+      rejected: c.telemetry.rejected,
+    }
+    return ArcCache {
+      capacity: c.capacity,
+      p: next_p,
+      tick: next_tick,
+      t1: rep[0],
+      t2: next_t2,
+      b1: rep[2],
+      b2: rep[3],
+      telemetry: tel,
+    }
+  }
+
+  let gb2 = find_ghost_idx(c.b2, key)
+  if gb2 >= 0 {
+    let delta = if c.b2.len() >= c.b1.len() { 1 } else { max_int(1, c.b1.len() / max_int(1, c.b2.len())) }
+    let next_p = max_int(0, c.p - delta)
+    let rep = arc_replace(c.t1, c.t2, c.b1, remove_ghost_idx(c.b2, gb2), next_p, true, next_tick)
+    let next_t2 = list_push(rep[1], CacheEntry { key: key, val: val, last_tick: next_tick, freq: 2 })
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions + rep[4],
+      admitted: c.telemetry.admitted + 1,
+      rejected: c.telemetry.rejected,
+    }
+    return ArcCache {
+      capacity: c.capacity,
+      p: next_p,
+      tick: next_tick,
+      t1: rep[0],
+      t2: next_t2,
+      b1: rep[2],
+      b2: rep[3],
+      telemetry: tel,
+    }
+  }
+
+  // Complete miss
+  let next_t1 = c.t1
+  let next_t2 = c.t2
+  let next_b1 = c.b1
+  let next_b2 = c.b2
+  let evict_delta = 0
+
+  if next_t1.len() + next_b1.len() == c.capacity {
+    if next_t1.len() < c.capacity {
+      if next_b1.len() > 0 {
+        let next_b1 = remove_ghost_idx(next_b1, find_lru_ghost_idx(next_b1))
+      }
+      let rep = arc_replace(next_t1, next_t2, next_b1, next_b2, c.p, false, next_tick)
+      let next_t1 = rep[0]
+      let next_t2 = rep[1]
+      let next_b1 = rep[2]
+      let next_b2 = rep[3]
+      let evict_delta = evict_delta + rep[4]
+    } else {
+      if next_t1.len() > 0 {
+        let next_t1 = remove_entry_idx(next_t1, find_lru_idx(next_t1))
+        let evict_delta = evict_delta + 1
+      }
+    }
+  } else {
+    let total_len = next_t1.len() + next_t2.len() + next_b1.len() + next_b2.len()
+    if total_len >= c.capacity {
+      if total_len >= (2 * c.capacity) && next_b2.len() > 0 {
+        let next_b2 = remove_ghost_idx(next_b2, find_lru_ghost_idx(next_b2))
+      }
+      if next_t1.len() + next_t2.len() >= c.capacity {
+        let rep = arc_replace(next_t1, next_t2, next_b1, next_b2, c.p, false, next_tick)
+        let next_t1 = rep[0]
+        let next_t2 = rep[1]
+        let next_b1 = rep[2]
+        let next_b2 = rep[3]
+        let evict_delta = evict_delta + rep[4]
+      }
+    }
+  }
+
+  let next_t1 = list_push(next_t1, CacheEntry { key: key, val: val, last_tick: next_tick, freq: 1 })
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions + evict_delta,
+    admitted: c.telemetry.admitted + 1,
+    rejected: c.telemetry.rejected,
+  }
+  return ArcCache {
+    capacity: c.capacity,
+    p: c.p,
+    tick: next_tick,
+    t1: next_t1,
+    t2: next_t2,
+    b1: next_b1,
+    b2: next_b2,
+    telemetry: tel,
+  }
+}
+
+/// Produce a deterministic `CacheSnapshot` for `ArcCache`.
+pub fn arc_snapshot(c: ArcCache) : CacheSnapshot {
+  let all = list_concat(c.t1, c.t2)
+  return build_snapshot("ARC", c.capacity, c.tick, all, c.telemetry)
+}
+
+// ── 4. Deterministic TinyLFU Cache (Count-Min Sketch + Admission Control) ──
+
+pub struct CountMinSketch {
+  width: Int,
+  depth: Int,
+  seed: Int,
+  table: List<Int>,
+  total_inc: Int,
+  reset_threshold: Int,
+}
+
+pub struct TinyLfuCache {
+  capacity: Int,
+  tick: Int,
+  entries: List<CacheEntry>,
+  sketch: CountMinSketch,
+  telemetry: CacheTelemetry,
+}
+
+fn hex_nibble_val(ch: String) : Int {
+  if ch == "0" { return 0 }
+  if ch == "1" { return 1 }
+  if ch == "2" { return 2 }
+  if ch == "3" { return 3 }
+  if ch == "4" { return 4 }
+  if ch == "5" { return 5 }
+  if ch == "6" { return 6 }
+  if ch == "7" { return 7 }
+  if ch == "8" { return 8 }
+  if ch == "9" { return 9 }
+  if ch == "a" || ch == "A" { return 10 }
+  if ch == "b" || ch == "B" { return 11 }
+  if ch == "c" || ch == "C" { return 12 }
+  if ch == "d" || ch == "D" { return 13 }
+  if ch == "e" || ch == "E" { return 14 }
+  return 15
+}
+
+fn cms_key_seed(seed: Int, key: String) : Int {
+  let dig = blake3_str(key)
+  let start = if str_starts_with(dig, "0x") { 2 } else { 0 }
+  let acc = 0
+  for i in 0..14 {
+    let ch = str_slice_chars(dig, start + i, start + i + 1)
+    let acc = (acc * 16) + hex_nibble_val(ch)
+  }
+  return seed + acc
+}
+
+fn cms_new(width: Int, depth: Int, seed: Int, reset_threshold: Int) : CountMinSketch {
+  let w = max_int(4, width)
+  let d = max_int(1, depth)
+  let tbl : List<Int> = []
+  for i in 0..(w * d) {
+    let tbl = list_push(tbl, 0)
+  }
+  return CountMinSketch {
+    width: w,
+    depth: d,
+    seed: seed,
+    table: tbl,
+    total_inc: 0,
+    reset_threshold: max_int(8, reset_threshold),
+  }
+}
+
+fn cms_increment(cms: CountMinSketch, key: String) : CountMinSketch {
+  let rng = rng_from_seed(cms_key_seed(cms.seed, key))
+  let next_tbl = cms.table
+  for row in 0..cms.depth {
+    let step = rng_next_range(rng, 0, cms.width)
+    let rng = step[0]
+    let pos = (row * cms.width) + step[1]
+    let next_tbl = list_set(next_tbl, pos, next_tbl[pos] + 1)
+  }
+  let next_inc = cms.total_inc + 1
+  if next_inc >= cms.reset_threshold {
+    let halved : List<Int> = []
+    for i in 0..next_tbl.len() {
+      let halved = list_push(halved, next_tbl[i] / 2)
+    }
+    return CountMinSketch {
+      width: cms.width,
+      depth: cms.depth,
+      seed: cms.seed,
+      table: halved,
+      total_inc: next_inc / 2,
+      reset_threshold: cms.reset_threshold,
+    }
+  }
+  return CountMinSketch {
+    width: cms.width,
+    depth: cms.depth,
+    seed: cms.seed,
+    table: next_tbl,
+    total_inc: next_inc,
+    reset_threshold: cms.reset_threshold,
+  }
+}
+
+fn cms_estimate(cms: CountMinSketch, key: String) : Int {
+  let rng = rng_from_seed(cms_key_seed(cms.seed, key))
+  let best = 0
+  for row in 0..cms.depth {
+    let step = rng_next_range(rng, 0, cms.width)
+    let rng = step[0]
+    let pos = (row * cms.width) + step[1]
+    let v = cms.table[pos]
+    if row == 0 || v < best {
+      let best = v
+    }
+  }
+  return best
+}
+
+/// Construct a deterministic `TinyLfuCache` with Count-Min Sketch admission control.
+pub fn tinylfu_new(
+capacity: Int,
+cms_width: Int,
+cms_depth: Int,
+seed: Int,
+reset_threshold: Int
+) : TinyLfuCache {
+  return TinyLfuCache {
+    capacity: max_int(1, capacity),
+    tick: 0,
+    entries: [],
+    sketch: cms_new(cms_width, cms_depth, seed, reset_threshold),
+    telemetry: empty_telemetry(),
+  }
+}
+
+/// Look up `key` in `TinyLfuCache`, updating sketch frequency and recency.
+pub fn tinylfu_get(c: TinyLfuCache, key: String) : (TinyLfuCache, Option<Int>) {
+  let next_tick = c.tick + 1
+  let next_sketch = cms_increment(c.sketch, key)
+  let idx = find_entry_idx(c.entries, key)
+  if idx < 0 {
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses + 1,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected,
+    }
+    return (TinyLfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: c.entries,
+      sketch: next_sketch,
+      telemetry: tel,
+    }, Option::None)
+  }
+  let e = c.entries[idx]
+  let updated = CacheEntry { key: e.key, val: e.val, last_tick: next_tick, freq: e.freq + 1 }
+  let tel = CacheTelemetry {
+    hits: c.telemetry.hits + 1,
+    misses: c.telemetry.misses,
+    evictions: c.telemetry.evictions,
+    admitted: c.telemetry.admitted,
+    rejected: c.telemetry.rejected,
+  }
+  return (TinyLfuCache {
+    capacity: c.capacity,
+    tick: next_tick,
+    entries: list_set(c.entries, idx, updated),
+    sketch: next_sketch,
+    telemetry: tel,
+  }, Option::Some(e.val))
+}
+
+/// Insert or update `key -> val` in `TinyLfuCache` with Count-Min Sketch admission control.
+pub fn tinylfu_put(c: TinyLfuCache, key: String, val: Int) : TinyLfuCache {
+  let next_tick = c.tick + 1
+  let next_sketch = cms_increment(c.sketch, key)
+  let idx = find_entry_idx(c.entries, key)
+  if idx >= 0 {
+    let e = c.entries[idx]
+    let updated = CacheEntry { key: key, val: val, last_tick: next_tick, freq: e.freq + 1 }
+    return TinyLfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: list_set(c.entries, idx, updated),
+      sketch: next_sketch,
+      telemetry: c.telemetry,
+    }
+  }
+  if c.entries.len() < c.capacity {
+    let next_entries = list_push(c.entries, CacheEntry {
+      key: key,
+      val: val,
+      last_tick: next_tick,
+      freq: 1,
+    })
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted + 1,
+      rejected: c.telemetry.rejected,
+    }
+    return TinyLfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: next_entries,
+      sketch: next_sketch,
+      telemetry: tel,
+    }
+  }
+
+  let vic_idx = find_lru_idx(c.entries)
+  let vic = c.entries[vic_idx]
+  let cand_est = cms_estimate(next_sketch, key)
+  let vic_est = cms_estimate(next_sketch, vic.key)
+  if cand_est > vic_est {
+    let next_entries = list_set(c.entries, vic_idx, CacheEntry {
+      key: key,
+      val: val,
+      last_tick: next_tick,
+      freq: 1,
+    })
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions + 1,
+      admitted: c.telemetry.admitted + 1,
+      rejected: c.telemetry.rejected,
+    }
+    return TinyLfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: next_entries,
+      sketch: next_sketch,
+      telemetry: tel,
+    }
+  } else {
+    let tel = CacheTelemetry {
+      hits: c.telemetry.hits,
+      misses: c.telemetry.misses,
+      evictions: c.telemetry.evictions,
+      admitted: c.telemetry.admitted,
+      rejected: c.telemetry.rejected + 1,
+    }
+    return TinyLfuCache {
+      capacity: c.capacity,
+      tick: next_tick,
+      entries: c.entries,
+      sketch: next_sketch,
+      telemetry: tel,
+    }
+  }
+}
+
+/// Produce a deterministic `CacheSnapshot` for `TinyLfuCache`.
+pub fn tinylfu_snapshot(c: TinyLfuCache) : CacheSnapshot {
+  return build_snapshot("TinyLFU", c.capacity, c.tick, c.entries, c.telemetry)
+}

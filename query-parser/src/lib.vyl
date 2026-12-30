@@ -1,0 +1,733 @@
+/// `@veyll/query-parser` — Pratt Parser, AST, Typechecker & Evaluator (Strand).
+///
+/// Implements a complete query expression pipeline:
+/// 1. Lexer (`tokenize_query`): identifiers, ints, quoted strings, operators (`AND`, `OR`, `NOT`, `=~`, `BETWEEN`, `IN`)
+/// 2. Pratt / Recursive-Descent Parser (`parse_query`) into an arena-backed AST with strict `max_depth` bounds
+/// 3. Static Typechecker (`typecheck_query`) against a `List<FieldSchema>` (`Int`, `String`, `Bool`, `Tick`)
+/// 4. Evaluator (`eval_query`) with glob/regex-like `=~` pattern matching, `BETWEEN`, and `IN` lists
+
+use std::string
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state QueryTick(t) : Int = 0
+state AstNodeCount(t) : Int = 0
+state ParseDepth(t) : Int = 0
+state MaxParseDepth(t) : Int = 64
+
+constraint NonNegativeTick {
+  forall t: QueryTick(t) >= 0
+}
+
+constraint NonNegativeNodes {
+  forall t: AstNodeCount(t) >= 0
+}
+
+constraint DepthBounded {
+  forall t: ParseDepth(t) >= 0 && ParseDepth(t) <= MaxParseDepth(t)
+}
+
+constraint ValidMaxDepth {
+  forall t: MaxParseDepth(t) > 0
+}
+
+branch parse_step(node_delta: Int, depth: Int) {
+  commit ~> QueryTick(t + 1) = QueryTick(t) + 1
+  commit ~> AstNodeCount(t + 1) = AstNodeCount(t) + node_delta
+  commit ~> ParseDepth(t + 1) = depth
+  revert ~> QueryTick(t + 1) = QueryTick(t)
+  revert ~> AstNodeCount(t + 1) = AstNodeCount(t)
+  revert ~> ParseDepth(t + 1) = ParseDepth(t)
+}
+
+// ── Tokens, AST & Schema Types ─────────────────────────────────────────────
+
+pub struct Token {
+  kind: String,
+  lexeme: String,
+  int_val: Int,
+}
+
+pub struct AstNode {
+  kind: String,
+  op: String,
+  str_val: String,
+  int_val: Int,
+  bool_val: Bool,
+  left: Int,
+  right: Int,
+  third: Int,
+  args: List<Int>,
+}
+
+pub struct AstArena {
+  nodes: List<AstNode>,
+  root: Int,
+}
+
+pub struct FieldSchema {
+  name: String,
+  ty: String,
+}
+
+pub struct TypeCheckResult {
+  ok: Bool,
+  result_ty: String,
+  error: String,
+}
+
+pub struct QueryEnv {
+  keys: List<String>,
+  types: List<String>,
+  str_vals: List<String>,
+  int_vals: List<Int>,
+  bool_vals: List<Bool>,
+}
+
+// ── 1. Lexer ───────────────────────────────────────────────────────────────
+
+fn is_ws(c: String) : Bool {
+  return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+fn is_digit(c: String) : Bool {
+  return c >= "0" && c <= "9"
+}
+
+fn is_ident_start(c: String) : Bool {
+  return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_"
+}
+
+fn is_ident_cont(c: String) : Bool {
+  return is_ident_start(c) || is_digit(c) || c == "."
+}
+
+fn digit_val(c: String) : Int {
+  return match c {
+    "0" => 0, "1" => 1, "2" => 2, "3" => 3, "4" => 4,
+    "5" => 5, "6" => 6, "7" => 7, "8" => 8, _ => 9,
+  }
+}
+
+fn upper_keyword(s: String) : String {
+  if s == "and" || s == "AND" { return "AND" }
+  if s == "or" || s == "OR" { return "OR" }
+  if s == "not" || s == "NOT" { return "NOT" }
+  if s == "between" || s == "BETWEEN" { return "BETWEEN" }
+  if s == "in" || s == "IN" { return "IN" }
+  if s == "true" || s == "TRUE" { return "TRUE" }
+  if s == "false" || s == "FALSE" { return "FALSE" }
+  return s
+}
+
+pub fn tokenize_query(input: String) : Option<List<Token>> {
+  let toks : List<Token> = []
+  let n = input.len()
+  let i = 0
+  while i < n {
+    let ch = str_slice_chars(input, i, i + 1)
+    if is_ws(ch) {
+      let i = i + 1
+    } else if ch == "(" {
+      let toks = list_push(toks, Token { kind: "LPAREN", lexeme: "(", int_val: 0 })
+      let i = i + 1
+    } else if ch == ")" {
+      let toks = list_push(toks, Token { kind: "RPAREN", lexeme: ")", int_val: 0 })
+      let i = i + 1
+    } else if ch == "," {
+      let toks = list_push(toks, Token { kind: "COMMA", lexeme: ",", int_val: 0 })
+      let i = i + 1
+    } else if ch == "\"" {
+      let i = i + 1
+      let buf = ""
+      let closed = false
+      while i < n && !closed {
+        let sc = str_slice_chars(input, i, i + 1)
+        if sc == "\\" {
+          if i + 1 >= n {
+            return Option::None
+          }
+          let esc = str_slice_chars(input, i + 1, i + 2)
+          let buf = buf + esc
+          let i = i + 2
+        } else if sc == "\"" {
+          let closed = true
+          let i = i + 1
+        } else {
+          let buf = buf + sc
+          let i = i + 1
+        }
+      }
+      if !closed {
+        return Option::None
+      }
+      let toks = list_push(toks, Token { kind: "STR", lexeme: buf, int_val: 0 })
+    } else if ch == "=" || ch == "!" || ch == "<" || ch == ">" {
+      if i + 1 < n {
+        let two = str_slice_chars(input, i, i + 2)
+        if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "=~" {
+          let toks = list_push(toks, Token { kind: "OP", lexeme: two, int_val: 0 })
+          let i = i + 2
+        } else if ch == "<" || ch == ">" {
+          let toks = list_push(toks, Token { kind: "OP", lexeme: ch, int_val: 0 })
+          let i = i + 1
+        } else {
+          return Option::None
+        }
+      } else if ch == "<" || ch == ">" {
+        let toks = list_push(toks, Token { kind: "OP", lexeme: ch, int_val: 0 })
+        let i = i + 1
+      } else {
+        return Option::None
+      }
+    } else if is_digit(ch) || ch == "-" {
+      let neg = false
+      let start = i
+      if ch == "-" {
+        if i + 1 >= n {
+          return Option::None
+        }
+        let nxt = str_slice_chars(input, i + 1, i + 2)
+        if !is_digit(nxt) {
+          return Option::None
+        }
+        let neg = true
+        let i = i + 1
+      }
+      let val = 0
+      while i < n {
+        let dc = str_slice_chars(input, i, i + 1)
+        if is_digit(dc) {
+          let val = val * 10 + digit_val(dc)
+          let i = i + 1
+        } else {
+          let break_loop = true
+          // exit loop via condition
+          let i_save = i
+          let i = n + i_save
+        }
+      }
+      if i > n {
+        let i = i - n
+      }
+      let final_v = if neg { -val } else { val }
+      let toks = list_push(toks, Token { kind: "INT", lexeme: str_slice_chars(input, start, i), int_val: final_v })
+    } else if is_ident_start(ch) {
+      let start = i
+      while i < n {
+        let ic = str_slice_chars(input, i, i + 1)
+        if is_ident_cont(ic) {
+          let i = i + 1
+        } else {
+          let i_save = i
+          let i = n + i_save
+        }
+      }
+      if i > n {
+        let i = i - n
+      }
+      let raw = str_slice_chars(input, start, i)
+      let kw = upper_keyword(raw)
+      if kw == "AND" || kw == "OR" || kw == "NOT" || kw == "BETWEEN" || kw == "IN" {
+        let toks = list_push(toks, Token { kind: kw, lexeme: kw, int_val: 0 })
+      } else if kw == "TRUE" {
+        let toks = list_push(toks, Token { kind: "BOOL", lexeme: "true", int_val: 1 })
+      } else if kw == "FALSE" {
+        let toks = list_push(toks, Token { kind: "BOOL", lexeme: "false", int_val: 0 })
+      } else {
+        let toks = list_push(toks, Token { kind: "IDENT", lexeme: raw, int_val: 0 })
+      }
+    } else {
+      return Option::None
+    }
+  }
+  return Option::Some(toks)
+}
+
+// ── 2. Pratt / Recursive-Descent Parser ────────────────────────────────────
+
+struct ParseState {
+  ok: Bool,
+  nodes: List<AstNode>,
+  pos: Int,
+  node_idx: Int,
+}
+
+fn fail_parse(st: ParseState) : ParseState {
+  return ParseState { ok: false, nodes: st.nodes, pos: st.pos, node_idx: -1 }
+}
+
+fn add_node(nodes: List<AstNode>, node: AstNode) : List<AstNode> {
+  return list_push(nodes, node)
+}
+
+fn parse_primary(toks: List<Token>, st: ParseState, depth: Int, max_depth: Int) : ParseState {
+  if !st.ok || depth > max_depth || st.pos >= toks.len() {
+    return fail_parse(st)
+  }
+  let tok = toks[st.pos]
+  if tok.kind == "INT" {
+    let idx = st.nodes.len()
+    let nodes = add_node(st.nodes, AstNode {
+      kind: "INT", op: "", str_val: "", int_val: tok.int_val, bool_val: false,
+      left: -1, right: -1, third: -1, args: [],
+    })
+    return ParseState { ok: true, nodes: nodes, pos: st.pos + 1, node_idx: idx }
+  }
+  if tok.kind == "STR" {
+    let idx = st.nodes.len()
+    let nodes = add_node(st.nodes, AstNode {
+      kind: "STR", op: "", str_val: tok.lexeme, int_val: 0, bool_val: false,
+      left: -1, right: -1, third: -1, args: [],
+    })
+    return ParseState { ok: true, nodes: nodes, pos: st.pos + 1, node_idx: idx }
+  }
+  if tok.kind == "BOOL" {
+    let idx = st.nodes.len()
+    let nodes = add_node(st.nodes, AstNode {
+      kind: "BOOL", op: "", str_val: "", int_val: 0, bool_val: tok.int_val == 1,
+      left: -1, right: -1, third: -1, args: [],
+    })
+    return ParseState { ok: true, nodes: nodes, pos: st.pos + 1, node_idx: idx }
+  }
+  if tok.kind == "IDENT" {
+    let idx = st.nodes.len()
+    let nodes = add_node(st.nodes, AstNode {
+      kind: "IDENT", op: "", str_val: tok.lexeme, int_val: 0, bool_val: false,
+      left: -1, right: -1, third: -1, args: [],
+    })
+    return ParseState { ok: true, nodes: nodes, pos: st.pos + 1, node_idx: idx }
+  }
+  if tok.kind == "LPAREN" {
+    let inner = parse_expr_bp(toks, ParseState { ok: true, nodes: st.nodes, pos: st.pos + 1, node_idx: -1 }, 0, depth + 1, max_depth)
+    if !inner.ok || inner.pos >= toks.len() {
+      return fail_parse(inner)
+    }
+    if toks[inner.pos].kind != "RPAREN" {
+      return fail_parse(inner)
+    }
+    return ParseState { ok: true, nodes: inner.nodes, pos: inner.pos + 1, node_idx: inner.node_idx }
+  }
+  return fail_parse(st)
+}
+
+fn infix_bp(tok: Token) : Int {
+  if tok.kind == "OR" { return 10 }
+  if tok.kind == "AND" { return 20 }
+  if tok.kind == "OP" || tok.kind == "BETWEEN" || tok.kind == "IN" { return 40 }
+  return -1
+}
+
+fn parse_expr_bp(toks: List<Token>, st: ParseState, min_bp: Int, depth: Int, max_depth: Int) : ParseState {
+  if !st.ok || depth > max_depth || st.pos >= toks.len() {
+    return fail_parse(st)
+  }
+  // Prefix NOT
+  let cur = st
+  if toks[cur.pos].kind == "NOT" {
+    let sub = parse_expr_bp(toks, ParseState { ok: true, nodes: cur.nodes, pos: cur.pos + 1, node_idx: -1 }, 30, depth + 1, max_depth)
+    if !sub.ok {
+      return sub
+    }
+    let idx = sub.nodes.len()
+    let nodes = add_node(sub.nodes, AstNode {
+      kind: "NOT", op: "NOT", str_val: "", int_val: 0, bool_val: false,
+      left: sub.node_idx, right: -1, third: -1, args: [],
+    })
+    let cur = ParseState { ok: true, nodes: nodes, pos: sub.pos, node_idx: idx }
+  } else {
+    let cur = parse_primary(toks, cur, depth + 1, max_depth)
+  }
+  if !cur.ok {
+    return cur
+  }
+
+  let looping = true
+  while looping && cur.pos < toks.len() {
+    let op_tok = toks[cur.pos]
+    let bp = infix_bp(op_tok)
+    if bp < min_bp || bp < 0 {
+      let looping = false
+    } else if op_tok.kind == "BETWEEN" {
+      // expr BETWEEN lo AND hi (parse lo with bp 41 so AND isn't consumed as boolean AND)
+      let lo_st = parse_expr_bp(toks, ParseState { ok: true, nodes: cur.nodes, pos: cur.pos + 1, node_idx: -1 }, 41, depth + 1, max_depth)
+      if !lo_st.ok || lo_st.pos >= toks.len() {
+        return fail_parse(lo_st)
+      }
+      if toks[lo_st.pos].kind != "AND" {
+        return fail_parse(lo_st)
+      }
+      let hi_st = parse_expr_bp(toks, ParseState { ok: true, nodes: lo_st.nodes, pos: lo_st.pos + 1, node_idx: -1 }, 41, depth + 1, max_depth)
+      if !hi_st.ok {
+        return hi_st
+      }
+      let idx = hi_st.nodes.len()
+      let nodes = add_node(hi_st.nodes, AstNode {
+        kind: "BETWEEN", op: "BETWEEN", str_val: "", int_val: 0, bool_val: false,
+        left: cur.node_idx, right: lo_st.node_idx, third: hi_st.node_idx, args: [],
+      })
+      let cur = ParseState { ok: true, nodes: nodes, pos: hi_st.pos, node_idx: idx }
+    } else if op_tok.kind == "IN" {
+      if cur.pos + 1 >= toks.len() || toks[cur.pos + 1].kind != "LPAREN" {
+        return fail_parse(cur)
+      }
+      let list_pos = cur.pos + 2
+      let list_nodes = cur.nodes
+      let items : List<Int> = []
+      let reading = true
+      while reading {
+        let elem = parse_primary(toks, ParseState { ok: true, nodes: list_nodes, pos: list_pos, node_idx: -1 }, depth + 1, max_depth)
+        if !elem.ok || elem.pos >= toks.len() {
+          return fail_parse(elem)
+        }
+        let items = list_push(items, elem.node_idx)
+        let list_nodes = elem.nodes
+        let list_pos = elem.pos
+        if toks[list_pos].kind == "COMMA" {
+          let list_pos = list_pos + 1
+        } else if toks[list_pos].kind == "RPAREN" {
+          let list_pos = list_pos + 1
+          let reading = false
+        } else {
+          return fail_parse(elem)
+        }
+      }
+      let idx = list_nodes.len()
+      let nodes = add_node(list_nodes, AstNode {
+        kind: "IN_LIST", op: "IN", str_val: "", int_val: 0, bool_val: false,
+        left: cur.node_idx, right: -1, third: -1, args: items,
+      })
+      let cur = ParseState { ok: true, nodes: nodes, pos: list_pos, node_idx: idx }
+    } else {
+      let rhs = parse_expr_bp(toks, ParseState { ok: true, nodes: cur.nodes, pos: cur.pos + 1, node_idx: -1 }, bp + 1, depth + 1, max_depth)
+      if !rhs.ok {
+        return rhs
+      }
+      let idx = rhs.nodes.len()
+      let nodes = add_node(rhs.nodes, AstNode {
+        kind: "BINOP", op: op_tok.lexeme, str_val: "", int_val: 0, bool_val: false,
+        left: cur.node_idx, right: rhs.node_idx, third: -1, args: [],
+      })
+      let cur = ParseState { ok: true, nodes: nodes, pos: rhs.pos, node_idx: idx }
+    }
+  }
+  return cur
+}
+
+pub fn parse_query(input: String, max_depth: Int) : Option<AstArena> {
+  if max_depth <= 0 {
+    return Option::None
+  }
+  let toks_opt = tokenize_query(input)
+  let toks = match toks_opt {
+    Option::Some(ts) => ts,
+    Option::None => [],
+  }
+  if toks.len() == 0 {
+    return Option::None
+  }
+  let init = ParseState { ok: true, nodes: [], pos: 0, node_idx: -1 }
+  let res = parse_expr_bp(toks, init, 0, 0, max_depth)
+  if !res.ok || res.pos != toks.len() || res.node_idx < 0 {
+    return Option::None
+  }
+  return Option::Some(AstArena {
+    nodes: res.nodes,
+    root: res.node_idx,
+  })
+}
+
+// ── 3. Typechecker ─────────────────────────────────────────────────────────
+
+fn lookup_field_type(schema: List<FieldSchema>, name: String) : Option<String> {
+  for i in 0..schema.len() {
+    if schema[i].name == name {
+      return Option::Some(schema[i].ty)
+    }
+  }
+  return Option::None
+}
+
+fn is_numeric_ty(ty: String) : Bool {
+  return ty == "Int" || ty == "Tick"
+}
+
+fn typecheck_node(arena: AstArena, idx: Int, schema: List<FieldSchema>) : TypeCheckResult {
+  if idx < 0 || idx >= arena.nodes.len() {
+    return TypeCheckResult { ok: false, result_ty: "", error: "invalid node index" }
+  }
+  let n = arena.nodes[idx]
+  if n.kind == "BOOL" {
+    return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+  }
+  if n.kind == "INT" {
+    return TypeCheckResult { ok: true, result_ty: "Int", error: "" }
+  }
+  if n.kind == "STR" {
+    return TypeCheckResult { ok: true, result_ty: "String", error: "" }
+  }
+  if n.kind == "IDENT" {
+    return match lookup_field_type(schema, n.str_val) {
+      Option::Some(t) => TypeCheckResult { ok: true, result_ty: t, error: "" },
+      Option::None => TypeCheckResult { ok: false, result_ty: "", error: "unknown field: " + n.str_val },
+    }
+  }
+  if n.kind == "NOT" {
+    let sub = typecheck_node(arena, n.left, schema)
+    if !sub.ok {
+      return sub
+    }
+    if sub.result_ty != "Bool" {
+      return TypeCheckResult { ok: false, result_ty: "", error: "NOT requires Bool" }
+    }
+    return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+  }
+  if n.kind == "BETWEEN" {
+    let lt = typecheck_node(arena, n.left, schema)
+    if !lt.ok { return lt }
+    let lo = typecheck_node(arena, n.right, schema)
+    if !lo.ok { return lo }
+    let hi = typecheck_node(arena, n.third, schema)
+    if !hi.ok { return hi }
+    if !is_numeric_ty(lt.result_ty) || !is_numeric_ty(lo.result_ty) || !is_numeric_ty(hi.result_ty) {
+      return TypeCheckResult { ok: false, result_ty: "", error: "BETWEEN requires numeric/Tick operands" }
+    }
+    return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+  }
+  if n.kind == "IN_LIST" {
+    let lt = typecheck_node(arena, n.left, schema)
+    if !lt.ok { return lt }
+    for i in 0..n.args.len() {
+      let it = typecheck_node(arena, n.args[i], schema)
+      if !it.ok { return it }
+      let compat = (lt.result_ty == it.result_ty) || (is_numeric_ty(lt.result_ty) && is_numeric_ty(it.result_ty))
+      if !compat {
+        return TypeCheckResult { ok: false, result_ty: "", error: "IN list element type mismatch" }
+      }
+    }
+    return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+  }
+  if n.kind == "BINOP" {
+    let lt = typecheck_node(arena, n.left, schema)
+    if !lt.ok { return lt }
+    let rt = typecheck_node(arena, n.right, schema)
+    if !rt.ok { return rt }
+    if n.op == "AND" || n.op == "OR" {
+      if lt.result_ty != "Bool" || rt.result_ty != "Bool" {
+        return TypeCheckResult { ok: false, result_ty: "", error: n.op + " requires Bool operands" }
+      }
+      return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+    }
+    if n.op == "=~" {
+      if lt.result_ty != "String" || rt.result_ty != "String" {
+        return TypeCheckResult { ok: false, result_ty: "", error: "=~ requires String operands" }
+      }
+      return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+    }
+    if n.op == "<" || n.op == "<=" || n.op == ">" || n.op == ">=" {
+      if !is_numeric_ty(lt.result_ty) || !is_numeric_ty(rt.result_ty) {
+        return TypeCheckResult { ok: false, result_ty: "", error: "ordering op requires numeric/Tick" }
+      }
+      return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+    }
+    if n.op == "==" || n.op == "!=" {
+      let compat = (lt.result_ty == rt.result_ty) || (is_numeric_ty(lt.result_ty) && is_numeric_ty(rt.result_ty))
+      if !compat {
+        return TypeCheckResult { ok: false, result_ty: "", error: "equality op type mismatch" }
+      }
+      return TypeCheckResult { ok: true, result_ty: "Bool", error: "" }
+    }
+  }
+  return TypeCheckResult { ok: false, result_ty: "", error: "unknown AST node" }
+}
+
+pub fn typecheck_query(arena: AstArena, schema: List<FieldSchema>) : TypeCheckResult {
+  let res = typecheck_node(arena, arena.root, schema)
+  if !res.ok {
+    return res
+  }
+  if res.result_ty != "Bool" {
+    return TypeCheckResult { ok: false, result_ty: res.result_ty, error: "root filter expression must evaluate to Bool" }
+  }
+  return res
+}
+
+// ── 4. Pattern Matcher (`=~`) & Evaluator ──────────────────────────────────
+
+fn match_glob_rec(text: String, ti: Int, pat: String, pi: Int) : Bool {
+  if pi == pat.len() {
+    return ti == text.len()
+  }
+  let pc = str_slice_chars(pat, pi, pi + 1)
+  if pc == "*" {
+    if match_glob_rec(text, ti, pat, pi + 1) {
+      return true
+    }
+    if ti < text.len() {
+      return match_glob_rec(text, ti + 1, pat, pi)
+    }
+    return false
+  }
+  if ti >= text.len() {
+    return false
+  }
+  let tc = str_slice_chars(text, ti, ti + 1)
+  if pc == "?" || pc == tc {
+    return match_glob_rec(text, ti + 1, pat, pi + 1)
+  }
+  return false
+}
+
+pub fn pattern_matches(text: String, pat: String) : Bool {
+  if pat.len() == 0 {
+    return true
+  }
+  let anchored_start = str_slice_chars(pat, 0, 1) == "^"
+  let p = if anchored_start { str_slice_chars(pat, 1, pat.len()) } else { pat }
+  let anchored_end = false
+  if p.len() > 0 {
+    if str_slice_chars(p, p.len() - 1, p.len()) == "$" {
+      let anchored_end = true
+      let p = str_slice_chars(p, 0, p.len() - 1)
+    }
+  }
+  if anchored_start && anchored_end {
+    return match_glob_rec(text, 0, p, 0)
+  }
+  if anchored_start {
+    return match_glob_rec(text, 0, p + "*", 0)
+  }
+  if anchored_end {
+    return match_glob_rec(text, 0, "*" + p, 0)
+  }
+  return match_glob_rec(text, 0, "*" + p + "*", 0)
+}
+
+struct EvalVal {
+  ok: Bool,
+  ty: String,
+  int_val: Int,
+  str_val: String,
+  bool_val: Bool,
+}
+
+fn env_lookup(env: QueryEnv, name: String) : EvalVal {
+  for i in 0..env.keys.len() {
+    if env.keys[i] == name {
+      return EvalVal {
+        ok: true,
+        ty: env.types[i],
+        int_val: env.int_vals[i],
+        str_val: env.str_vals[i],
+        bool_val: env.bool_vals[i],
+      }
+    }
+  }
+  return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+}
+
+fn eval_node(arena: AstArena, idx: Int, env: QueryEnv) : EvalVal {
+  if idx < 0 || idx >= arena.nodes.len() {
+    return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+  }
+  let n = arena.nodes[idx]
+  if n.kind == "BOOL" {
+    return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: n.bool_val }
+  }
+  if n.kind == "INT" {
+    return EvalVal { ok: true, ty: "Int", int_val: n.int_val, str_val: "", bool_val: false }
+  }
+  if n.kind == "STR" {
+    return EvalVal { ok: true, ty: "String", int_val: 0, str_val: n.str_val, bool_val: false }
+  }
+  if n.kind == "IDENT" {
+    return env_lookup(env, n.str_val)
+  }
+  if n.kind == "NOT" {
+    let v = eval_node(arena, n.left, env)
+    if !v.ok || v.ty != "Bool" {
+      return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+    }
+    return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: !v.bool_val }
+  }
+  if n.kind == "BETWEEN" {
+    let x = eval_node(arena, n.left, env)
+    let lo = eval_node(arena, n.right, env)
+    let hi = eval_node(arena, n.third, env)
+    if !x.ok || !lo.ok || !hi.ok {
+      return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+    }
+    let res = x.int_val >= lo.int_val && x.int_val <= hi.int_val
+    return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: res }
+  }
+  if n.kind == "IN_LIST" {
+    let x = eval_node(arena, n.left, env)
+    if !x.ok {
+      return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+    }
+    let matched = false
+    for i in 0..n.args.len() {
+      let item = eval_node(arena, n.args[i], env)
+      if !item.ok {
+        return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+      }
+      if x.ty == "String" {
+        if x.str_val == item.str_val { let matched = true }
+      } else if x.ty == "Bool" {
+        if x.bool_val == item.bool_val { let matched = true }
+      } else {
+        if x.int_val == item.int_val { let matched = true }
+      }
+    }
+    return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: matched }
+  }
+  if n.kind == "BINOP" {
+    let l = eval_node(arena, n.left, env)
+    let r = eval_node(arena, n.right, env)
+    if !l.ok || !r.ok {
+      return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+    }
+    if n.op == "AND" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.bool_val && r.bool_val }
+    }
+    if n.op == "OR" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.bool_val || r.bool_val }
+    }
+    if n.op == "=~" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: pattern_matches(l.str_val, r.str_val) }
+    }
+    if n.op == "<" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.int_val < r.int_val }
+    }
+    if n.op == "<=" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.int_val <= r.int_val }
+    }
+    if n.op == ">" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.int_val > r.int_val }
+    }
+    if n.op == ">=" {
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: l.int_val >= r.int_val }
+    }
+    if n.op == "==" || n.op == "!=" {
+      let eq = if l.ty == "String" {
+        l.str_val == r.str_val
+      } else if l.ty == "Bool" {
+        l.bool_val == r.bool_val
+      } else {
+        l.int_val == r.int_val
+      }
+      let out_b = if n.op == "==" { eq } else { !eq }
+      return EvalVal { ok: true, ty: "Bool", int_val: 0, str_val: "", bool_val: out_b }
+    }
+  }
+  return EvalVal { ok: false, ty: "", int_val: 0, str_val: "", bool_val: false }
+}
+
+pub fn eval_query(arena: AstArena, env: QueryEnv) : Option<Bool> {
+  let res = eval_node(arena, arena.root, env)
+  if !res.ok || res.ty != "Bool" {
+    return Option::None
+  }
+  return Option::Some(res.bool_val)
+}

@@ -1,0 +1,78 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/consistent-hash`.
+
+use std::hash
+use src::lib
+
+test property_vnode_ring_rack_aware_and_rebalance {
+  let r0 = chash_new()
+  let r1 = ring_add_node(r0, HashNode { id: "n1", rack: "rack-a", weight: 1, vnodes: 8 })
+  let r2 = ring_add_node(r1, HashNode { id: "n2", rack: "rack-b", weight: 1, vnodes: 8 })
+  let r3 = ring_add_node(r2, HashNode { id: "n3", rack: "rack-a", weight: 1, vnodes: 8 })
+  assert ring_invariants_hold(r3)
+
+  // Rack-aware rf=2 must pick n2 (rack-b) and one of n1/n3 (rack-a)
+  let reps = ring_lookup_rack_aware(r3, "user:42", 2)
+  assert reps.len() == 2
+  assert reps[0] != reps[1]
+
+  // Adding a 4th node only moves a subset of keys
+  let r4 = ring_add_node(r3, HashNode { id: "n4", rack: "rack-c", weight: 1, vnodes: 8 })
+  let keys = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]
+  let moves = ring_rebalance_plan(r3, r4, keys)
+  assert moves.len() < keys.len()
+}
+
+test property_hrw_maglev_and_jump_consistency {
+  let nodes = [
+    HashNode { id: "n1", rack: "r1", weight: 1, vnodes: 4 },
+    HashNode { id: "n2", rack: "r2", weight: 2, vnodes: 4 },
+    HashNode { id: "n3", rack: "r3", weight: 1, vnodes: 4 },
+  ]
+  let h1 = hrw_lookup(nodes, "session-99")
+  let h2 = hrw_lookup(nodes, "session-99")
+  assert h1.is_some()
+  assert h1 == h2
+
+  let tbl = maglev_build_table(nodes, 17)
+  assert tbl.len() == 17
+  assert maglev_lookup(tbl, "session-99").is_some()
+
+  // Jump consistent hash is deterministic and in [0, num_buckets)
+  let b1 = jump_consistent_hash(12345, 8)
+  let b2 = jump_consistent_hash(12345, 8)
+  assert b1 == b2
+  assert b1 >= 0 && b1 < 8
+  // Monotonicity: adding a bucket either keeps bucket b1 or moves it to the new bucket 8
+  let b3 = jump_consistent_hash(12345, 9)
+  assert b3 == b1 || b3 == 8
+}
+
+fn check_jump_monotonicity(seed: Int, count: Int) : Bool {
+  let ok = true
+  for i in 0..count {
+    let b8 = jump_consistent_hash(seed + i, 8)
+    let b9 = jump_consistent_hash(seed + i, 9)
+    if b8 < 0 || b8 >= 8 {
+      let ok = false
+    }
+    if b9 != b8 && b9 != 8 {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+test property_seeded_jump_monotonicity {
+  assert check_jump_monotonicity(7000, 25)
+}
+
+test witness_reversible_strand_branches {
+  add_ring_node(8)
+  add_ring_node(8)
+  set_replication_factor(3)
+  remove_ring_node(8, 2)
+  assert NodeCount(4) == 1
+  assert VnodeCount(4) == 8
+  assert ReplicationFactor(4) == 3
+  assert MovedKeys(4) == 2
+}

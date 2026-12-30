@@ -1,0 +1,48 @@
+use src::lib
+
+fn count_too_late(late: List<LateEventOutput>) : Int {
+  let c = 0
+  let n = late.len()
+  for i in 0..n {
+    if late[i].lateness_ms > 100 {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+test pruned_negative_watermark_branches {
+  advance_watermark_state(-10)
+  assert GlobalWatermarkMs(1) == 0
+  idle_partition_state(-1)
+  assert IdlePartitionCount(2) == 0
+}
+
+test adversarial_very_late_event_beyond_allowed_lateness {
+  let g = new_watermark_generator(50, 100, 1000)
+  let g = ingest_event(g, 0, 1, 1000, 1, 100)
+  let g = ingest_event(g, 0, 2, 700, 2, 120)
+  assert g.late_side_output.len() == 1
+  assert count_too_late(g.late_side_output) == 1
+}
+
+test adversarial_idle_partition_reactivates_on_event {
+  let g = new_watermark_generator(20, 100, 500)
+  let g = register_partition(g, 0, 0)
+  let g = register_partition(g, 1, 0)
+  let g = ingest_event(g, 0, 1, 1000, 1, 600)
+  let g = check_idle_partitions(g, 600)
+  assert g.global_wm_ms == 980
+
+  let g = ingest_event(g, 1, 2, 1100, 2, 650)
+  assert !g.partitions[1].is_idle
+  assert g.global_wm_ms == 980
+}
+
+test adversarial_all_partitions_idle_preserves_wm {
+  let g = new_watermark_generator(10, 50, 100)
+  let g = ingest_event(g, 0, 1, 500, 1, 10)
+  let g = check_idle_partitions(g, 200)
+  assert g.partitions[0].is_idle
+  assert g.global_wm_ms == 490
+}

@@ -1,0 +1,53 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/unit-bounds`.
+
+use std::decimal
+use src::lib
+
+branch adversarial_sub_zero_kelvin() {
+  commit ~> TempMillikelvin(t + 1) = -100
+  revert ~> TempMillikelvin(t + 1) = TempMillikelvin(t)
+}
+
+branch adversarial_negative_mass() {
+  commit ~> MassMilligrams(t + 1) = -1
+  revert ~> MassMilligrams(t + 1) = MassMilligrams(t)
+}
+
+branch adversarial_dimension_mismatch() {
+  commit ~> DimensionMismatchCount(t + 1) = 1
+  revert ~> DimensionMismatchCount(t + 1) = DimensionMismatchCount(t)
+}
+
+test pruned_unphysical_states {
+  adversarial_sub_zero_kelvin()
+  assert TempMillikelvin(1) == 293150
+  adversarial_negative_mass()
+  assert MassMilligrams(2) == 1000000
+  adversarial_dimension_mismatch()
+  assert DimensionMismatchCount(3) == 0
+}
+
+test counterexamples_dimensional_mismatches {
+  assert !dim_eq(dim_force(), dim_energy())
+  assert !dim_is_dimensionless(dim_velocity())
+
+  let q_len = Quantity { value: decimal_from_int(5), uncertainty: decimal_new(1, 1), dim: dim_length() }
+  let q_mass = Quantity { value: decimal_from_int(5), uncertainty: decimal_new(1, 1), dim: dim_mass() }
+  let q_res = Quantity { value: decimal_from_int(10), uncertainty: decimal_new(2, 1), dim: dim_length() }
+  assert !additive_uncertainty_valid(q_len, q_mass, q_res)
+}
+
+test counterexamples_negative_quantities_and_excess_uncertainty {
+  let neg_mass = Quantity { value: decimal_from_int(-1), uncertainty: decimal_new(1, 2), dim: dim_mass() }
+  assert !non_negative_quantity_valid(neg_mass)
+
+  let neg_unc = Quantity { value: decimal_from_int(10), uncertainty: decimal_from_int(-1), dim: dim_length() }
+  assert !non_negative_quantity_valid(neg_unc)
+
+  let qa = Quantity { value: decimal_from_int(10), uncertainty: decimal_new(10, 2), dim: dim_length() }
+  let qb = Quantity { value: decimal_from_int(20), uncertainty: decimal_new(10, 2), dim: dim_length() }
+  let q_over = Quantity { value: decimal_from_int(30), uncertainty: decimal_new(25, 2), dim: dim_length() }
+  assert !additive_uncertainty_valid(qa, qb, q_over)
+
+  assert !multiplicative_rel_uncertainty_valid(10.0, 0.1, 20.0, 0.2, 200.0, 10.0, 0.0001)
+}

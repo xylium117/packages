@@ -1,0 +1,285 @@
+/// `@veyll/cdc-stream` — Row-Level Change-Data-Capture Encoder/Decoder (Strand).
+
+use std::json
+use std::hash
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LastLsn(t) : Int = 0
+state ActiveSchemaVersion(t) : Int = 1
+state EmittedFrames(t) : Int = 0
+state TxCounter(t) : Int = 0
+
+constraint MonotonicLsn {
+  forall t: LastLsn(t) >= 0
+}
+
+constraint PositiveSchemaVersion {
+  forall t: ActiveSchemaVersion(t) >= 1
+}
+
+constraint NonNegativeFrames {
+  forall t: EmittedFrames(t) >= 0
+}
+
+constraint ValidTxCounter {
+  forall t: TxCounter(t) >= 0
+}
+
+branch emit_change(lsn_step: Int) {
+  commit ~> LastLsn(t + 1) = LastLsn(t) + lsn_step
+  commit ~> EmittedFrames(t + 1) = EmittedFrames(t) + 1
+  commit ~> TxCounter(t + 1) = TxCounter(t) + 1
+  revert ~> LastLsn(t + 1) = LastLsn(t)
+  revert ~> EmittedFrames(t + 1) = EmittedFrames(t)
+  revert ~> TxCounter(t + 1) = TxCounter(t)
+}
+
+branch evolve_schema(next_ver: Int) {
+  commit ~> ActiveSchemaVersion(t + 1) = next_ver
+  revert ~> ActiveSchemaVersion(t + 1) = ActiveSchemaVersion(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum CdcOp {
+  Insert,
+  Update,
+  Delete,
+  Snapshot,
+}
+
+pub struct ColumnField {
+  name: String,
+  col_type: String,
+  nullable: Bool,
+}
+
+pub struct SchemaHeader {
+  schema_id: String,
+  version: Int,
+  table: String,
+  columns: List<ColumnField>,
+  fingerprint: String,
+}
+
+pub struct RowCell {
+  column: String,
+  value: String,
+}
+
+pub struct CdcFrame {
+  lsn: Int,
+  tx_id: Int,
+  ts_ms: Int,
+  op: CdcOp,
+  schema_version: Int,
+  schema_fingerprint: String,
+  table: String,
+  key: String,
+  before: List<RowCell>,
+  after: List<RowCell>,
+  checksum: String,
+}
+
+// ── Operation & Schema Helpers ─────────────────────────────────────────────
+
+pub fn op_to_code(op: CdcOp) : String {
+  return match op {
+    CdcOp::Insert => "I",
+    CdcOp::Update => "U",
+    CdcOp::Delete => "D",
+    CdcOp::Snapshot => "S",
+  }
+}
+
+pub fn code_to_op(code: String) : Option<CdcOp> {
+  if code == "I" {
+    return Option::Some(CdcOp::Insert)
+  }
+  if code == "U" {
+    return Option::Some(CdcOp::Update)
+  }
+  if code == "D" {
+    return Option::Some(CdcOp::Delete)
+  }
+  if code == "S" {
+    return Option::Some(CdcOp::Snapshot)
+  }
+  return Option::None
+}
+
+pub fn compute_schema_fingerprint(schema_id: String, version: Int, table: String, columns: List<ColumnField>) : String {
+  return hash_state((schema_id, version, table, columns))
+}
+
+pub fn new_schema_header(schema_id: String, version: Int, table: String, columns: List<ColumnField>) : SchemaHeader {
+  let safe_ver = version
+  if safe_ver < 1 {
+    let safe_ver = 1
+  }
+  let fp = compute_schema_fingerprint(schema_id, safe_ver, table, columns)
+  return SchemaHeader {
+    schema_id: schema_id,
+    version: safe_ver,
+    table: table,
+    columns: columns,
+    fingerprint: fp,
+  }
+}
+
+pub fn evolve_schema_header(prev: SchemaHeader, new_columns: List<ColumnField>) : SchemaHeader {
+  return new_schema_header(prev.schema_id, prev.version + 1, prev.table, new_columns)
+}
+
+pub fn compute_frame_checksum(
+lsn: Int,
+tx_id: Int,
+ts_ms: Int,
+op: CdcOp,
+schema_version: Int,
+schema_fingerprint: String,
+table: String,
+key: String,
+before: List<RowCell>,
+after: List<RowCell>
+) : String {
+  return hash_state((lsn, tx_id, ts_ms, op_to_code(op), schema_version, schema_fingerprint, table, key, before, after))
+}
+
+pub fn make_frame(
+lsn: Int,
+tx_id: Int,
+ts_ms: Int,
+op: CdcOp,
+header: SchemaHeader,
+key: String,
+before: List<RowCell>,
+after: List<RowCell>
+) : CdcFrame {
+  let csum = compute_frame_checksum(
+  lsn, tx_id, ts_ms, op,
+  header.version, header.fingerprint, header.table,
+  key, before, after
+  )
+  return CdcFrame {
+    lsn: lsn,
+    tx_id: tx_id,
+    ts_ms: ts_ms,
+    op: op,
+    schema_version: header.version,
+    schema_fingerprint: header.fingerprint,
+    table: header.table,
+    key: key,
+    before: before,
+    after: after,
+    checksum: csum,
+  }
+}
+
+pub fn emit_insert(lsn: Int, tx_id: Int, ts_ms: Int, header: SchemaHeader, key: String, after: List<RowCell>) : CdcFrame {
+  return make_frame(lsn, tx_id, ts_ms, CdcOp::Insert, header, key, [], after)
+}
+
+pub fn emit_update(lsn: Int, tx_id: Int, ts_ms: Int, header: SchemaHeader, key: String, before: List<RowCell>, after: List<RowCell>) : CdcFrame {
+  return make_frame(lsn, tx_id, ts_ms, CdcOp::Update, header, key, before, after)
+}
+
+pub fn emit_delete(lsn: Int, tx_id: Int, ts_ms: Int, header: SchemaHeader, key: String, before: List<RowCell>) : CdcFrame {
+  return make_frame(lsn, tx_id, ts_ms, CdcOp::Delete, header, key, before, [])
+}
+
+pub fn emit_snapshot(lsn: Int, tx_id: Int, ts_ms: Int, header: SchemaHeader, key: String, row: List<RowCell>) : CdcFrame {
+  return make_frame(lsn, tx_id, ts_ms, CdcOp::Snapshot, header, key, [], row)
+}
+
+pub fn verify_frame(frame: CdcFrame, expected_header: SchemaHeader) : Bool {
+  if frame.schema_version != expected_header.version {
+    return false
+  }
+  if frame.schema_fingerprint != expected_header.fingerprint {
+    return false
+  }
+  if frame.table != expected_header.table {
+    return false
+  }
+  let expected_csum = compute_frame_checksum(
+  frame.lsn, frame.tx_id, frame.ts_ms, frame.op,
+  frame.schema_version, frame.schema_fingerprint, frame.table,
+  frame.key, frame.before, frame.after
+  )
+  return frame.checksum == expected_csum
+}
+
+pub fn validate_frame_semantics(frame: CdcFrame) : Bool {
+  if frame.lsn < 0 || frame.schema_version < 1 {
+    return false
+  }
+  return match frame.op {
+    CdcOp::Insert => frame.before.len() == 0 && frame.after.len() > 0,
+    CdcOp::Update => frame.before.len() > 0 && frame.after.len() > 0,
+    CdcOp::Delete => frame.before.len() > 0 && frame.after.len() == 0,
+    CdcOp::Snapshot => frame.before.len() == 0 && frame.after.len() > 0,
+  }
+}
+
+fn digit_to_str(d: Int) : String {
+  if d == 0 { return "0" }
+  if d == 1 { return "1" }
+  if d == 2 { return "2" }
+  if d == 3 { return "3" }
+  if d == 4 { return "4" }
+  if d == 5 { return "5" }
+  if d == 6 { return "6" }
+  if d == 7 { return "7" }
+  if d == 8 { return "8" }
+  return "9"
+}
+
+pub fn int_to_decimal(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let out = ""
+  while v > 0 {
+    let rem = v % 10
+    let out = digit_to_str(rem) + out
+    let v = v / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn encode_cells_json(cells: List<RowCell>) : String {
+  let n = cells.len()
+  let out = "["
+  for i in 0..n {
+    if i > 0 {
+      let out = out + ","
+    }
+    let cell = cells[i]
+    let out = out + "{\"c\":\"" + cell.column + "\",\"v\":\"" + cell.value + "\"}"
+  }
+  return out + "]"
+}
+
+pub fn encode_frame_json(frame: CdcFrame) : String {
+  let out = "{"
+  let out = out + "\"lsn\":" + int_to_decimal(frame.lsn) + ","
+  let out = out + "\"tx_id\":" + int_to_decimal(frame.tx_id) + ","
+  let out = out + "\"ts_ms\":" + int_to_decimal(frame.ts_ms) + ","
+  let out = out + "\"op\":\"" + op_to_code(frame.op) + "\","
+  let out = out + "\"schema_version\":" + int_to_decimal(frame.schema_version) + ","
+  let out = out + "\"schema_fingerprint\":\"" + frame.schema_fingerprint + "\","
+  let out = out + "\"table\":\"" + frame.table + "\","
+  let out = out + "\"key\":\"" + frame.key + "\","
+  let out = out + "\"before\":" + encode_cells_json(frame.before) + ","
+  let out = out + "\"after\":" + encode_cells_json(frame.after) + ","
+  let out = out + "\"checksum\":\"" + frame.checksum + "\""
+  return out + "}"
+}

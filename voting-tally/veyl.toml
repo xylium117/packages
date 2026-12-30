@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/voting-tally"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Verifiable ranked-choice (STV/IRV), Condorcet, approval, and quadratic voting engines with recount audit trails."
+license = "MIT OR Apache-2.0"
+keywords = ["voting", "ranked-choice", "irv", "stv", "condorcet", "quadratic", "audit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/uniqueness" = { version = "1.0.0", path = "../uniqueness" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+
+[constraints]
+NonNegativeBallots = "forall t: BallotsCast(t) >= 0"
+UniqueVoterParity = "forall t: BallotsCast(t) == UniqueVoters(t)"
+ZeroDuplicateBallots = "forall t: DuplicateBallots(t) == 0"
+AuditTrailSynced = "forall t: AuditEvents(t) >= BallotsCast(t)"

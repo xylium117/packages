@@ -1,0 +1,96 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/schema-laws`.
+
+use std::collections
+use std::json
+use src::lib
+
+branch adversarial_breaking_schema() {
+  commit ~> BackwardBreaks(t + 1) = 1
+  commit ~> DroppedRequiredFields(t + 1) = 1
+  commit ~> IllegalTypeNarrowing(t + 1) = 1
+  revert ~> BackwardBreaks(t + 1) = 0
+  revert ~> DroppedRequiredFields(t + 1) = 0
+  revert ~> IllegalTypeNarrowing(t + 1) = 0
+}
+
+branch adversarial_contract_violation() {
+  commit ~> ContractViolations(t + 1) = 1
+  commit ~> RemovedEnumVariants(t + 1) = 1
+  revert ~> ContractViolations(t + 1) = 0
+  revert ~> RemovedEnumVariants(t + 1) = 0
+}
+
+test pruned_adversarial_schema_branches {
+  adversarial_breaking_schema()
+  assert BackwardBreaks(1) == 0
+  assert DroppedRequiredFields(1) == 0
+  assert IllegalTypeNarrowing(1) == 0
+
+  adversarial_contract_violation()
+  assert ContractViolations(2) == 0
+  assert RemovedEnumVariants(2) == 0
+}
+
+test counterexamples_breaking_schema_evolution {
+  let e1 = strset_insert(strset_insert(strset_new(), "A"), "B")
+  let e2 = strset_insert(strset_new(), "A")
+  // Removing enum variant breaks Backward and Full
+  assert !enum_evolution_legal(e1, e2, CompatMode::Backward)
+  assert !enum_evolution_legal(e1, e2, CompatMode::Full)
+
+  // Narrowing Number -> Int is illegal
+  assert !type_widening_legal(FieldType::NumberType, FieldType::IntType)
+  assert !type_widening_legal(FieldType::StringType, FieldType::IntType)
+
+  let s_old = SchemaSpec {
+    name: "Item",
+    version: 1,
+    additional_properties: false,
+    fields: [
+      FieldSpec { name: "id", field_type: FieldType::IntType, required: true, has_default: false, enum_values: strset_new() },
+    ],
+  }
+  // Adding required field without default breaks Backward
+  let s_bad_req = SchemaSpec {
+    name: "Item",
+    version: 2,
+    additional_properties: false,
+    fields: [
+      FieldSpec { name: "id", field_type: FieldType::IntType, required: true, has_default: false, enum_values: strset_new() },
+      FieldSpec { name: "sku", field_type: FieldType::StringType, required: true, has_default: false, enum_values: strset_new() },
+    ],
+  }
+  assert !schema_evolution_compatible(s_old, s_bad_req, CompatMode::Backward)
+
+  // Dropping required field breaks Forward
+  let s_dropped = SchemaSpec {
+    name: "Item",
+    version: 2,
+    additional_properties: false,
+    fields: [],
+  }
+  assert !schema_evolution_compatible(s_old, s_dropped, CompatMode::Forward)
+}
+
+test counterexamples_strict_json_contract_failures {
+  let roles = strset_insert(strset_new(), "USER")
+  let s = SchemaSpec {
+    name: "Account",
+    version: 1,
+    additional_properties: false,
+    fields: [
+      FieldSpec { name: "id", field_type: FieldType::IntType, required: true, has_default: false, enum_values: strset_new() },
+      FieldSpec { name: "role", field_type: FieldType::StringType, required: true, has_default: false, enum_values: roles },
+    ],
+  }
+  // Invalid JSON
+  assert !validate_json_payload(s, "{bad json")
+  // Missing required field
+  assert !validate_json_payload(s, "{\"id\":1}")
+  // Wrong field type
+  assert !validate_json_payload(s, "{\"id\":\"not-a-num\",\"role\":\"USER\"}")
+  // Disallowed enum value
+  assert !validate_json_payload(s, "{\"id\":1,\"role\":\"ROOT\"}")
+  // Extra unknown property when additional_properties == false
+  assert !validate_json_payload(s, "{\"id\":1,\"role\":\"USER\",\"extra\":true}")
+}

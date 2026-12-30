@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/outbox-buffer"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Transactional outbox dispatcher with strict partition-key ordering, batch drainers, exponential retry, ack tracking, and replay checkpoints."
+license = "MIT OR Apache-2.0"
+keywords = ["outbox", "transactional", "partition", "ordering", "retry", "checkpoint", "replay"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativePending = "forall t: OutboxPending(t) >= 0"
+NonNegativeAcked = "forall t: OutboxAcked(t) >= 0"
+NonNegativeDeadLetter = "forall t: OutboxDeadLetter(t) >= 0"
+MonotonicCheckpoint = "forall t: ReplayCheckpoint(t) >= 0"

@@ -1,0 +1,71 @@
+use src::lib
+
+test adversarial_fenced_producer_and_duplicate_tx {
+  let b = new_broker()
+  let b = create_topic(b, "ledger", 1, 60000, 4096)
+  let b = register_producer(b, "writer")
+  let b = register_producer(b, "writer")
+
+  let stale = begin_tx(b, "writer", 1, "tx-stale")
+  assert !stale.ok
+  assert stale.reason == "producer_fenced"
+
+  let fresh = begin_tx(b, "writer", 2, "tx-good")
+  assert fresh.ok
+  let b = fresh.broker
+  let p1 = produce_tx(b, "tx-good", 2, 0, "ledger", 0, "k", "val", 100)
+  assert p1.ok
+  let b = p1.broker
+
+  let dup_seq = produce_tx(b, "tx-good", 2, 0, "ledger", 0, "k", "val2", 110)
+  assert !dup_seq.ok
+  assert dup_seq.reason == "duplicate_sequence"
+
+  let c1 = commit_tx(b, "tx-good")
+  assert c1.ok
+  let b = c1.broker
+
+  let c2 = commit_tx(b, "tx-good")
+  assert !c2.ok
+  assert c2.reason == "already_committed"
+}
+
+test adversarial_abort_tx_drops_uncommitted_records {
+  let b = new_broker()
+  let b = create_topic(b, "ledger", 1, 60000, 4096)
+  let b = register_producer(b, "writer")
+  let open_res = begin_tx(b, "writer", 1, "tx-abort")
+  let b = open_res.broker
+  let p1 = produce_tx(b, "tx-abort", 1, 0, "ledger", 0, "k1", "dirty", 100)
+  let b = p1.broker
+  assert b.total_bytes > 0
+
+  let ab = abort_tx(b, "tx-abort")
+  assert ab.ok
+  let b = ab.broker
+  assert b.total_bytes == 0
+  let c = consume_partition(b, "g", "ledger", 0, 10)
+  assert c.records.len() == 0
+}
+
+test adversarial_stale_generation_and_non_owner_offset_commit {
+  let b = new_broker()
+  let b = create_topic(b, "jobs", 2, 60000, 4096)
+  let r0 = produce_record(b, "jobs", 0, "j1", "run", 100, false)
+  let b = r0.broker
+
+  let b = join_and_rebalance(b, "workers", "w1", ["jobs"])
+  let b = join_and_rebalance(b, "workers", "w2", ["jobs"])
+
+  let stale_gen = commit_consumer_offset(b, "workers", "w1", 1, "jobs", 0, 1)
+  assert !stale_gen.ok
+  assert stale_gen.reason == "stale_generation"
+
+  let wrong_owner = commit_consumer_offset(b, "workers", "w2", 2, "jobs", 0, 1)
+  assert !wrong_owner.ok
+  assert wrong_owner.reason == "not_partition_owner"
+
+  let oob = commit_consumer_offset(b, "workers", "w1", 2, "jobs", 0, 99)
+  assert !oob.ok
+  assert oob.reason == "offset_out_of_bounds"
+}

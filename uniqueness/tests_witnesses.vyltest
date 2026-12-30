@@ -1,0 +1,74 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/uniqueness`.
+
+use std::collections
+use std::hash
+use src::lib
+
+branch valid_unique_transition() {
+  commit ~> DuplicateEffectCount(t + 1) = 0
+  commit ~> ReplayedNonceCount(t + 1) = 0
+  commit ~> DoubleSpendCount(t + 1) = 0
+  revert ~> DuplicateEffectCount(t + 1) = DuplicateEffectCount(t)
+  revert ~> ReplayedNonceCount(t + 1) = ReplayedNonceCount(t)
+  revert ~> DoubleSpendCount(t + 1) = DoubleSpendCount(t)
+}
+
+test witness_temporal_uniqueness {
+  valid_unique_transition()
+  assert DuplicateEffectCount(1) == 0
+  assert ReplayedNonceCount(1) == 0
+  assert DoubleSpendCount(1) == 0
+}
+
+test witness_idempotency_fresh_and_cached_replay {
+  let k1 = derive_idempotency_key("orders", "user:1", "create", "req-001")
+  let k2 = derive_idempotency_key("orders", "user:1", "create", "req-001")
+  assert k1 == k2
+
+  let ph = blake3_str("{\"amount\":100}")
+  let store0 : Map<String, IdempotencyRecord> = map_empty()
+  let r1 = process_idempotent_request(store0, k1, ph, "order-42")
+  let fresh_ok = match r1.status {
+    IdempotencyStatus::FreshAccepted => true,
+    _ => false,
+  }
+  assert fresh_ok
+  assert r1.outcome == "order-42"
+
+  // Identical payload replay returns cached outcome without new effect
+  let r2 = process_idempotent_request(r1.next_store, k1, ph, "order-99")
+  let cached_ok = match r2.status {
+    IdempotencyStatus::ReplayedCached => true,
+    _ => false,
+  }
+  assert cached_ok
+  assert r2.outcome == "order-42"
+}
+
+test witness_sliding_nonce_and_nullifier {
+  let w0 = nonce_window_new(100, 10)
+  let c1 = check_and_record_nonce(w0, 100)
+  assert c1.accepted
+  let c2 = check_and_record_nonce(c1.next_window, 105)
+  assert c2.accepted
+  let w1 = advance_nonce_window(c2.next_window, 103)
+  assert set_contains(w1.seen, 105)
+  assert !set_contains(w1.seen, 100)
+
+  let s0 = strset_new()
+  let n1 = spend_nullifier(s0, "null-abc")
+  assert n1.accepted
+  assert strset_contains(n1.next_spent, "null-abc")
+}
+
+test witness_partitions_and_namespaces {
+  let p0 = strset_insert(strset_new(), "k1")
+  let p1 = strset_insert(strset_new(), "k2")
+  let p2 = strset_insert(strset_new(), "k3")
+  assert check_partition_uniqueness([p0, p1, p2])
+
+  assert namespaces_disjoint("tenant-a", "tenant-b")
+  let id_a = domain_separated_id("tenant-a", "item-1")
+  let id_b = domain_separated_id("tenant-b", "item-1")
+  assert id_a != id_b
+}

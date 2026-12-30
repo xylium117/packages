@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/interest-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Full day-count conventions (ACT/360, ACT/365, 30/360, ACT/ACT), compounding monotonicity, negative-rate caps, amortization schedules, and accrual bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["interest", "day-count", "act-360", "act-365", "30-360", "amortization", "compounding"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+NonNegativePrincipal = "forall t: PrincipalBalance(t) >= 0"
+RateFloorRespected = "forall t: NominalRateBps(t) >= MinNegativeRateBps(t)"
+RateCeilingRespected = "forall t: NominalRateBps(t) <= MaxUsuryRateBps(t)"
+CompoundingMonotonic = "forall t: CompoundBalance(t) >= SimpleBalance(t)"
+AmortizationBalanceNonIncreasing = "forall t: RemainingPrincipal(t) <= OriginalPrincipal(t)"
+PaymentCoversInterest = "forall t: ScheduledPayment(t) >= AccruedInterest(t)"
+AccrualBoundedByPeriod = "forall t: AccruedInterest(t) <= MaxPeriodAccrual(t)"
+DayCountFractionBounded = "forall t: YearFractionBps(t) >= 0 && YearFractionBps(t) <= 10000"
+ZeroPeriodZeroAccrual = "forall t: AccrualDays(t) >= 0"
+ScheduleConservesPrincipal = "forall t: CumulativePrincipalPaid(t) + RemainingPrincipal(t) == OriginalPrincipal(t)"

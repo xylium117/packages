@@ -1,0 +1,300 @@
+/// `@veyll/epidemic-sir` — Spatial Multi-Compartment SIR/SEIR/SEIRS Simulator (Weave).
+///
+/// Implements:
+/// - Population-conserving 4th-order Runge-Kutta (RK4) integration for SIR, SEIR, and SEIRS
+/// - Spatial mobility coupling matrix across regions
+/// - Vaccination rollout and Non-Pharmaceutical Intervention (NPI) contact/quarantine scaling
+/// - Effective reproduction number R_eff and total population conservation auditing
+
+use std::collections
+use std::graph
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state SimDays(t) : Int = 0
+state PopulationDrift(t) : Int = 0
+state NegativeCompartments(t) : Int = 0
+state VaccinatedTotal(t) : Int = 0
+
+constraint NonNegativeSimDays {
+  forall t: SimDays(t) >= 0
+}
+
+constraint PopulationConserved {
+  forall t: PopulationDrift(t) == 0
+}
+
+constraint NonNegativeCompartments {
+  forall t: NegativeCompartments(t) == 0
+}
+
+constraint NonNegativeVaccinated {
+  forall t: VaccinatedTotal(t) >= 0
+}
+
+branch record_epidemic_step(days_delta: Int, pop_drift: Int, neg_comp: Int, vax_delta: Int) {
+  commit ~> SimDays(t + 1) = SimDays(t) + days_delta
+  commit ~> PopulationDrift(t + 1) = pop_drift
+  commit ~> NegativeCompartments(t + 1) = neg_comp
+  commit ~> VaccinatedTotal(t + 1) = VaccinatedTotal(t) + vax_delta
+  revert ~> SimDays(t + 1) = SimDays(t)
+  revert ~> PopulationDrift(t + 1) = PopulationDrift(t)
+  revert ~> NegativeCompartments(t + 1) = NegativeCompartments(t)
+  revert ~> VaccinatedTotal(t + 1) = VaccinatedTotal(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum EpidemicModel {
+  SIR,
+  SEIR,
+  SEIRS,
+}
+
+pub struct RegionCompartments {
+  region_id: Int,
+  s: Float,
+  e: Float,
+  i: Float,
+  r: Float,
+  v: Float,
+}
+
+pub struct NpiPolicy {
+  contact_reduction: Float,
+  vax_rate_per_day: Float,
+  quarantine_efficacy: Float,
+}
+
+pub struct EpidemicParams {
+  model: EpidemicModel,
+  beta: Float,
+  sigma: Float,
+  gamma: Float,
+  omega_waning: Float,
+  dt: Float,
+}
+
+pub struct EpidemicAudit {
+  final_regions: List<RegionCompartments>,
+  peak_infected: Float,
+  total_population_initial: Float,
+  total_population_final: Float,
+  max_population_drift: Float,
+  steps_taken: Int,
+}
+
+// ── Population & Reproduction Diagnostics ─────────────────────────────────
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 { return -x }
+  return x
+}
+
+pub fn region_population(reg: RegionCompartments) : Float {
+  return reg.s + reg.e + reg.i + reg.r + reg.v
+}
+
+pub fn total_population(regions: List<RegionCompartments>) : Float {
+  let tot = 0.0
+  for k in 0..regions.len() {
+    let tot = tot + region_population(regions[k])
+  }
+  return tot
+}
+
+pub fn effective_reproduction_number(
+params: EpidemicParams,
+npi: NpiPolicy,
+s_frac: Float
+) : Float {
+  if params.gamma <= 0.0 {
+    return 0.0
+  }
+  let eff_beta = params.beta * (1.0 - npi.contact_reduction) * (1.0 - npi.quarantine_efficacy)
+  return (eff_beta / params.gamma) * s_frac
+}
+
+// ── RK4 Compartment Dynamics ──────────────────────────────────────────────
+
+fn eval_derivs(
+s: Float,
+e: Float,
+i: Float,
+r: Float,
+v: Float,
+n_pop: Float,
+ext_foi: Float,
+params: EpidemicParams,
+npi: NpiPolicy
+) : List<Float> {
+  if n_pop <= 0.0 {
+    return [0.0, 0.0, 0.0, 0.0, 0.0]
+  }
+  let eff_beta = params.beta * (1.0 - npi.contact_reduction) * (1.0 - npi.quarantine_efficacy)
+  let foi = eff_beta * (i / n_pop) + ext_foi
+  let inf_flow = foi * max(0.0, s)
+  let vax_flow = npi.vax_rate_per_day * max(0.0, s)
+  let rec_flow = params.gamma * max(0.0, i)
+  let waning_flow = match params.model {
+    EpidemicModel::SEIRS => params.omega_waning * max(0.0, r),
+    _ => 0.0,
+  }
+  let use_exposed = match params.model {
+    EpidemicModel::SIR => false,
+    _ => true,
+  }
+  if use_exposed {
+    let prog_flow = params.sigma * max(0.0, e)
+    let ds = -inf_flow - vax_flow + waning_flow
+    let de = inf_flow - prog_flow
+    let di = prog_flow - rec_flow
+    let dr = rec_flow - waning_flow
+    let dv = vax_flow
+    return [ds, de, di, dr, dv]
+  }
+  let ds = -inf_flow - vax_flow + waning_flow
+  let de = 0.0
+  let di = inf_flow - rec_flow
+  let dr = rec_flow - waning_flow
+  let dv = vax_flow
+  return [ds, de, di, dr, dv]
+}
+
+pub fn step_region_rk4(
+reg: RegionCompartments,
+ext_force_of_infection: Float,
+params: EpidemicParams,
+npi: NpiPolicy
+) : RegionCompartments {
+  let n_pop = region_population(reg)
+  let dt = params.dt
+  let k1 = eval_derivs(reg.s, reg.e, reg.i, reg.r, reg.v, n_pop, ext_force_of_infection, params, npi)
+  let k2 = eval_derivs(
+  reg.s + 0.5 * dt * k1[0],
+  reg.e + 0.5 * dt * k1[1],
+  reg.i + 0.5 * dt * k1[2],
+  reg.r + 0.5 * dt * k1[3],
+  reg.v + 0.5 * dt * k1[4],
+  n_pop,
+  ext_force_of_infection,
+  params,
+  npi
+  )
+  let k3 = eval_derivs(
+  reg.s + 0.5 * dt * k2[0],
+  reg.e + 0.5 * dt * k2[1],
+  reg.i + 0.5 * dt * k2[2],
+  reg.r + 0.5 * dt * k2[3],
+  reg.v + 0.5 * dt * k2[4],
+  n_pop,
+  ext_force_of_infection,
+  params,
+  npi
+  )
+  let k4 = eval_derivs(
+  reg.s + dt * k3[0],
+  reg.e + dt * k3[1],
+  reg.i + dt * k3[2],
+  reg.r + dt * k3[3],
+  reg.v + dt * k3[4],
+  n_pop,
+  ext_force_of_infection,
+  params,
+  npi
+  )
+  return RegionCompartments {
+    region_id: reg.region_id,
+    s: reg.s + (dt / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]),
+    e: reg.e + (dt / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1]),
+    i: reg.i + (dt / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]),
+    r: reg.r + (dt / 6.0) * (k1[3] + 2.0 * k2[3] + 2.0 * k3[3] + k4[3]),
+    v: reg.v + (dt / 6.0) * (k1[4] + 2.0 * k2[4] + 2.0 * k3[4] + k4[4]),
+  }
+}
+
+pub fn step_spatial_epidemic(
+regions: List<RegionCompartments>,
+mobility: List<List<Float>>,
+params: EpidemicParams,
+npi: NpiPolicy
+) : Option<List<RegionCompartments>> {
+  let n = regions.len()
+  if n == 0 || mobility.len() != n || params.dt <= 0.0 || params.beta < 0.0 || params.gamma <= 0.0 {
+    return Option::None
+  }
+  if npi.contact_reduction < 0.0 || npi.contact_reduction > 1.0 || npi.quarantine_efficacy < 0.0 || npi.quarantine_efficacy > 1.0 {
+    return Option::None
+  }
+  let eff_beta = params.beta * (1.0 - npi.contact_reduction) * (1.0 - npi.quarantine_efficacy)
+  let next_regions : List<RegionCompartments> = []
+  for a in 0..n {
+    if mobility[a].len() != n {
+      return Option::None
+    }
+    let ext_foi = 0.0
+    for b in 0..n {
+      if a != b {
+        let nb_pop = region_population(regions[b])
+        if nb_pop > 0.0 {
+          let ext_foi = ext_foi + eff_beta * mobility[a][b] * (regions[b].i / nb_pop)
+        }
+      }
+    }
+    let next_reg = step_region_rk4(regions[a], ext_foi, params, npi)
+    let next_regions = push(next_regions, next_reg)
+  }
+  return Option::Some(next_regions)
+}
+
+pub fn run_epidemic_simulation(
+regions: List<RegionCompartments>,
+mobility: List<List<Float>>,
+params: EpidemicParams,
+npi: NpiPolicy,
+steps: Int
+) : Option<EpidemicAudit> {
+  if steps <= 0 || regions.len() == 0 {
+    return Option::None
+  }
+  for k in 0..regions.len() {
+    let rg = regions[k]
+    if rg.s < 0.0 || rg.e < 0.0 || rg.i < 0.0 || rg.r < 0.0 || rg.v < 0.0 {
+      return Option::None
+    }
+  }
+  let pop0 = total_population(regions)
+  let curr = regions
+  let peak_inf = 0.0
+  let max_drift = 0.0
+  for s in 0..steps {
+    let next_opt = step_spatial_epidemic(curr, mobility, params, npi)
+    if next_opt.is_none() {
+      return Option::None
+    }
+    let curr = match next_opt {
+      Option::Some(nr) => nr,
+      Option::None => curr,
+    }
+    let inf_sum = 0.0
+    for k in 0..curr.len() {
+      let inf_sum = inf_sum + curr[k].i
+    }
+    if inf_sum > peak_inf {
+      let peak_inf = inf_sum
+    }
+    let drift = abs_f(total_population(curr) - pop0)
+    if drift > max_drift {
+      let max_drift = drift
+    }
+  }
+  return Option::Some(EpidemicAudit {
+    final_regions: curr,
+    peak_infected: peak_inf,
+    total_population_initial: pop0,
+    total_population_final: total_population(curr),
+    max_population_drift: max_drift,
+    steps_taken: steps,
+  })
+}

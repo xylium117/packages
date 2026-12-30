@@ -1,0 +1,583 @@
+/// `@veyll/columnar-frame` — Deterministic Columnar Batch Format (Strand).
+///
+/// Implements four lossless columnar encodings with zone-map statistics & predicate pushdown:
+/// 1. Dictionary Encoding (`DICT`) for `List<String>`
+/// 2. Run-Length Encoding (`RLE`) for `List<Int>`
+/// 3. Delta-of-Delta (`DOD`) for monotonic/time-series `List<Int>`
+/// 4. Bitpacking (`BITPACK`) for bounded-range `List<Int>` (packed into 30-bit words)
+/// Plus zone-map batch pruning (`can_prune_batch`) and late-materialized `eval_pushdown`.
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state BatchTick(t) : Int = 0
+state RowCount(t) : Int = 0
+state ColumnCount(t) : Int = 0
+state FrameValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: BatchTick(t) >= 0
+}
+
+constraint NonNegativeRows {
+  forall t: RowCount(t) >= 0
+}
+
+constraint NonNegativeCols {
+  forall t: ColumnCount(t) >= 0
+}
+
+constraint ValidFrame {
+  forall t: FrameValid(t) == 1
+}
+
+branch append_batch(row_delta: Int, col_count: Int) {
+  commit ~> BatchTick(t + 1) = BatchTick(t) + 1
+  commit ~> RowCount(t + 1) = RowCount(t) + row_delta
+  commit ~> ColumnCount(t + 1) = col_count
+  revert ~> BatchTick(t + 1) = BatchTick(t)
+  revert ~> RowCount(t + 1) = RowCount(t)
+  revert ~> ColumnCount(t + 1) = ColumnCount(t)
+}
+
+// ── Core Columnar Structures ───────────────────────────────────────────────
+
+pub struct DictColumn {
+  dict: List<String>,
+  codes: List<Int>,
+}
+
+pub struct RleColumn {
+  values: List<Int>,
+  runs: List<Int>,
+}
+
+pub struct DodColumn {
+  count: Int,
+  base: Int,
+  first_delta: Int,
+  dods: List<Int>,
+}
+
+pub struct BitpackColumn {
+  count: Int,
+  min_val: Int,
+  bit_width: Int,
+  words: List<Int>,
+}
+
+pub struct ColumnStats {
+  row_count: Int,
+  min_int: Int,
+  max_int: Int,
+}
+
+pub struct EncodedColumn {
+  name: String,
+  encoding: String,
+  stats: ColumnStats,
+  dict_data: DictColumn,
+  rle_data: RleColumn,
+  dod_data: DodColumn,
+  bitpack_data: BitpackColumn,
+}
+
+pub struct ColumnarBatch {
+  row_count: Int,
+  columns: List<EncodedColumn>,
+  checksum: String,
+}
+
+pub struct ColumnPredicate {
+  col_name: String,
+  op: String,
+  int_val: Int,
+  hi_val: Int,
+  str_val: String,
+}
+
+pub struct PushdownResult {
+  pruned: Bool,
+  row_indices: List<Int>,
+  decoded_cols: Int,
+}
+
+// ── 1. Dictionary Encoding (String) ────────────────────────────────────────
+
+pub fn encode_dict_str(xs: List<String>) : DictColumn {
+  let dict : List<String> = []
+  let codes : List<Int> = []
+  for i in 0..xs.len() {
+    let s = xs[i]
+    let found = -1
+    for j in 0..dict.len() {
+      if dict[j] == s {
+        let found = j
+      }
+    }
+    if found >= 0 {
+      let codes = list_push(codes, found)
+    } else {
+      let idx = dict.len()
+      let dict = list_push(dict, s)
+      let codes = list_push(codes, idx)
+    }
+  }
+  return DictColumn { dict: dict, codes: codes }
+}
+
+pub fn decode_dict_str(col: DictColumn) : Option<List<String>> {
+  let out : List<String> = []
+  for i in 0..col.codes.len() {
+    let c = col.codes[i]
+    if c < 0 || c >= col.dict.len() {
+      return Option::None
+    }
+    let out = list_push(out, col.dict[c])
+  }
+  return Option::Some(out)
+}
+
+// ── 2. Run-Length Encoding (Int) ───────────────────────────────────────────
+
+pub fn encode_rle_int(xs: List<Int>) : RleColumn {
+  if xs.len() == 0 {
+    return RleColumn { values: [], runs: [] }
+  }
+  let vals : List<Int> = []
+  let runs : List<Int> = []
+  let cur_val = xs[0]
+  let cur_run = 1
+  for i in 1..xs.len() {
+    if xs[i] == cur_val {
+      let cur_run = cur_run + 1
+    } else {
+      let vals = list_push(vals, cur_val)
+      let runs = list_push(runs, cur_run)
+      let cur_val = xs[i]
+      let cur_run = 1
+    }
+  }
+  let vals = list_push(vals, cur_val)
+  let runs = list_push(runs, cur_run)
+  return RleColumn { values: vals, runs: runs }
+}
+
+pub fn decode_rle_int(col: RleColumn) : Option<List<Int>> {
+  if col.values.len() != col.runs.len() {
+    return Option::None
+  }
+  let out : List<Int> = []
+  for i in 0..col.values.len() {
+    let r = col.runs[i]
+    if r <= 0 {
+      return Option::None
+    }
+    let v = col.values[i]
+    for k in 0..r {
+      let out = list_push(out, v)
+    }
+  }
+  return Option::Some(out)
+}
+
+// ── 3. Delta-of-Delta Encoding (Int) ───────────────────────────────────────
+
+pub fn encode_dod_int(xs: List<Int>) : DodColumn {
+  let n = xs.len()
+  if n == 0 {
+    return DodColumn { count: 0, base: 0, first_delta: 0, dods: [] }
+  }
+  if n == 1 {
+    return DodColumn { count: 1, base: xs[0], first_delta: 0, dods: [] }
+  }
+  let d0 = xs[1] - xs[0]
+  let prev_d = d0
+  let dods : List<Int> = []
+  for i in 2..n {
+    let cur_d = xs[i] - xs[i - 1]
+    let dods = list_push(dods, cur_d - prev_d)
+    let prev_d = cur_d
+  }
+  return DodColumn {
+    count: n,
+    base: xs[0],
+    first_delta: d0,
+    dods: dods,
+  }
+}
+
+pub fn decode_dod_int(col: DodColumn) : Option<List<Int>> {
+  if col.count < 0 {
+    return Option::None
+  }
+  if col.count == 0 {
+    return Option::Some([])
+  }
+  if col.count == 1 {
+    return Option::Some([col.base])
+  }
+  if col.dods.len() != col.count - 2 {
+    return Option::None
+  }
+  let out : List<Int> = [col.base, col.base + col.first_delta]
+  let prev_v = col.base + col.first_delta
+  let prev_d = col.first_delta
+  for i in 0..col.dods.len() {
+    let cur_d = prev_d + col.dods[i]
+    let cur_v = prev_v + cur_d
+    let out = list_push(out, cur_v)
+    let prev_v = cur_v
+    let prev_d = cur_d
+  }
+  return Option::Some(out)
+}
+
+// ── 4. Bitpacking Encoding (30-bit Words) ──────────────────────────────────
+
+fn pow2_int(exp: Int) : Int {
+  let p = 1
+  for i in 0..exp {
+    let p = p * 2
+  }
+  return p
+}
+
+fn bits_needed(range: Int) : Int {
+  if range <= 0 {
+    return 1
+  }
+  let w = 1
+  let cap = 2
+  while cap <= range && w < 30 {
+    let w = w + 1
+    let cap = cap * 2
+  }
+  return w
+}
+
+pub fn encode_bitpack_int(xs: List<Int>) : Option<BitpackColumn> {
+  let n = xs.len()
+  if n == 0 {
+    return Option::Some(BitpackColumn { count: 0, min_val: 0, bit_width: 1, words: [] })
+  }
+  let min_v = xs[0]
+  let max_v = xs[0]
+  for i in 1..n {
+    if xs[i] < min_v { let min_v = xs[i] }
+    if xs[i] > max_v { let max_v = xs[i] }
+  }
+  let range = max_v - min_v
+  if range >= 1073741824 {
+    return Option::None
+  }
+  let width = bits_needed(range)
+  let per_word = 30 / width
+  let base = pow2_int(width)
+  let words : List<Int> = []
+  let i = 0
+  while i < n {
+    let w = 0
+    let mult = 1
+    for slot in 0..per_word {
+      if i + slot < n {
+        let delta = xs[i + slot] - min_v
+        let w = w + delta * mult
+        let mult = mult * base
+      }
+    }
+    let words = list_push(words, w)
+    let i = i + per_word
+  }
+  return Option::Some(BitpackColumn {
+    count: n,
+    min_val: min_v,
+    bit_width: width,
+    words: words,
+  })
+}
+
+pub fn decode_bitpack_int(col: BitpackColumn) : Option<List<Int>> {
+  if col.count < 0 || col.bit_width <= 0 || col.bit_width > 30 {
+    return Option::None
+  }
+  if col.count == 0 {
+    return Option::Some([])
+  }
+  let per_word = 30 / col.bit_width
+  let base = pow2_int(col.bit_width)
+  let expected_words = (col.count + per_word - 1) / per_word
+  if col.words.len() != expected_words {
+    return Option::None
+  }
+  let out : List<Int> = []
+  for w_idx in 0..col.words.len() {
+    let w = col.words[w_idx]
+    if w < 0 {
+      return Option::None
+    }
+    for slot in 0..per_word {
+      if out.len() < col.count {
+        let delta = w % base
+        let w = w / base
+        let out = list_push(out, col.min_val + delta)
+      }
+    }
+  }
+  return Option::Some(out)
+}
+
+// ── Column Builders & Batch Assembly ───────────────────────────────────────
+
+fn empty_dict() : DictColumn { return DictColumn { dict: [], codes: [] } }
+fn empty_rle() : RleColumn { return RleColumn { values: [], runs: [] } }
+fn empty_dod() : DodColumn { return DodColumn { count: 0, base: 0, first_delta: 0, dods: [] } }
+fn empty_bp() : BitpackColumn { return BitpackColumn { count: 0, min_val: 0, bit_width: 1, words: [] } }
+
+fn compute_int_stats(xs: List<Int>) : ColumnStats {
+  if xs.len() == 0 {
+    return ColumnStats { row_count: 0, min_int: 0, max_int: 0 }
+  }
+  let mn = xs[0]
+  let mx = xs[0]
+  for i in 1..xs.len() {
+    if xs[i] < mn { let mn = xs[i] }
+    if xs[i] > mx { let mx = xs[i] }
+  }
+  return ColumnStats { row_count: xs.len(), min_int: mn, max_int: mx }
+}
+
+pub fn make_dict_column(name: String, xs: List<String>) : EncodedColumn {
+  return EncodedColumn {
+    name: name,
+    encoding: "DICT",
+    stats: ColumnStats { row_count: xs.len(), min_int: 0, max_int: 0 },
+    dict_data: encode_dict_str(xs),
+    rle_data: empty_rle(),
+    dod_data: empty_dod(),
+    bitpack_data: empty_bp(),
+  }
+}
+
+pub fn make_rle_column(name: String, xs: List<Int>) : EncodedColumn {
+  return EncodedColumn {
+    name: name,
+    encoding: "RLE",
+    stats: compute_int_stats(xs),
+    dict_data: empty_dict(),
+    rle_data: encode_rle_int(xs),
+    dod_data: empty_dod(),
+    bitpack_data: empty_bp(),
+  }
+}
+
+pub fn make_dod_column(name: String, xs: List<Int>) : EncodedColumn {
+  return EncodedColumn {
+    name: name,
+    encoding: "DOD",
+    stats: compute_int_stats(xs),
+    dict_data: empty_dict(),
+    rle_data: empty_rle(),
+    dod_data: encode_dod_int(xs),
+    bitpack_data: empty_bp(),
+  }
+}
+
+pub fn make_bitpack_column(name: String, xs: List<Int>) : Option<EncodedColumn> {
+  let bp_opt = encode_bitpack_int(xs)
+  return match bp_opt {
+    Option::Some(bp) => Option::Some(EncodedColumn {
+      name: name,
+      encoding: "BITPACK",
+      stats: compute_int_stats(xs),
+      dict_data: empty_dict(),
+      rle_data: empty_rle(),
+      dod_data: empty_dod(),
+      bitpack_data: bp,
+    }),
+    Option::None => Option::None,
+  }
+}
+
+pub fn batch_checksum(row_count: Int, cols: List<EncodedColumn>) : String {
+  let acc = blake3_str("batch:" + hash_state(row_count))
+  for i in 0..cols.len() {
+    let c = cols[i]
+    let sig = c.name + ":" + c.encoding + ":" + hash_state(c.stats.row_count) + ":" + hash_state(c.stats.min_int) + ":" + hash_state(c.stats.max_int)
+    let acc = hash_pair(acc, blake3_str(sig))
+  }
+  return acc
+}
+
+pub fn batch_build(cols: List<EncodedColumn>) : Option<ColumnarBatch> {
+  if cols.len() == 0 {
+    return Option::Some(ColumnarBatch {
+      row_count: 0,
+      columns: [],
+      checksum: batch_checksum(0, []),
+    })
+  }
+  let rc = cols[0].stats.row_count
+  for i in 1..cols.len() {
+    if cols[i].stats.row_count != rc {
+      return Option::None
+    }
+  }
+  return Option::Some(ColumnarBatch {
+    row_count: rc,
+    columns: cols,
+    checksum: batch_checksum(rc, cols),
+  })
+}
+
+// ── Zone-Map Pruning & Predicate Pushdown ──────────────────────────────────
+
+fn find_col(batch: ColumnarBatch, name: String) : Option<EncodedColumn> {
+  for i in 0..batch.columns.len() {
+    if batch.columns[i].name == name {
+      return Option::Some(batch.columns[i])
+    }
+  }
+  return Option::None
+}
+
+pub fn can_prune_column(col: EncodedColumn, pred: ColumnPredicate) : Bool {
+  if col.stats.row_count == 0 {
+    return true
+  }
+  if col.encoding == "DICT" {
+    if pred.op == "EQ" {
+      for i in 0..col.dict_data.dict.len() {
+        if col.dict_data.dict[i] == pred.str_val {
+          return false
+        }
+      }
+      return true
+    }
+    return false
+  }
+  let mn = col.stats.min_int
+  let mx = col.stats.max_int
+  if pred.op == "EQ" {
+    return pred.int_val < mn || pred.int_val > mx
+  }
+  if pred.op == "LT" {
+    return mn >= pred.int_val
+  }
+  if pred.op == "LE" {
+    return mn > pred.int_val
+  }
+  if pred.op == "GT" {
+    return mx <= pred.int_val
+  }
+  if pred.op == "GE" {
+    return mx < pred.int_val
+  }
+  if pred.op == "BETWEEN" {
+    return mx < pred.int_val || mn > pred.hi_val
+  }
+  return false
+}
+
+pub fn can_prune_batch(batch: ColumnarBatch, preds: List<ColumnPredicate>) : Bool {
+  for i in 0..preds.len() {
+    let p = preds[i]
+    let c_opt = find_col(batch, p.col_name)
+    let c_found = match c_opt {
+      Option::Some(c) => can_prune_column(c, p),
+      Option::None => true,
+    }
+    if c_found {
+      return true
+    }
+  }
+  return false
+}
+
+fn decode_int_col(col: EncodedColumn) : Option<List<Int>> {
+  if col.encoding == "RLE" {
+    return decode_rle_int(col.rle_data)
+  }
+  if col.encoding == "DOD" {
+    return decode_dod_int(col.dod_data)
+  }
+  if col.encoding == "BITPACK" {
+    return decode_bitpack_int(col.bitpack_data)
+  }
+  return Option::None
+}
+
+fn match_int_pred(v: Int, pred: ColumnPredicate) : Bool {
+  if pred.op == "EQ" { return v == pred.int_val }
+  if pred.op == "LT" { return v < pred.int_val }
+  if pred.op == "LE" { return v <= pred.int_val }
+  if pred.op == "GT" { return v > pred.int_val }
+  if pred.op == "GE" { return v >= pred.int_val }
+  if pred.op == "BETWEEN" { return v >= pred.int_val && v <= pred.hi_val }
+  return false
+}
+
+pub fn eval_pushdown(batch: ColumnarBatch, preds: List<ColumnPredicate>) : Option<PushdownResult> {
+  if can_prune_batch(batch, preds) {
+    return Option::Some(PushdownResult {
+      pruned: true,
+      row_indices: [],
+      decoded_cols: 0,
+    })
+  }
+  let active : List<Int> = []
+  for r in 0..batch.row_count {
+    let active = list_push(active, r)
+  }
+  let decoded = 0
+  for p_idx in 0..preds.len() {
+    let pred = preds[p_idx]
+    let col_opt = find_col(batch, pred.col_name)
+    if col_opt.is_none() {
+      return Option::None
+    }
+    let col = match col_opt {
+      Option::Some(c) => c,
+      Option::None => batch.columns[0],
+    }
+    let decoded = decoded + 1
+    let next_active : List<Int> = []
+    if col.encoding == "DICT" {
+      let strs = match decode_dict_str(col.dict_data) {
+        Option::Some(xs) => xs,
+        Option::None => [],
+      }
+      if strs.len() != batch.row_count {
+        return Option::None
+      }
+      for k in 0..active.len() {
+        let r_idx = active[k]
+        if pred.op == "EQ" && strs[r_idx] == pred.str_val {
+          let next_active = list_push(next_active, r_idx)
+        }
+      }
+    } else {
+      let ints = match decode_int_col(col) {
+        Option::Some(xs) => xs,
+        Option::None => [],
+      }
+      if ints.len() != batch.row_count {
+        return Option::None
+      }
+      for k in 0..active.len() {
+        let r_idx = active[k]
+        if match_int_pred(ints[r_idx], pred) {
+          let next_active = list_push(next_active, r_idx)
+        }
+      }
+    }
+    let active = next_active
+  }
+  return Option::Some(PushdownResult {
+    pruned: false,
+    row_indices: active,
+    decoded_cols: decoded,
+  })
+}

@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/config-registry"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Versioned configuration management with schema checks, environment inheritance, canary pushes, and atomic rollback."
+license = "MIT OR Apache-2.0"
+keywords = ["config", "registry", "schema", "inheritance", "canary", "rollback"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@core/temporal-map" = { version = "1.0.0", path = "../temporal-map" }
+"@veyll/schema-laws" = { version = "1.0.0", path = "../schema-laws" }
+"@veyll/diff-myers" = { version = "1.0.0", path = "../diff-myers" }
+
+[constraints]
+PositiveVersion = "forall t: ActiveConfigVersion(t) >= 1"
+ValidCanaryPct = "forall t: CanaryRolloutPct(t) >= 0 && CanaryRolloutPct(t) <= 100"
+ZeroSchemaViolations = "forall t: SchemaViolations(t) == 0"
+NonNegativeRollback = "forall t: PendingRollback(t) >= 0"

@@ -1,0 +1,24 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/reversible-ring`.
+
+use src::lib
+
+test pruned_underflow_step_back_branches {
+  // Stepping back from empty ring (RingSeq == 0) violates NonNegativeSeq -> pruned, revert survives
+  step_backward(0, 0)
+  assert RingSeq(1) == 0
+  assert UndoDepth(1) == 0
+
+  // Pushing then stepping back with invalid spill_delta > 0 from 0 violates NonNegativeSpilled -> pruned
+  push_sample(1, 0)
+  step_backward(-1, 1)
+  assert SpilledChunks(3) == 0
+  assert RingSeq(3) == 1
+}
+
+test adversarial_empty_ring_stats_and_missing_checkpoint {
+  let rb = ring_init(3, 2)
+  assert ring_step_back(rb).is_none()
+  assert ring_stats(rb).is_err()
+  assert ring_restore_checkpoint(rb, 999).is_none()
+  assert ring_invariants_hold(rb)
+}

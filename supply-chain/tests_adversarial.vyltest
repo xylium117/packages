@@ -1,0 +1,34 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/supply-chain`.
+
+use src::lib
+
+fn check_adversarial_supply_chain() : Bool {
+  let s0 = supply_ledger_new(0, 10)
+  let s1_opt = register_lot(s0, "L1", "SKU-1", 10, "OwnerA", 10)
+  if s1_opt.is_none() { return false }
+  let s1 = match s1_opt { Option::Some(l) => l, Option::None => s0 }
+
+  let dup_lot = register_lot(s1, "L1", "SKU-1", 5, "OwnerA", 11)
+  let bad_qty = register_lot(s1, "L2", "SKU-2", 0, "OwnerA", 12)
+  let wrong_custodian = transfer_custody(s1, "L1", "Impostor", "OwnerB", 13)
+  let over_consume = assemble_bom(s1, "P1", "PROD", 5, ["L1"], [15], "OwnerA", 14)
+
+  return dup_lot.is_none() &&
+    bad_qty.is_none() &&
+    wrong_custodian.is_none() &&
+    over_consume.is_none() &&
+    verify_custody_chain(s1)
+}
+
+test pruned_mass_balance_violation {
+  register_lot_branch(100, 100)
+  assert TotalLotUnits(1) == 100
+
+  register_lot_branch(50, 40)
+  assert TotalLotUnits(2) == 100
+  assert ConservedLotUnits(2) == 100
+}
+
+test adversarial_impostor_and_overconsume {
+  assert check_adversarial_supply_chain()
+}

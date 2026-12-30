@@ -1,0 +1,47 @@
+/// Adversarial and boundary pruning tests for `@veyll/treasury-ops`.
+
+use src::lib
+
+fn total_routed(allocs: List<RailAllocation>) : Int {
+  let s = 0
+  for i in 0..allocs.len() {
+    let s = s + allocs[i].routed_cents
+  }
+  return s
+}
+
+test adversarial_self_sweep_and_oob_rule_ignored {
+  let accounts: List<TreasuryAccount> = [
+    TreasuryAccount { account_id: "A", currency: "USD", role: AccountRole::Operating, balance_cents: 500000, min_buffer_cents: 100000 },
+  ]
+  let bad_rules: List<SweepRule> = [
+    SweepRule { source_idx: 0, target_idx: 0, target_min_cents: 0, max_sweep_cents: 100000, priority: 1 },
+    SweepRule { source_idx: 0, target_idx: 9, target_min_cents: 0, max_sweep_cents: 100000, priority: 2 },
+  ]
+  let transfers = compute_sweep_transfers(accounts, bad_rules)
+  assert transfers[0] == 0
+  assert transfers[1] == 0
+  let pooled = apply_pool_concentration(accounts, bad_rules, transfers)
+  assert verify_pool_conservation(accounts, pooled)
+}
+
+test adversarial_negative_exposure_and_over_bps_clamped {
+  let hedges = schedule_fx_hedges([-50000, 100000], [30, 30], 15000, 90)
+  assert hedges[0].hedged_notional_cents == 0
+  assert hedges[1].coverage_bps == 10000
+  assert hedges[1].hedged_notional_cents == 100000
+}
+
+test adversarial_insufficient_rail_capacity_partial {
+  let rails: List<PaymentRailSpec> = [
+    PaymentRailSpec { rail: PaymentRail::SEPA, daily_cap_cents: 100000, used_cents: 80000, fee_bps: 2, fixed_fee_cents: 5, supports_urgent: false },
+  ]
+  let allocs = route_payment_across_rails(200000, false, rails)
+  assert total_routed(allocs) == 20000
+}
+
+test adversarial_zero_and_negative_sweep_reverts {
+  assert eval_sweep_step(100000, 50000, 0) == 100000
+  assert eval_sweep_step(100000, 50000, -1000) == 100000
+  revert_sweep_step(100000)
+}

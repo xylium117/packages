@@ -1,0 +1,56 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/retry-backoff`.
+
+use src::lib
+
+test pruned_invalid_retry_transitions {
+  // Exceeding MaxRetries(5) violates AttemptsWithinMax -> commit pruned
+  record_attempt(6)
+  assert RetryAttempt(1) == 0
+
+  // Consuming more than RetryBudgetTokens(10) violates NonNegativeBudget -> commit pruned
+  consume_budget(11)
+  assert RetryBudgetTokens(2) == 10
+
+  // Negative hedge count violates NonNegativeHedges -> commit pruned
+  fire_hedge(-1)
+  assert HedgeCount(3) == 0
+}
+
+test adversarial_budget_exhaustion_and_hedge_cap {
+  let cfg = BackoffConfig {
+    curve: BackoffCurve::Exponential,
+    jitter: JitterMode::None,
+    base_ms: 100,
+    max_ms: 1000,
+    max_attempts: 10,
+  }
+  let budget = RetryBudget {
+    tokens: 3,
+    max_tokens: 5,
+    refill_per_success: 1,
+    cost_per_retry: 2,
+    min_reserve: 1,
+  }
+  let hedge = HedgePolicy {
+    hedge_delay_ms: 50,
+    max_hedges: 1,
+    inflight_hedges: 0,
+    total_hedged: 0,
+  }
+  let st = retry_new(cfg, budget, hedge, 7)
+
+  // First retry costs 2 tokens (3 -> 1 >= reserve 1) -> allowed
+  let r1 = retry_next_delay(st)
+  let st = r1[0]
+  assert r1[1].is_some()
+
+  // Second retry would drop below min_reserve (1 - 2 < 1) -> blocked
+  let r2 = retry_next_delay(st)
+  let st = r2[0]
+  assert r2[1].is_none()
+
+  // Hedging before hedge_delay_ms is blocked
+  let h0 = retry_should_hedge(st, 20)
+  assert !h0[1]
+  assert retry_invariants_hold(st)
+}

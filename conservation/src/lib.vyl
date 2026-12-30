@@ -1,0 +1,286 @@
+/// `@veyll/conservation` — Formal Conservation, Supply & Continuity Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`
+/// and `std::temporal`.
+
+use std::decimal
+use std::temporal
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum FlowMode {
+  Closed,
+  OpenMintBurn,
+  EscrowSplit,
+}
+
+pub enum AuthRole {
+  Treasury,
+  Governance,
+  BridgeEscrow,
+  Unauthorized,
+}
+
+pub struct AssetLeg {
+  asset_id: Int,
+  balance: Decimal,
+}
+
+pub struct MintBurnOp {
+  role: AuthRole,
+  prev_supply: Decimal,
+  mint_amount: Decimal,
+  burn_amount: Decimal,
+  max_mint_cap: Decimal,
+  next_supply: Decimal,
+}
+
+pub struct SlippageQuote {
+  expected_amount: Decimal,
+  actual_amount: Decimal,
+  max_slippage_bps: Int,
+}
+
+pub struct DustDistribution {
+  total: Decimal,
+  allocations: List<Decimal>,
+  max_dust_mantissa: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state Inflow(t) : Int = 1000
+state Outflow(t) : Int = 800
+state RetainedDelta(t) : Int = 200
+state OpenSupply(t) : Int = 10000
+state OpenSupplyPrev(t) : Int = 10000
+state Minted(t) : Int = 0
+state Burned(t) : Int = 0
+state AssetASupply(t) : Int = 6000
+state AssetBSupply(t) : Int = 4000
+state TotalPoolUnits(t) : Int = 10000
+state MaxMintCap(t) : Int = 5000
+state ExecutionSlippageBps(t) : Int = 10
+state MaxSlippageBps(t) : Int = 50
+state DustRemainder(t) : Int = 0
+state MaxDustUnits(t) : Int = 5
+state TickDelta(t) : Int = 0
+state MaxTickDelta(t) : Int = 500
+state MinTickDelta(t) : Int = -500
+state ReserveBalance(t) : Int = 2000
+state MinReserveFloor(t) : Int = 1000
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Closed-system flow conservation: inflow equals outflow plus retained delta.
+constraint ClosedFlowConserved {
+  forall t: Inflow(t) == Outflow(t) + RetainedDelta(t)
+}
+
+/// Open-system supply conservation across mint and burn operations.
+constraint OpenFlowNetBalance {
+  forall t: OpenSupply(t) == OpenSupplyPrev(t) + Minted(t) - Burned(t)
+}
+
+/// Multi-asset pool conservation: constituent supplies sum to total pool units.
+constraint MultiAssetSupplyConserved {
+  forall t: AssetASupply(t) + AssetBSupply(t) == TotalPoolUnits(t)
+}
+
+/// Minting cannot exceed the authorized per-tick mint cap.
+constraint MintAuthorityBounded {
+  forall t: Minted(t) <= MaxMintCap(t)
+}
+
+/// Burning cannot exceed the previous circulating supply.
+constraint BurnNotExceedingSupply {
+  forall t: Burned(t) <= OpenSupplyPrev(t)
+}
+
+/// Execution slippage in basis points must stay within the quoted tolerance.
+constraint SlippageEnvelopeRespected {
+  forall t: ExecutionSlippageBps(t) <= MaxSlippageBps(t)
+}
+
+/// Rounding dust remainder must stay within the maximum allowed dust units.
+constraint DustThresholdBounded {
+  forall t: DustRemainder(t) <= MaxDustUnits(t)
+}
+
+/// Positive tick-to-tick state delta must respect the upper continuity bound.
+constraint TickDeltaContinuous {
+  forall t: TickDelta(t) <= MaxTickDelta(t)
+}
+
+/// Negative tick-to-tick state delta must respect the lower continuity bound.
+constraint NegativeDeltaBounded {
+  forall t: TickDelta(t) >= MinTickDelta(t)
+}
+
+/// Reserve balance must never drop below the minimum reserve floor.
+constraint ReserveFloorMaintained {
+  forall t: ReserveBalance(t) >= MinReserveFloor(t)
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+/// Verify closed-flow conservation over lists of before/after decimal balances.
+pub fn closed_flow_conserved(before: List<Decimal>, after: List<Decimal>) : Bool {
+  if before.len() == 0 || after.len() == 0 {
+    return false
+  }
+  let n = before.len()
+  for i in 0..n {
+    if dec_is_negative(before[i]) {
+      return false
+    }
+  }
+  let m = after.len()
+  for j in 0..m {
+    if dec_is_negative(after[j]) {
+      return false
+    }
+  }
+  return dec_conserved_sum(before, after)
+}
+
+/// Verify open-flow supply transition: next = prev + minted - burned, with non-negative quantities.
+pub fn open_flow_conserved(
+prev_supply: Decimal,
+minted: Decimal,
+burned: Decimal,
+next_supply: Decimal
+) : Bool {
+  if dec_is_negative(prev_supply) || dec_is_negative(minted) || dec_is_negative(burned) {
+    return false
+  }
+  if dec_gt(burned, prev_supply) {
+    return false
+  }
+  let expected = dec_sub(dec_add(prev_supply, minted), burned)
+  return !dec_is_negative(next_supply) && dec_eq(next_supply, expected)
+}
+
+/// Verify multi-asset supply conservation per asset_id across before and after leg lists.
+pub fn multi_asset_supply_valid(
+legs_before: List<AssetLeg>,
+legs_after: List<AssetLeg>,
+asset_id: Int
+) : Bool {
+  let sum_before = decimal_zero()
+  let sum_after = decimal_zero()
+  let n = legs_before.len()
+  for i in 0..n {
+    let leg = legs_before[i]
+    if dec_is_negative(leg.balance) {
+      return false
+    }
+    if leg.asset_id == asset_id {
+      let sum_before = dec_add(sum_before, leg.balance)
+    }
+  }
+  let m = legs_after.len()
+  for j in 0..m {
+    let leg = legs_after[j]
+    if dec_is_negative(leg.balance) {
+      return false
+    }
+    if leg.asset_id == asset_id {
+      let sum_after = dec_add(sum_after, leg.balance)
+    }
+  }
+  return dec_eq(sum_before, sum_after)
+}
+
+/// Verify mint/burn authorization, cap bounds, and supply conservation.
+pub fn mint_burn_authorized(op: MintBurnOp) : Bool {
+  let role_ok = match op.role {
+    AuthRole::Treasury => true,
+    AuthRole::Governance => true,
+    AuthRole::BridgeEscrow => true,
+    AuthRole::Unauthorized => false,
+  }
+  if !role_ok {
+    return false
+  }
+  if dec_is_negative(op.mint_amount) || dec_is_negative(op.burn_amount) || dec_is_negative(op.max_mint_cap) {
+    return false
+  }
+  if dec_gt(op.mint_amount, op.max_mint_cap) {
+    return false
+  }
+  return open_flow_conserved(op.prev_supply, op.mint_amount, op.burn_amount, op.next_supply)
+}
+
+/// Verify execution slippage is within `max_slippage_bps` of `expected_amount`.
+pub fn slippage_within_envelope(quote: SlippageQuote) : Bool {
+  if !dec_is_positive(quote.expected_amount) || dec_is_negative(quote.actual_amount) {
+    return false
+  }
+  if quote.max_slippage_bps < 0 || quote.max_slippage_bps > 10000 {
+    return false
+  }
+  let diff = dec_abs(dec_sub(quote.expected_amount, quote.actual_amount))
+  return match dec_percent_bps(quote.expected_amount, quote.max_slippage_bps, RoundingMode::Floor) {
+    Option::Some(max_dev) => dec_le(diff, max_dev),
+    Option::None => false,
+  }
+}
+
+/// Verify equal split or weighted split dust envelope: total is conserved and dust <= max_dust_mantissa.
+pub fn dust_envelope_valid(dist: DustDistribution) : Bool {
+  if dec_is_negative(dist.total) || dist.max_dust_mantissa < 0 {
+    return false
+  }
+  if dist.allocations.len() == 0 {
+    return false
+  }
+  return match dec_sum(dist.allocations) {
+    Option::Some(s) => {
+      let diff = dec_abs(dec_sub(dist.total, s))
+      let rescaled = dec_rescale(diff, dist.total.scale, RoundingMode::HalfEven)
+      return match rescaled {
+        Option::Some(d) => d.mantissa <= dist.max_dust_mantissa,
+        Option::None => false,
+      }
+    },
+    Option::None => false,
+  }
+}
+
+/// Verify equal-split conservation across `parts` using `dec_split_equal`.
+pub fn split_conserves_exact(total: Decimal, parts: Int) : Bool {
+  if parts <= 0 || dec_is_negative(total) {
+    return false
+  }
+  let shares = dec_split_equal(total, parts)
+  return match dec_sum(shares) {
+    Option::Some(s) => dec_eq(s, total),
+    Option::None => false,
+  }
+}
+
+/// Verify tick-delta continuity over an integer trajectory using `std::temporal::bounded_delta`.
+pub fn tick_delta_continuous(trace: List<Int>, max_step: Int) : Bool {
+  if max_step < 0 || trace.len() == 0 {
+    return false
+  }
+  return bounded_delta(trace, max_step)
+}
+
+/// Verify paired conservation over aligned trajectories using `std::temporal::conserved_sum`.
+pub fn paired_supply_conserved(a: List<Int>, b: List<Int>, expected_total: Int) : Bool {
+  if a.len() == 0 || expected_total < 0 {
+    return false
+  }
+  return conserved_sum(a, b, expected_total)
+}
+
+/// Verify sliding-window net flow remains bounded within `[-max_abs_sum, max_abs_sum]`.
+pub fn window_flow_bounded(deltas: List<Int>, start: Int, width: Int, max_abs_sum: Int) : Bool {
+  if width <= 0 || max_abs_sum < 0 || deltas.len() == 0 {
+    return false
+  }
+  let s = window_sum_int(deltas, start, width)
+  return s >= -max_abs_sum && s <= max_abs_sum
+}

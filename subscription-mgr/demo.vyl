@@ -1,0 +1,46 @@
+/// Runnable example for `@veyll/subscription-mgr` — Trial, coupon, upgrade proration, and renewal.
+
+use src::lib
+
+fn main() : Int {
+  let e0 = engine_new()
+  let pro = Plan {
+    plan_id: 1,
+    name: "Pro",
+    cycle: BillingCycle::Monthly,
+    base_price_cents: 4900,
+    seat_price_cents: 1500,
+    trial_days: 14,
+    cycle_days: 30,
+  }
+  let ent = Plan {
+    plan_id: 2,
+    name: "Enterprise",
+    cycle: BillingCycle::Monthly,
+    base_price_cents: 19900,
+    seat_price_cents: 3000,
+    trial_days: 0,
+    cycle_days: 30,
+  }
+  let e1 = match engine_add_plan(e0, pro) { Option::Some(x) => x, Option::None => e0 }
+  let e2 = match engine_add_plan(e1, ent) { Option::Some(x) => x, Option::None => e1 }
+  let e3 = match engine_set_tax_rule(e2, TaxRule { jurisdiction_id: 840, rate_bps: 825, tax_on_proration: true }) {
+    Option::Some(x) => x,
+    Option::None => e2,
+  }
+  let e4 = match engine_create_subscription(e3, 100, 501, 1, 3, 0, 5, 0, 840) {
+    Option::Some(x) => x,
+    Option::None => e3,
+  }
+  let e5 = match engine_renew_subscription(e4, 100, 14) {
+    Option::Some(x) => x,
+    Option::None => e4,
+  }
+  let e6 = match engine_change_plan(e5, 100, 2, 3, 29) {
+    Option::Some(x) => x,
+    Option::None => e5,
+  }
+  assert len(e6.invoices) == 2
+  assert engine_total_invoiced_cents(e6) > 0
+  return 0
+}

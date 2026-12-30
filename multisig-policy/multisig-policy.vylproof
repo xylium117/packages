@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x870aaab80dee92f2a6fb3ec7526c9df58bebf39747643c504e657d31981ede94",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "ActiveDelegations",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0x94b630a4bb4c6c8bed523f941bd1147d43dcd21f238a5cf11f0278e30243e4e9",
+  "proof": {
+    "key": "ActiveDelegations",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          136,
+          122,
+          177,
+          106,
+          43,
+          58,
+          63,
+          150,
+          205,
+          28,
+          118,
+          233,
+          88,
+          76,
+          84,
+          69,
+          61,
+          222,
+          105,
+          174,
+          195,
+          198,
+          128,
+          48,
+          236,
+          56,
+          6,
+          19,
+          144,
+          40,
+          69,
+          248
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xc14d14fdb5ef65e71739df97c277953fc641993e047eba97f2632c0c2f5dd093"
+}

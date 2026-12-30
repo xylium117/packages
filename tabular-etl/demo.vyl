@@ -1,0 +1,56 @@
+/// End-to-end demonstration of `@veyll/tabular-etl` pipeline.
+
+use src::lib
+
+fn run_etl_demo() : Bool {
+  let raw_orders = [
+  "order_id,customer_id,amount,region",
+  "101,C1,49.50,us-east",
+  "102,C2,120.00,eu-west",
+  "102,C2,120.00,eu-west",
+  "103,C3,-15.00,us-west",
+  "104,C4,85.25,ap-south",
+  ]
+  let ds_opt = parse_csv_lines(raw_orders, ",", "orders", "order_id")
+  if ds_opt.is_none() {
+    return false
+  }
+  let empty_sch = TableSchema { name: "", columns: [], primary_key: "" }
+  let empty_ds = TabularDataset { headers: [], rows: [], schema: empty_sch, lineage: [] }
+  let ds = match ds_opt {
+    Option::Some(d) => d,
+    Option::None => empty_ds,
+  }
+  let rules = [
+  ValidationRule {
+    column_name: "amount",
+    allow_empty: false,
+    expected_type: ColumnType::FloatType,
+    min_num: 0.01,
+    max_num: 10000.0,
+  },
+  ]
+  let validated = validate_dataset(ds, rules)
+  let dedup_opt = deduplicate_by_key(validated, "order_id")
+  if dedup_opt.is_none() {
+    return false
+  }
+  let dedup = match dedup_opt {
+    Option::Some(d) => d,
+    Option::None => empty_ds,
+  }
+  let stats_opt = summarize_column_stats(dedup, "amount")
+  let sum_ok = match stats_opt {
+    Option::Some(s) => match map_get(s, "sum") {
+      Option::Some(total) => total > 254.0 && total < 255.0,
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+  let json = to_json_records(dedup)
+  return dedup.rows.len() == 3 && dedup.lineage.len() == 3 && sum_ok && json.len() > 20
+}
+
+test demo_tabular_etl_pipeline {
+  assert run_etl_demo()
+}

@@ -1,0 +1,61 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/shard-laws`.
+
+use std::collections
+use std::graph
+use src::lib
+
+// Adversarial branch: key-range gap must be PRUNED by CompleteKeyCoverage.
+branch adversarial_coverage_gap() {
+  commit ~> CoverageGaps(t + 1) = 1
+  revert ~> CoverageGaps(t + 1) = CoverageGaps(t)
+}
+
+// Adversarial branch: dual ownership during split must be PRUNED by ZeroDualOwnership.
+branch adversarial_dual_ownership() {
+  commit ~> DualOwnershipCount(t + 1) = 1
+  revert ~> DualOwnershipCount(t + 1) = DualOwnershipCount(t)
+}
+
+// Adversarial branch: stale routing epoch regression must be PRUNED by RoutingEpochMonotonic.
+branch adversarial_epoch_regression() {
+  commit ~> PrevRoutingEpoch(t + 1) = RoutingEpoch(t)
+  commit ~> RoutingEpoch(t + 1) = RoutingEpoch(t) - 1
+  revert ~> PrevRoutingEpoch(t + 1) = PrevRoutingEpoch(t)
+  revert ~> RoutingEpoch(t + 1) = RoutingEpoch(t)
+}
+
+// Adversarial branch: co-located replicas on same rack must be PRUNED by ReplicaAntiAffinity.
+branch adversarial_rack_colocation() {
+  commit ~> AffinityViolations(t + 1) = 1
+  revert ~> AffinityViolations(t + 1) = AffinityViolations(t)
+}
+
+test pruned_adversarial_shard_branches {
+  adversarial_coverage_gap()
+  assert CoverageGaps(1) == 0
+  adversarial_dual_ownership()
+  assert DualOwnershipCount(2) == 0
+  adversarial_epoch_regression()
+  assert RoutingEpoch(3) == 1
+  adversarial_rack_colocation()
+  assert AffinityViolations(4) == 0
+}
+
+test counterexamples_shard_violations {
+  let r1 = KeyRange { start_key: 0, end_key: 400, owner_shard: 1, epoch: 1 }
+  let r2 = KeyRange { start_key: 500, end_key: 1000, owner_shard: 2, epoch: 1 }
+  assert !ranges_disjoint_and_complete([r1, r2], 0, 1000)
+
+  let overlap1 = KeyRange { start_key: 0, end_key: 600, owner_shard: 1, epoch: 1 }
+  let overlap2 = KeyRange { start_key: 500, end_key: 1000, owner_shard: 2, epoch: 1 }
+  assert !ranges_disjoint_and_complete([overlap1, overlap2], 0, 1000)
+
+  let parent = KeyRange { start_key: 0, end_key: 1000, owner_shard: 1, epoch: 2 }
+  let stale_left = KeyRange { start_key: 0, end_key: 500, owner_shard: 2, epoch: 2 }
+  let ok_right = KeyRange { start_key: 500, end_key: 1000, owner_shard: 3, epoch: 3 }
+  assert !split_preserves_zero_dual_ownership(parent, stale_left, ok_right, 500)
+
+  assert !routing_table_monotonic([1, 3, 2])
+  let bad_place = ShardPlacement { shard_id: 1, replica_racks: [10, 20, 10] }
+  assert !anti_affinity_valid(bad_place)
+}

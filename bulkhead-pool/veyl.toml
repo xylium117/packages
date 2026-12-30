@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/bulkhead-pool"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Multi-tenant semaphore and queue isolation pool with adaptive concurrency (AIMD, Vegas, Gradient2), fairness tiers, and overload shedding."
+license = "MIT OR Apache-2.0"
+keywords = ["bulkhead", "concurrency", "aimd", "vegas", "gradient2", "fairness", "shedding"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeInFlight = "forall t: PoolInFlight(t) >= 0"
+InFlightWithinLimit = "forall t: PoolInFlight(t) <= PoolLimit(t)"
+PositiveLimit = "forall t: PoolLimit(t) >= 1"
+BoundedQueue = "forall t: PoolQueued(t) >= 0 && PoolQueued(t) <= PoolMaxQueue(t)"
+MonotonicShed = "forall t: PoolShedCount(t) >= 0"

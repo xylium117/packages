@@ -1,0 +1,28 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/three-phase-commit`.
+
+use src::lib
+
+test pruned_commit_without_precommit_acks {
+  // Attempting ThreePhaseStep = 3 (Committed) with PreCommitAcks == 0 violates CommitRequiresPreCommit
+  advance_3pc_phase(3, 0)
+  assert ThreePhaseStep(1) == 0
+
+  // Negative epoch delta violates PositiveCoordEpoch
+  failover_coordinator(-1)
+  assert CoordinatorEpoch(2) == 1
+}
+
+test adversarial_quorum_timeout_and_failover_abort {
+  // Lease expires before any PreCommit ack -> non-blocking Abort
+  let c0 = tpc3_send_can_commit(tpc3_new("tx-302", "coord-1", ["p1", "p2"], 5))
+  let c1 = tpc3_vote_can_commit(c0, "p1", true)
+  let c2 = tpc3_vote_can_commit(c1, "p2", true)
+  let c3 = tpc3_advance_to_pre_commit(c2)
+  let c4 = tpc3_check_timeout_or_commit(c3, 10)
+  assert match c4.phase { Tpc3Phase::Aborted => true, _ => false }
+
+  // Failover when no participant is PreCommitted -> safely Aborted
+  let f0 = tpc3_vote_can_commit(tpc3_send_can_commit(tpc3_new("tx-303", "c1", ["p1", "p2"], 5)), "p1", true)
+  let f1 = tpc3_coordinator_failover(f0, "c2", 10, 10)
+  assert match f1.phase { Tpc3Phase::Aborted => true, _ => false }
+}

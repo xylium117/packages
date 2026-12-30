@@ -1,0 +1,293 @@
+/// `@veyll/escrow-laws` — Formal Multi-Party Escrow & Milestone DAG Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal`, `std::graph`, and `std::collections`.
+
+use std::temporal
+use std::graph
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum EscrowState {
+  Funded,
+  PartiallyReleased,
+  Disputed,
+  Arbitrated,
+  Completed,
+  Refunded,
+  Expired,
+}
+
+pub enum PartyRole {
+  Buyer,
+  Seller,
+  Arbiter,
+  EscrowAgent,
+}
+
+pub enum ArbitrationRuling {
+  ReleaseToSeller,
+  RefundToBuyer,
+  SplitAward,
+}
+
+pub struct EscrowContract {
+  contract_id: Int,
+  deposited_cents: Int,
+  locked_cents: Int,
+  released_cents: Int,
+  refunded_cents: Int,
+  required_quorum: Int,
+  total_parties: Int,
+  expiry_tick: Int,
+  status: EscrowState,
+}
+
+pub struct Milestone {
+  id: String,
+  amount_cents: Int,
+  completed: Bool,
+}
+
+pub struct QuorumVote {
+  voter_id: Int,
+  role: PartyRole,
+  approved: Bool,
+}
+
+pub struct DisputeRecord {
+  dispute_id: Int,
+  is_active: Bool,
+  freeze_start_tick: Int,
+  freeze_end_tick: Int,
+  disputed_cents: Int,
+}
+
+pub struct ArbitrationDecision {
+  ruling: ArbitrationRuling,
+  award_buyer_cents: Int,
+  award_seller_cents: Int,
+  arbiter_approvals: Int,
+  required_arbiter_quorum: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state EscrowDeposited(t) : Int = 10000
+state EscrowLocked(t) : Int = 10000
+state EscrowReleased(t) : Int = 0
+state EscrowRefunded(t) : Int = 0
+state ReleaseApprovals(t) : Int = 2
+state RequiredQuorum(t) : Int = 2
+state DisputeFrozen(t) : Int = 0
+state ReleaseDelta(t) : Int = 0
+state RefundDelta(t) : Int = 0
+state CurrentTick(t) : Int = 10
+state ExpiryTick(t) : Int = 100
+state ArbAwardBuyer(t) : Int = 0
+state ArbAwardSeller(t) : Int = 0
+state ArbDisputedAmount(t) : Int = 0
+state CompletedMilestones(t) : Int = 0
+state TotalMilestones(t) : Int = 5
+state DisputeWindowStart(t) : Int = 10
+state DisputeWindowEnd(t) : Int = 50
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Total escrow funds are strictly conserved across locked, released, and refunded buckets.
+constraint EscrowConservation {
+  forall t: EscrowLocked(t) + EscrowReleased(t) + EscrowRefunded(t) == EscrowDeposited(t)
+}
+
+/// Escrow buckets must never become negative.
+constraint NonNegativeBalances {
+  forall t: EscrowLocked(t) >= 0 && EscrowReleased(t) >= 0 && EscrowRefunded(t) >= 0
+}
+
+/// Releases require at least `RequiredQuorum` distinct approvals.
+constraint ReleaseQuorumValid {
+  forall t: ReleaseApprovals(t) >= RequiredQuorum(t)
+}
+
+/// No funds may be released while a dispute freeze is active.
+constraint DisputeFreezeActive {
+  forall t: DisputeFrozen(t) == 0 || ReleaseDelta(t) == 0
+}
+
+/// Auto-refunds may only execute at or after the contract expiry tick.
+constraint AutoRefundBeforeExpiry {
+  forall t: RefundDelta(t) == 0 || CurrentTick(t) >= ExpiryTick(t)
+}
+
+/// Arbitration awards must exactly partition the disputed amount.
+constraint ArbitrationSplitConserved {
+  forall t: ArbAwardBuyer(t) + ArbAwardSeller(t) == ArbDisputedAmount(t)
+}
+
+/// Completed milestones cannot exceed total configured milestones.
+constraint MilestoneCountBounded {
+  forall t: CompletedMilestones(t) <= TotalMilestones(t)
+}
+
+/// Dispute freeze window end must not precede its start.
+constraint DisputeWindowBounded {
+  forall t: DisputeWindowEnd(t) >= DisputeWindowStart(t)
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify conservation and non-negativity of an `EscrowContract`.
+pub fn escrow_contract_conserved(c: EscrowContract) : Bool {
+  if c.deposited_cents < 0 || c.locked_cents < 0 || c.released_cents < 0 || c.refunded_cents < 0 {
+    return false
+  }
+  if c.required_quorum < 1 || c.total_parties < c.required_quorum {
+    return false
+  }
+  return c.locked_cents + c.released_cents + c.refunded_cents == c.deposited_cents
+}
+
+/// Verify multi-party release quorum with unique voter IDs.
+pub fn quorum_satisfied(votes: List<QuorumVote>, required: Int, total_parties: Int) : Bool {
+  if required < 1 || total_parties < required {
+    return false
+  }
+  let seen = set_new()
+  let approvals = 0
+  let n = votes.len()
+  for i in 0..n {
+    let v = votes[i]
+    if v.voter_id <= 0 {
+      return false
+    }
+    if set_contains(seen, v.voter_id) {
+      return false
+    }
+    let seen = set_insert(seen, v.voter_id)
+    if v.approved {
+      let approvals = approvals + 1
+    }
+  }
+  return set_len(seen) <= total_parties && approvals >= required
+}
+
+/// Verify milestone dependency graph is acyclic (DAG) and milestone amounts sum to `total_cents`.
+pub fn milestone_dag_valid(milestones: List<Milestone>, deps: Graph, total_cents: Int) : Bool {
+  let n = milestones.len()
+  if n == 0 || total_cents < 0 {
+    return false
+  }
+  let sum = 0
+  let ids = strset_new()
+  for i in 0..n {
+    let m = milestones[i]
+    if m.amount_cents <= 0 {
+      return false
+    }
+    if strset_contains(ids, m.id) {
+      return false
+    }
+    let ids = strset_insert(ids, m.id)
+    let sum = sum + m.amount_cents
+  }
+  if sum != total_cents {
+    return false
+  }
+  return match graph_topo_sort(deps) {
+    Result::Ok(order) => order.len() >= 0,
+    Result::Err(_) => false,
+  }
+}
+
+/// Return `true` if `target_id` has all prerequisite dependencies in `completed_ids`.
+/// Edge `prereq -> target_id` in `deps` means `prereq` must complete before `target_id`.
+pub fn milestone_ready_to_release(
+target_id: String,
+completed_ids: StringSet,
+deps: Graph
+) : Bool {
+  let nodes = graph_nodes(deps)
+  let n = nodes.len()
+  for i in 0..n {
+    let u = nodes[i]
+    if graph_has_edge(deps, u, target_id) && !strset_contains(completed_ids, u) {
+      return false
+    }
+  }
+  return true
+}
+
+/// Return `true` if a dispute freeze window is valid (`end >= start`) and currently active at `current_tick`.
+pub fn dispute_freeze_active_at(d: DisputeRecord, current_tick: Int) : Bool {
+  if d.freeze_end_tick < d.freeze_start_tick || d.disputed_cents <= 0 {
+    return false
+  }
+  return d.is_active && current_tick >= d.freeze_start_tick && current_tick <= d.freeze_end_tick
+}
+
+/// Return `true` if auto-refund is permitted at `current_tick`.
+pub fn auto_refund_eligible(c: EscrowContract, current_tick: Int, dispute_active: Bool) : Bool {
+  if !escrow_contract_conserved(c) {
+    return false
+  }
+  if dispute_active || c.locked_cents <= 0 {
+    return false
+  }
+  return current_tick >= c.expiry_tick
+}
+
+/// Verify partial release conservation from `(before_locked, before_released)` to `(after_locked, after_released)`.
+pub fn partial_release_conserved(
+before_locked: Int,
+before_released: Int,
+release_amt: Int,
+after_locked: Int,
+after_released: Int
+) : Bool {
+  if release_amt <= 0 || release_amt > before_locked {
+    return false
+  }
+  if after_locked != before_locked - release_amt {
+    return false
+  }
+  if after_released != before_released + release_amt {
+    return false
+  }
+  return after_locked >= 0 && after_released >= 0
+}
+
+/// Verify arbitration ruling matches award split and meets arbiter quorum.
+pub fn arbitration_ruling_valid(decision: ArbitrationDecision, disputed_cents: Int) : Bool {
+  if disputed_cents <= 0 {
+    return false
+  }
+  if decision.required_arbiter_quorum < 1 || decision.arbiter_approvals < decision.required_arbiter_quorum {
+    return false
+  }
+  if decision.award_buyer_cents < 0 || decision.award_seller_cents < 0 {
+    return false
+  }
+  if decision.award_buyer_cents + decision.award_seller_cents != disputed_cents {
+    return false
+  }
+  return match decision.ruling {
+    ArbitrationRuling::ReleaseToSeller => decision.award_buyer_cents == 0 && decision.award_seller_cents == disputed_cents,
+    ArbitrationRuling::RefundToBuyer => decision.award_seller_cents == 0 && decision.award_buyer_cents == disputed_cents,
+    ArbitrationRuling::SplitAward => decision.award_buyer_cents > 0 && decision.award_seller_cents > 0,
+  }
+}
+
+/// Verify a discrete-time escrow trajectory preserves monotonic release and locked+released conservation.
+pub fn escrow_trajectory_valid(
+locked_trace: List<Int>,
+released_trace: List<Int>,
+deposited: Int
+) : Bool {
+  if locked_trace.len() == 0 || locked_trace.len() != released_trace.len() {
+    return false
+  }
+  if !monotonic_dec(locked_trace) || !monotonic_inc(released_trace) {
+    return false
+  }
+  return conserved_sum(locked_trace, released_trace, deposited)
+}

@@ -1,0 +1,362 @@
+/// `@veyll/two-phase-commit` — Reversible 2PC Coordinator & Participant Engine (Strand).
+///
+/// Implements:
+/// - Coordinator & Participant state machines (`Init`, `WaitingVotes`, `Prepared`, `Committed`, `Aborted`)
+/// - `TpcVariant`: `Standard`, `PresumedAbort`, `PresumedCommit`
+/// - Durable WAL via `std::io::EffectLog` and compensating rollback via `std::io::SagaLog`
+/// - Crash recovery (`tpc_crash_recover_coordinator`) & heuristic decision reconciliation
+
+use std::collections
+use std::io
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+// CoordPhase: 0=Init, 1=WaitingVotes, 2=Committed, 3=Aborted, 4=HeuristicCommitted, 5=HeuristicAborted
+state CoordPhase(t) : Int = 0
+state YesVotes(t) : Int = 0
+state NoVotes(t) : Int = 0
+state ParticipantTotal(t) : Int = 2
+state WalEntries(t) : Int = 0
+
+constraint ValidCoordPhase {
+  forall t: CoordPhase(t) >= 0 && CoordPhase(t) <= 5
+}
+
+constraint NonNegativeVotes {
+  forall t: YesVotes(t) >= 0 && NoVotes(t) >= 0
+}
+
+constraint AtomicCommitInvariant {
+  forall t: CoordPhase(t) != 2 || (NoVotes(t) == 0 && YesVotes(t) >= ParticipantTotal(t))
+}
+
+constraint NonNegativeWal {
+  forall t: WalEntries(t) >= 0
+}
+
+branch tpc_record_vote(yes_delta: Int, no_delta: Int) {
+  commit ~> CoordPhase(t + 1) = 1
+  commit ~> YesVotes(t + 1) = YesVotes(t) + yes_delta
+  commit ~> NoVotes(t + 1) = NoVotes(t) + no_delta
+  commit ~> WalEntries(t + 1) = WalEntries(t) + 1
+  revert ~> CoordPhase(t + 1) = CoordPhase(t)
+  revert ~> YesVotes(t + 1) = YesVotes(t)
+  revert ~> NoVotes(t + 1) = NoVotes(t)
+  revert ~> WalEntries(t + 1) = WalEntries(t)
+}
+
+branch tpc_finalize_decision(next_phase: Int, wal_delta: Int) {
+  commit ~> CoordPhase(t + 1) = next_phase
+  commit ~> WalEntries(t + 1) = WalEntries(t) + wal_delta
+  revert ~> CoordPhase(t + 1) = CoordPhase(t)
+  revert ~> WalEntries(t + 1) = WalEntries(t)
+}
+
+// ── 2PC Data Structures ────────────────────────────────────────────────────
+
+pub enum TpcVariant {
+  Standard,
+  PresumedAbort,
+  PresumedCommit,
+}
+
+pub enum CoordState {
+  Init,
+  WaitingVotes,
+  Committed,
+  Aborted,
+}
+
+pub enum PartState {
+  Active,
+  Prepared,
+  Committed,
+  Aborted,
+  HeuristicCommit,
+  HeuristicAbort,
+}
+
+pub struct Participant {
+  id: String,
+  pstate: PartState,
+  undo_payload: String,
+}
+
+pub struct TpcCluster {
+  tx_id: String,
+  variant: TpcVariant,
+  coord_state: CoordState,
+  participants: List<Participant>,
+  wal: EffectLog,
+  saga_wal: SagaLog,
+  tick: Int,
+  heuristic_conflicts: List<String>,
+  rolled_back_undos: List<String>,
+}
+
+pub fn tpc_cluster_new(tx_id: String, variant: TpcVariant, part_ids: List<String>) : TpcCluster {
+  let parts : List<Participant> = []
+  let n = part_ids.len()
+  for i in 0..n {
+    let pid = part_ids[i]
+    let parts = list_push(parts, Participant {
+      id: pid,
+      pstate: PartState::Active,
+      undo_payload: "undo:" + tx_id + ":" + pid,
+    })
+  }
+  return TpcCluster {
+    tx_id: tx_id,
+    variant: variant,
+    coord_state: CoordState::Init,
+    participants: parts,
+    wal: effect_log_new(),
+    saga_wal: saga_log_new(),
+    tick: 1,
+    heuristic_conflicts: [],
+    rolled_back_undos: [],
+  }
+}
+
+pub fn tpc_begin_prepare(c: TpcCluster) : TpcCluster {
+  let next_wal = match c.variant {
+    // PresumedAbort avoids flushing a PREPARE record before votes arrive; Standard & PresumedCommit log PREPARE/COLLECTING
+    TpcVariant::PresumedAbort => c.wal,
+    _ => effect_record(c.wal, c.tick, "coord_wal", "PREPARE:" + c.tx_id),
+  }
+  return TpcCluster {
+    tx_id: c.tx_id,
+    variant: c.variant,
+    coord_state: CoordState::WaitingVotes,
+    participants: c.participants,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+    tick: c.tick + 1,
+    heuristic_conflicts: c.heuristic_conflicts,
+    rolled_back_undos: c.rolled_back_undos,
+  }
+}
+
+pub fn tpc_participant_vote(c: TpcCluster, part_id: String, vote_yes: Bool) : TpcCluster {
+  let next_parts = c.participants
+  let next_saga = c.saga_wal
+  let next_wal = c.wal
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      let new_state = if vote_yes { PartState::Prepared } else { PartState::Aborted }
+      let next_parts = list_set(next_parts, i, Participant {
+        id: p.id,
+        pstate: new_state,
+        undo_payload: p.undo_payload,
+      })
+      if vote_yes {
+        let act = saga_action_new("part:" + p.id, "commit:" + c.tx_id, p.undo_payload)
+        let next_saga = saga_log_apply(next_saga, act)
+        let next_wal = effect_record(next_wal, c.tick, "part_wal", "PREPARED:" + p.id)
+      } else {
+        let next_wal = effect_record(next_wal, c.tick, "part_wal", "ABORT_VOTE:" + p.id)
+      }
+    }
+  }
+  return TpcCluster {
+    tx_id: c.tx_id,
+    variant: c.variant,
+    coord_state: c.coord_state,
+    participants: next_parts,
+    wal: next_wal,
+    saga_wal: next_saga,
+    tick: c.tick + 1,
+    heuristic_conflicts: c.heuristic_conflicts,
+    rolled_back_undos: c.rolled_back_undos,
+  }
+}
+
+fn all_participants_prepared(parts: List<Participant>) : Bool {
+  let n = parts.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    let ok = match parts[i].pstate {
+      PartState::Prepared => true,
+      PartState::HeuristicCommit => true,
+      _ => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn tpc_coordinator_decide(c: TpcCluster) : TpcCluster {
+  let unanimous = all_participants_prepared(c.participants)
+  if unanimous {
+    let next_wal = effect_record(c.wal, c.tick, "coord_wal", "COMMIT:" + c.tx_id)
+    return TpcCluster {
+      tx_id: c.tx_id,
+      variant: c.variant,
+      coord_state: CoordState::Committed,
+      participants: c.participants,
+      wal: next_wal,
+      saga_wal: c.saga_wal,
+      tick: c.tick + 1,
+      heuristic_conflicts: c.heuristic_conflicts,
+      rolled_back_undos: c.rolled_back_undos,
+    }
+  }
+  // PresumedAbort: coordinator does not force-write ABORT to WAL
+  let next_wal = match c.variant {
+    TpcVariant::PresumedAbort => c.wal,
+    _ => effect_record(c.wal, c.tick, "coord_wal", "ABORT:" + c.tx_id),
+  }
+  return TpcCluster {
+    tx_id: c.tx_id,
+    variant: c.variant,
+    coord_state: CoordState::Aborted,
+    participants: c.participants,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+    tick: c.tick + 1,
+    heuristic_conflicts: c.heuristic_conflicts,
+    rolled_back_undos: c.rolled_back_undos,
+  }
+}
+
+pub fn tpc_deliver_decision(c: TpcCluster) : TpcCluster {
+  let is_commit = match c.coord_state {
+    CoordState::Committed => true,
+    _ => false,
+  }
+  let is_abort = match c.coord_state {
+    CoordState::Aborted => true,
+    _ => false,
+  }
+  if !is_commit && !is_abort {
+    return c
+  }
+  let next_parts : List<Participant> = []
+  let conflicts = c.heuristic_conflicts
+  let next_wal = c.wal
+  let n = c.participants.len()
+  for i in 0..n {
+    let p = c.participants[i]
+    if is_commit {
+      let conflict = match p.pstate {
+        PartState::HeuristicAbort => true,
+        _ => false,
+      }
+      if conflict {
+        let conflicts = list_push(conflicts, "HEURISTIC_MISMATCH:" + p.id)
+        let next_wal = effect_record(next_wal, c.tick, "heuristic", "MISMATCH_ABORT_VS_COMMIT:" + p.id)
+        let next_parts = list_push(next_parts, p)
+      } else {
+        let next_parts = list_push(next_parts, Participant {
+          id: p.id,
+          pstate: PartState::Committed,
+          undo_payload: p.undo_payload,
+        })
+      }
+    } else {
+      let conflict = match p.pstate {
+        PartState::HeuristicCommit => true,
+        _ => false,
+      }
+      if conflict {
+        let conflicts = list_push(conflicts, "HEURISTIC_MISMATCH:" + p.id)
+        let next_wal = effect_record(next_wal, c.tick, "heuristic", "MISMATCH_COMMIT_VS_ABORT:" + p.id)
+        let next_parts = list_push(next_parts, p)
+      } else {
+        let next_parts = list_push(next_parts, Participant {
+          id: p.id,
+          pstate: PartState::Aborted,
+          undo_payload: p.undo_payload,
+        })
+      }
+    }
+  }
+  let undos = if is_abort { saga_log_rollback_all(c.saga_wal) } else { c.rolled_back_undos }
+  return TpcCluster {
+    tx_id: c.tx_id,
+    variant: c.variant,
+    coord_state: c.coord_state,
+    participants: next_parts,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+    tick: c.tick + 1,
+    heuristic_conflicts: conflicts,
+    rolled_back_undos: undos,
+  }
+}
+
+/// Participant takes a unilateral heuristic decision when coordinator times out in `Prepared`.
+pub fn tpc_participant_heuristic_decide(
+c: TpcCluster,
+part_id: String,
+commit_heuristic: Bool
+) : TpcCluster {
+  let next_parts = c.participants
+  let next_wal = c.wal
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      let is_prep = match p.pstate { PartState::Prepared => true, _ => false }
+      if is_prep {
+        let hs = if commit_heuristic { PartState::HeuristicCommit } else { PartState::HeuristicAbort }
+        let next_parts = list_set(next_parts, i, Participant {
+          id: p.id,
+          pstate: hs,
+          undo_payload: p.undo_payload,
+        })
+        let tag = if commit_heuristic { "HEURISTIC_COMMIT:" } else { "HEURISTIC_ABORT:" }
+        let next_wal = effect_record(next_wal, c.tick, "heuristic", tag + p.id)
+      }
+    }
+  }
+  return TpcCluster {
+    tx_id: c.tx_id,
+    variant: c.variant,
+    coord_state: c.coord_state,
+    participants: next_parts,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+    tick: c.tick + 1,
+    heuristic_conflicts: c.heuristic_conflicts,
+    rolled_back_undos: c.rolled_back_undos,
+  }
+}
+
+/// Recover coordinator decision from durable `wal` according to `TpcVariant`.
+pub fn tpc_crash_recover_coordinator(c: TpcCluster) : CoordState {
+  let records = effect_for_channel(c.wal, "coord_wal")
+  let has_commit = false
+  let has_abort = false
+  let has_prepare = false
+  let n = records.len()
+  for i in 0..n {
+    let r = records[i]
+    if r == "COMMIT:" + c.tx_id {
+      let has_commit = true
+    }
+    if r == "ABORT:" + c.tx_id {
+      let has_abort = true
+    }
+    if r == "PREPARE:" + c.tx_id {
+      let has_prepare = true
+    }
+  }
+  if has_commit {
+    return CoordState::Committed
+  }
+  if has_abort {
+    return CoordState::Aborted
+  }
+  return match c.variant {
+    TpcVariant::PresumedAbort => CoordState::Aborted,
+    TpcVariant::PresumedCommit => if has_prepare { CoordState::Committed } else { CoordState::Aborted },
+    TpcVariant::Standard => CoordState::Aborted,
+  }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/quorum-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Crash-fault (2f+1), Byzantine (3f+1), flexible/grid quorums, weighted voting, epoch reconfiguration safety, and single-commit-per-term axioms."
+license = "MIT OR Apache-2.0"
+keywords = ["quorum", "consensus", "bft", "cft", "raft", "paxos", "distributed-systems"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+CrashFaultIntersection = "forall t: 2 * CrashQuorumSize(t) > CrashClusterSize(t)"
+ByzantineFaultTolerance = "forall t: BftClusterSize(t) >= 3 * BftFaultBound(t) + 1 && BftQuorumSize(t) >= 2 * BftFaultBound(t) + 1"
+FlexibleQuorumOverlap = "forall t: ReadQuorumWeight(t) + WriteQuorumWeight(t) > TotalClusterWeight(t) && 2 * WriteQuorumWeight(t) > TotalClusterWeight(t)"
+EpochMonotonicity = "forall t: EpochNumber(t) >= PrevEpochNumber(t)"
+JointReconfigSafety = "forall t: JointOldApprovals(t) >= JointOldThreshold(t) && JointNewApprovals(t) >= JointNewThreshold(t)"
+SingleCommitPerTerm = "forall t: CommitsInTerm(t) <= 1 && CommitsInTerm(t) >= 0"

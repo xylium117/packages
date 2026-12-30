@@ -1,0 +1,60 @@
+/// Property-based, boundary & reversibility tests (● VERIFIED) for `@veyll/diff-myers`.
+
+use src::lib
+
+fn lines_eq(a: List<String>, b: List<String>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+test property_myers_patience_histogram_patch_reversibility {
+  let a = ["fn main() {", "  let x = 1", "  let y = 2", "  println(x + y)", "}"]
+  let b = ["fn main() {", "  let x = 10", "  let y = 2", "  let z = 3", "  println(x + y + z)", "}"]
+
+  let p_myers = make_patch(a, b, "myers", 1)
+  let p_pat = make_patch(a, b, "patience", 1)
+  let p_hist = make_patch(a, b, "histogram", 1)
+
+  let b1 = match patch_apply(a, p_myers) { Option::Some(xs) => xs, Option::None => [] }
+  let b2 = match patch_apply(a, p_pat) { Option::Some(xs) => xs, Option::None => [] }
+  let b3 = match patch_apply(a, p_hist) { Option::Some(xs) => xs, Option::None => [] }
+
+  assert lines_eq(b1, b)
+  assert lines_eq(b2, b)
+  assert lines_eq(b3, b)
+
+  // Reversible unapply must restore exact original `a`
+  let a1 = match patch_unapply(b1, p_myers) { Option::Some(xs) => xs, Option::None => [] }
+  let a2 = match patch_unapply(b2, p_pat) { Option::Some(xs) => xs, Option::None => [] }
+  let a3 = match patch_unapply(b3, p_hist) { Option::Some(xs) => xs, Option::None => [] }
+
+  assert lines_eq(a1, a)
+  assert lines_eq(a2, a)
+  assert lines_eq(a3, a)
+
+  assert p_myers.hunks.len() > 0
+  let hdr = format_hunk_header(p_myers.hunks[0])
+  assert hdr.len() > 6
+}
+
+test property_three_way_clean_merge {
+  let base = ["line1", "line2", "line3", "line4"]
+  let ours = ["line1-ours", "line2", "line3", "line4"]
+  let theirs = ["line1", "line2", "line3", "line4-theirs"]
+
+  let m = merge_3way(base, ours, theirs)
+  assert m.clean
+  assert m.conflict_count == 0
+  assert lines_eq(m.lines, ["line1-ours", "line2", "line3", "line4-theirs"])
+
+  apply_diff_step(2, 0)
+  assert HunkCount(1) == 2
+  assert ConflictCount(1) == 0
+}

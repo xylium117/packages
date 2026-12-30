@@ -1,0 +1,52 @@
+/// End-to-end demonstration of `@veyll/monte-carlo` variance-reduction & MCMC workflows.
+
+use src::lib
+
+fn empty_est() : McEstimate {
+  return McEstimate {
+    mean: 0.0,
+    variance: 0.0,
+    std_err: 0.0,
+    ci_low: 0.0,
+    ci_high: 0.0,
+    n: 0,
+    variance_reduction_ratio: 1.0,
+  }
+}
+
+fn unwrap_est(opt: Option<McEstimate>) : McEstimate {
+  return match opt {
+    Option::Some(e) => e,
+    Option::None => empty_est(),
+  }
+}
+
+fn run_demo_suite() : Bool {
+  let crude_opt = mc_crude_estimate(IntegrandKind::ExpUnit, 400, 42)
+  if crude_opt.is_none() { return false }
+  let crude = unwrap_est(crude_opt)
+
+  let anti_opt = mc_antithetic_estimate(IntegrandKind::ExpUnit, 200, 42, crude.variance)
+  let cv_opt = mc_control_variate_estimate(IntegrandKind::ExpUnit, 400, 42, crude.variance)
+  let lhs_opt = mc_lhs_estimate(IntegrandKind::QuadraticBowl2D, 256, 99, crude.variance)
+  let sobol_opt = mc_sobol_estimate(IntegrandKind::QuarterCircle, 256, crude.variance)
+  let mcmc_opt = mcmc_metropolis_hastings(TargetDensityKind::StandardNormal, 0.0, 1.0, 200, 600, 12345)
+
+  if anti_opt.is_none() || cv_opt.is_none() || lhs_opt.is_none() || sobol_opt.is_none() || mcmc_opt.is_none() {
+    return false
+  }
+  let anti = unwrap_est(anti_opt)
+  let cv = unwrap_est(cv_opt)
+  let lhs = unwrap_est(lhs_opt)
+  let sobol = unwrap_est(sobol_opt)
+  let mcmc_props = match mcmc_opt {
+    Option::Some(r) => r.proposals,
+    Option::None => 0,
+  }
+  let rep = format_decimal_report(cv, "exp-unit-cv")
+  return anti.variance_reduction_ratio > 1.0 && cv.variance < crude.variance && lhs.n == 256 && sobol.n == 256 && mcmc_props == 800 && rep.n == 400
+}
+
+test demo_monte_carlo_end_to_end {
+  assert run_demo_suite()
+}

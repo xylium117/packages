@@ -1,0 +1,38 @@
+use src::lib
+
+test adversarial_all_sensors_faulted_and_empty_trace {
+  let bad = [
+    SensorReading { sensor_id: "s1", value: 100.0, noise_var: 0.1, healthy: false },
+    SensorReading { sensor_id: "s2", value: 200.0, noise_var: 0.0, healthy: true },
+  ]
+  let fused = fuse_sensors(bad)
+  assert fused.used_count == 0
+
+  let init_st = TwinState {
+    tick: 0,
+    est_value: 42.0,
+    est_var: 0.25,
+    cusum_pos: 0.0,
+    cusum_neg: 0.0,
+    baseline_mean: 42.0,
+    health_score: 1.0,
+  }
+  let next_st = twin_step(init_st, bad, 0.1, 0.5)
+  assert next_st.est_value == 42.0
+  assert next_st.est_var > init_st.est_var
+
+  let empty_trace : List<TraceEntry> = []
+  let sum0 = export_trace_summary(empty_trace)
+  match map_get(sum0, "count") {
+    Option::Some(c) => {
+      assert c == 0.0
+    }
+    Option::None => {
+      assert false
+    }
+  }
+
+  record_twin_tick(1, 0, 0, 10000, 5)
+  assert ActiveSensors(1) == 0
+  assert DriftScoreMilli(1) <= MaxDriftMilli(1)
+}

@@ -1,0 +1,748 @@
+/// `@core/btree-cow` — Copy-on-Write Persistent B+ Tree Strand.
+///
+/// Implements an immutable node-arena CoW B+ tree with:
+/// - Path-copying insert and delete preserving all prior MVCC snapshots
+/// - Bottom-up O(N) bulk loading (`btree_bulk_load`)
+/// - Ordered range iterators (`btree_range_at`)
+/// - Lossless front-coding prefix compression (`prefix_compress_keys` / `prefix_decompress_keys`)
+/// - Full structural invariant checker (`btree_invariants_hold`)
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state TreeTx(t) : Int = 0
+state NodeCount(t) : Int = 1
+state SnapshotCount(t) : Int = 1
+state ActiveKeyCount(t) : Int = 0
+state TreeHeight(t) : Int = 1
+
+constraint NonNegativeTx {
+  forall t: TreeTx(t) >= 0
+}
+
+constraint PositiveNodes {
+  forall t: NodeCount(t) >= 1
+}
+
+constraint PositiveSnapshots {
+  forall t: SnapshotCount(t) >= 1
+}
+
+constraint NonNegativeKeys {
+  forall t: ActiveKeyCount(t) >= 0
+}
+
+constraint PositiveHeight {
+  forall t: TreeHeight(t) >= 1
+}
+
+branch cow_write(new_nodes: Int, key_delta: Int, height_delta: Int) {
+  commit ~> TreeTx(t + 1) = TreeTx(t) + 1
+  commit ~> NodeCount(t + 1) = NodeCount(t) + new_nodes
+  commit ~> ActiveKeyCount(t + 1) = ActiveKeyCount(t) + key_delta
+  commit ~> TreeHeight(t + 1) = TreeHeight(t) + height_delta
+  revert ~> TreeTx(t + 1) = TreeTx(t)
+  revert ~> NodeCount(t + 1) = NodeCount(t)
+  revert ~> ActiveKeyCount(t + 1) = ActiveKeyCount(t)
+  revert ~> TreeHeight(t + 1) = TreeHeight(t)
+}
+
+branch take_snapshot() {
+  commit ~> SnapshotCount(t + 1) = SnapshotCount(t) + 1
+  revert ~> SnapshotCount(t + 1) = SnapshotCount(t)
+}
+
+branch bulk_rebuild(total_nodes: Int, total_keys: Int, height: Int) {
+  commit ~> TreeTx(t + 1) = TreeTx(t) + 1
+  commit ~> NodeCount(t + 1) = total_nodes
+  commit ~> ActiveKeyCount(t + 1) = total_keys
+  commit ~> TreeHeight(t + 1) = height
+  commit ~> SnapshotCount(t + 1) = SnapshotCount(t) + 1
+  revert ~> TreeTx(t + 1) = TreeTx(t)
+  revert ~> NodeCount(t + 1) = NodeCount(t)
+  revert ~> ActiveKeyCount(t + 1) = ActiveKeyCount(t)
+  revert ~> TreeHeight(t + 1) = TreeHeight(t)
+  revert ~> SnapshotCount(t + 1) = SnapshotCount(t)
+}
+
+// ── B+ Tree & Prefix Compression Data Structures ───────────────────────────
+
+pub struct KvItem {
+  key: String,
+  val: Int,
+}
+
+pub struct BNode {
+  id: Int,
+  is_leaf: Bool,
+  keys: List<String>,
+  vals: List<Int>,
+  children: List<Int>,
+  fence_lo: String,
+  fence_hi: String,
+}
+
+pub struct SnapshotRoot {
+  tx_id: Int,
+  root_id: Int,
+  count: Int,
+  height: Int,
+  root_hash: String,
+}
+
+pub struct MvccStore {
+  order: Int,
+  next_tx: Int,
+  nodes: List<BNode>,
+  snapshots: List<SnapshotRoot>,
+}
+
+pub struct PrefixEncodedKey {
+  shared_len: Int,
+  suffix: List<Int>,
+}
+
+struct InsertRes {
+  nodes: List<BNode>,
+  node_id: Int,
+  has_split: Bool,
+  sep_key: String,
+  right_id: Int,
+  added: Int,
+}
+
+struct DeleteRes {
+  nodes: List<BNode>,
+  node_id: Int,
+  removed: Int,
+  is_empty: Bool,
+}
+
+// ── Front-Coding Prefix Compression ────────────────────────────────────────
+
+/// Compress a sorted list of integer-byte keys using front-coding prefix compression.
+pub fn prefix_compress_keys(keys: List<List<Int>>) : List<PrefixEncodedKey> {
+  let out : List<PrefixEncodedKey> = []
+  let n = keys.len()
+  for i in 0..n {
+    let cur = keys[i]
+    if i == 0 {
+      let out = list_push(out, PrefixEncodedKey { shared_len: 0, suffix: cur })
+    } else {
+      let prev = keys[i - 1]
+      let limit = if prev.len() < cur.len() { prev.len() } else { cur.len() }
+      let shared = 0
+      let matching = true
+      while shared < limit && matching {
+        if prev[shared] == cur[shared] {
+          let shared = shared + 1
+        } else {
+          let matching = false
+        }
+      }
+      let suf = list_slice(cur, shared, cur.len())
+      let out = list_push(out, PrefixEncodedKey { shared_len: shared, suffix: suf })
+    }
+  }
+  return out
+}
+
+/// Decompress front-coded keys back to exact `List<List<Int>>`.
+pub fn prefix_decompress_keys(encoded: List<PrefixEncodedKey>) : List<List<Int>> {
+  let out : List<List<Int>> = []
+  let n = encoded.len()
+  for i in 0..n {
+    let e = encoded[i]
+    if i == 0 || e.shared_len == 0 {
+      let out = list_push(out, e.suffix)
+    } else {
+      let prev = out[i - 1]
+      let pre = list_slice(prev, 0, e.shared_len)
+      let full = list_concat(pre, e.suffix)
+      let out = list_push(out, full)
+    }
+  }
+  return out
+}
+
+// ── Node Arena & Search Helpers ────────────────────────────────────────────
+
+fn alloc_leaf(nodes: List<BNode>, keys: List<String>, vals: List<Int>) : (List<BNode>, Int) {
+  let id = nodes.len()
+  let n = keys.len()
+  let flo = if n > 0 { keys[0] } else { "" }
+  let fhi = if n > 0 { keys[n - 1] } else { "" }
+  let node = BNode {
+    id: id,
+    is_leaf: true,
+    keys: keys,
+    vals: vals,
+    children: [],
+    fence_lo: flo,
+    fence_hi: fhi,
+  }
+  return (list_push(nodes, node), id)
+}
+
+fn alloc_internal(nodes: List<BNode>, keys: List<String>, children: List<Int>) : (List<BNode>, Int) {
+  let id = nodes.len()
+  let cn = children.len()
+  let flo = if cn > 0 { nodes[children[0]].fence_lo } else { "" }
+  let fhi = if cn > 0 { nodes[children[cn - 1]].fence_hi } else { "" }
+  let node = BNode {
+    id: id,
+    is_leaf: false,
+    keys: keys,
+    vals: [],
+    children: children,
+    fence_lo: flo,
+    fence_hi: fhi,
+  }
+  return (list_push(nodes, node), id)
+}
+
+fn find_key_idx(keys: List<String>, key: String) : (Bool, Int) {
+  let lo = 0
+  let hi = keys.len()
+  let found = false
+  let found_idx = 0
+  while lo < hi && !found {
+    let mid = lo + ((hi - lo) / 2)
+    let k = keys[mid]
+    if k == key {
+      let found = true
+      let found_idx = mid
+    } else {
+      if k < key {
+        let lo = mid + 1
+      } else {
+        let hi = mid
+      }
+    }
+  }
+  if found {
+    return (true, found_idx)
+  }
+  return (false, lo)
+}
+
+fn find_child_idx(keys: List<String>, key: String) : Int {
+  let n = keys.len()
+  for i in 0..n {
+    if key < keys[i] {
+      return i
+    }
+  }
+  return n
+}
+
+fn list_insert_str(xs: List<String>, idx: Int, val: String) : List<String> {
+  let pre = list_slice(xs, 0, idx)
+  let suf = list_slice(xs, idx, xs.len())
+  return list_concat(list_push(pre, val), suf)
+}
+
+fn list_insert_int(xs: List<Int>, idx: Int, val: Int) : List<Int> {
+  let pre = list_slice(xs, 0, idx)
+  let suf = list_slice(xs, idx, xs.len())
+  return list_concat(list_push(pre, val), suf)
+}
+
+fn list_remove_str(xs: List<String>, idx: Int) : List<String> {
+  let pre = list_slice(xs, 0, idx)
+  let suf = list_slice(xs, idx + 1, xs.len())
+  return list_concat(pre, suf)
+}
+
+fn list_remove_int(xs: List<Int>, idx: Int) : List<Int> {
+  let pre = list_slice(xs, 0, idx)
+  let suf = list_slice(xs, idx + 1, xs.len())
+  return list_concat(pre, suf)
+}
+
+// ── Constructors & Snapshots ───────────────────────────────────────────────
+
+/// Create an empty CoW B+ tree with node `order` (clamped >= 3) and initial snapshot `tx_id = 0`.
+pub fn btree_new(order: Int) : MvccStore {
+  let ord = if order < 3 { 3 } else { order }
+  let root = BNode {
+    id: 0,
+    is_leaf: true,
+    keys: [],
+    vals: [],
+    children: [],
+    fence_lo: "",
+    fence_hi: "",
+  }
+  let snap = SnapshotRoot {
+    tx_id: 0,
+    root_id: 0,
+    count: 0,
+    height: 1,
+    root_hash: merkle_root([]),
+  }
+  return MvccStore {
+    order: ord,
+    next_tx: 1,
+    nodes: [root],
+    snapshots: [snap],
+  }
+}
+
+pub fn btree_latest_tx(store: MvccStore) : Int {
+  let n = store.snapshots.len()
+  return store.snapshots[n - 1].tx_id
+}
+
+fn get_snapshot(store: MvccStore, tx_id: Int) : Option<SnapshotRoot> {
+  let n = store.snapshots.len()
+  for i in 0..n {
+    if store.snapshots[i].tx_id == tx_id {
+      return Option::Some(store.snapshots[i])
+    }
+  }
+  return Option::None
+}
+
+// ── CoW Insert & Delete ────────────────────────────────────────────────────
+
+fn cow_insert_rec(
+nodes: List<BNode>,
+order: Int,
+node_id: Int,
+key: String,
+val: Int
+) : InsertRes {
+  let node = nodes[node_id]
+  if node.is_leaf {
+    let f = find_key_idx(node.keys, key)
+    if f[0] {
+      let next_vals = list_set(node.vals, f[1], val)
+      let alloc = alloc_leaf(nodes, node.keys, next_vals)
+      return InsertRes {
+        nodes: alloc[0],
+        node_id: alloc[1],
+        has_split: false,
+        sep_key: "",
+        right_id: 0,
+        added: 0,
+      }
+    }
+    let idx = f[1]
+    let next_keys = list_insert_str(node.keys, idx, key)
+    let next_vals = list_insert_int(node.vals, idx, val)
+    if next_keys.len() <= order {
+      let alloc = alloc_leaf(nodes, next_keys, next_vals)
+      return InsertRes {
+        nodes: alloc[0],
+        node_id: alloc[1],
+        has_split: false,
+        sep_key: "",
+        right_id: 0,
+        added: 1,
+      }
+    }
+    let mid = next_keys.len() / 2
+    let l_keys = list_slice(next_keys, 0, mid)
+    let l_vals = list_slice(next_vals, 0, mid)
+    let r_keys = list_slice(next_keys, mid, next_keys.len())
+    let r_vals = list_slice(next_vals, mid, next_vals.len())
+    let a_left = alloc_leaf(nodes, l_keys, l_vals)
+    let a_right = alloc_leaf(a_left[0], r_keys, r_vals)
+    return InsertRes {
+      nodes: a_right[0],
+      node_id: a_left[1],
+      has_split: true,
+      sep_key: r_keys[0],
+      right_id: a_right[1],
+      added: 1,
+    }
+  }
+  // Internal node
+  let c_idx = find_child_idx(node.keys, key)
+  let child_res = cow_insert_rec(nodes, order, node.children[c_idx], key, val)
+  let cur_nodes = child_res.nodes
+  let next_children = list_set(node.children, c_idx, child_res.node_id)
+  if !child_res.has_split {
+    let alloc = alloc_internal(cur_nodes, node.keys, next_children)
+    return InsertRes {
+      nodes: alloc[0],
+      node_id: alloc[1],
+      has_split: false,
+      sep_key: "",
+      right_id: 0,
+      added: child_res.added,
+    }
+  }
+  let next_keys = list_insert_str(node.keys, c_idx, child_res.sep_key)
+  let next_children = list_insert_int(next_children, c_idx + 1, child_res.right_id)
+  if next_keys.len() <= order {
+    let alloc = alloc_internal(cur_nodes, next_keys, next_children)
+    return InsertRes {
+      nodes: alloc[0],
+      node_id: alloc[1],
+      has_split: false,
+      sep_key: "",
+      right_id: 0,
+      added: child_res.added,
+    }
+  }
+  let mid = next_keys.len() / 2
+  let promote = next_keys[mid]
+  let l_keys = list_slice(next_keys, 0, mid)
+  let l_children = list_slice(next_children, 0, mid + 1)
+  let r_keys = list_slice(next_keys, mid + 1, next_keys.len())
+  let r_children = list_slice(next_children, mid + 1, next_children.len())
+  let a_left = alloc_internal(cur_nodes, l_keys, l_children)
+  let a_right = alloc_internal(a_left[0], r_keys, r_children)
+  return InsertRes {
+    nodes: a_right[0],
+    node_id: a_left[1],
+    has_split: true,
+    sep_key: promote,
+    right_id: a_right[1],
+    added: child_res.added,
+  }
+}
+
+fn collect_range_rec(
+nodes: List<BNode>,
+node_id: Int,
+lo: String,
+hi: String,
+acc: List<KvItem>
+) : List<KvItem> {
+  let node = nodes[node_id]
+  if node.is_leaf {
+    let n = node.keys.len()
+    let out = acc
+    for i in 0..n {
+      let k = node.keys[i]
+      if k >= lo && k <= hi {
+        let out = list_push(out, KvItem { key: k, val: node.vals[i] })
+      }
+    }
+    return out
+  }
+  let out = acc
+  let cn = node.children.len()
+  for i in 0..cn {
+    let cid = node.children[i]
+    let child = nodes[cid]
+    if child.fence_hi >= lo && child.fence_lo <= hi {
+      let out = collect_range_rec(nodes, cid, lo, hi, out)
+    }
+  }
+  return out
+}
+
+fn compute_root_hash(nodes: List<BNode>, root_id: Int) : String {
+  let root = nodes[root_id]
+  let items = collect_range_rec(nodes, root_id, root.fence_lo, root.fence_hi, [])
+  let leaves : List<String> = []
+  let n = items.len()
+  for i in 0..n {
+    let leaves = list_push(leaves, hash_state(items[i]))
+  }
+  return merkle_root(leaves)
+}
+
+/// Insert or update `key -> val` via Copy-on-Write, creating a new MVCC snapshot.
+pub fn btree_put(store: MvccStore, key: String, val: Int) : MvccStore {
+  let latest = store.snapshots[store.snapshots.len() - 1]
+  let res = cow_insert_rec(store.nodes, store.order, latest.root_id, key, val)
+  let final_nodes = res.nodes
+  let final_root = res.node_id
+  let final_height = latest.height
+  if res.has_split {
+    let alloc = alloc_internal(final_nodes, [res.sep_key], [res.node_id, res.right_id])
+    let final_nodes = alloc[0]
+    let final_root = alloc[1]
+    let final_height = latest.height + 1
+  }
+  let tx_id = store.next_tx
+  let snap = SnapshotRoot {
+    tx_id: tx_id,
+    root_id: final_root,
+    count: latest.count + res.added,
+    height: final_height,
+    root_hash: compute_root_hash(final_nodes, final_root),
+  }
+  return MvccStore {
+    order: store.order,
+    next_tx: tx_id + 1,
+    nodes: final_nodes,
+    snapshots: list_push(store.snapshots, snap),
+  }
+}
+
+fn cow_delete_rec(nodes: List<BNode>, node_id: Int, key: String) : DeleteRes {
+  let node = nodes[node_id]
+  if node.is_leaf {
+    let f = find_key_idx(node.keys, key)
+    if !f[0] {
+      return DeleteRes {
+        nodes: nodes,
+        node_id: node_id,
+        removed: 0,
+        is_empty: node.keys.len() == 0,
+      }
+    }
+    let idx = f[1]
+    let next_keys = list_remove_str(node.keys, idx)
+    let next_vals = list_remove_int(node.vals, idx)
+    let alloc = alloc_leaf(nodes, next_keys, next_vals)
+    return DeleteRes {
+      nodes: alloc[0],
+      node_id: alloc[1],
+      removed: 1,
+      is_empty: next_keys.len() == 0,
+    }
+  }
+  let c_idx = find_child_idx(node.keys, key)
+  let cres = cow_delete_rec(nodes, node.children[c_idx], key)
+  if cres.removed == 0 {
+    return DeleteRes {
+      nodes: cres.nodes,
+      node_id: node_id,
+      removed: 0,
+      is_empty: false,
+    }
+  }
+  if !cres.is_empty {
+    let next_children = list_set(node.children, c_idx, cres.node_id)
+    let alloc = alloc_internal(cres.nodes, node.keys, next_children)
+    return DeleteRes {
+      nodes: alloc[0],
+      node_id: alloc[1],
+      removed: 1,
+      is_empty: false,
+    }
+  }
+  // Remove empty child and its adjacent separator key
+  let next_children = list_remove_int(node.children, c_idx)
+  if next_children.len() == 0 {
+    return DeleteRes {
+      nodes: cres.nodes,
+      node_id: node_id,
+      removed: 1,
+      is_empty: true,
+    }
+  }
+  let key_del_idx = if c_idx > 0 { c_idx - 1 } else { 0 }
+  let next_keys = list_remove_str(node.keys, key_del_idx)
+  let alloc = alloc_internal(cres.nodes, next_keys, next_children)
+  return DeleteRes {
+    nodes: alloc[0],
+    node_id: alloc[1],
+    removed: 1,
+    is_empty: false,
+  }
+}
+
+/// Delete `key` via Copy-on-Write, creating a new MVCC snapshot.
+pub fn btree_delete(store: MvccStore, key: String) : MvccStore {
+  let latest = store.snapshots[store.snapshots.len() - 1]
+  let res = cow_delete_rec(store.nodes, latest.root_id, key)
+  if res.removed == 0 {
+    return store
+  }
+  let final_nodes = res.nodes
+  let final_root = res.node_id
+  let final_height = latest.height
+  let rnode = final_nodes[final_root]
+  if !rnode.is_leaf {
+    if rnode.children.len() == 1 {
+      let final_root = rnode.children[0]
+      let final_height = if latest.height > 1 { latest.height - 1 } else { 1 }
+    }
+  }
+  let tx_id = store.next_tx
+  let snap = SnapshotRoot {
+    tx_id: tx_id,
+    root_id: final_root,
+    count: latest.count - res.removed,
+    height: final_height,
+    root_hash: compute_root_hash(final_nodes, final_root),
+  }
+  return MvccStore {
+    order: store.order,
+    next_tx: tx_id + 1,
+    nodes: final_nodes,
+    snapshots: list_push(store.snapshots, snap),
+  }
+}
+
+// ── Point Lookup, Range Scan & Bulk Load ───────────────────────────────────
+
+fn lookup_rec(nodes: List<BNode>, node_id: Int, key: String) : Option<Int> {
+  let node = nodes[node_id]
+  if node.is_leaf {
+    let f = find_key_idx(node.keys, key)
+    if f[0] {
+      return Option::Some(node.vals[f[1]])
+    }
+    return Option::None
+  }
+  let c_idx = find_child_idx(node.keys, key)
+  return lookup_rec(nodes, node.children[c_idx], key)
+}
+
+/// Point lookup of `key` in MVCC snapshot `tx_id`.
+pub fn btree_get_at(store: MvccStore, tx_id: Int, key: String) : Option<Int> {
+  return match get_snapshot(store, tx_id) {
+    Option::Some(snap) => lookup_rec(store.nodes, snap.root_id, key),
+    Option::None => Option::None,
+  }
+}
+
+/// Ordered range iterator over `[lo, hi]` at MVCC snapshot `tx_id`.
+pub fn btree_range_at(store: MvccStore, tx_id: Int, lo: String, hi: String) : List<KvItem> {
+  if hi < lo {
+    return []
+  }
+  return match get_snapshot(store, tx_id) {
+    Option::Some(snap) => collect_range_rec(store.nodes, snap.root_id, lo, hi, []),
+    Option::None => [],
+  }
+}
+
+fn sort_and_dedup_items(items: List<KvItem>) : List<KvItem> {
+  let m : Map<String, Int> = map_empty()
+  let n = items.len()
+  for i in 0..n {
+    let m = map_insert(m, items[i].key, items[i].val)
+  }
+  let ks = map_keys(m)
+  let out : List<KvItem> = []
+  let kn = ks.len()
+  for i in 0..kn {
+    let k = ks[i]
+    let v = map_get_or_int(m, k, 0)
+    let out = list_push(out, KvItem { key: k, val: v })
+  }
+  return out
+}
+
+/// Bottom-up O(N) bulk loader constructing a balanced CoW B+ tree from `items`.
+pub fn btree_bulk_load(items: List<KvItem>, order: Int) : MvccStore {
+  let ord = if order < 3 { 3 } else { order }
+  let sorted = sort_and_dedup_items(items)
+  let n = sorted.len()
+  if n == 0 {
+    return btree_new(ord)
+  }
+  let nodes : List<BNode> = []
+  let level_ids : List<Int> = []
+  let idx = 0
+  while idx < n {
+    let end = if idx + ord < n { idx + ord } else { n }
+    let l_keys : List<String> = []
+    let l_vals : List<Int> = []
+    for j in idx..end {
+      let l_keys = list_push(l_keys, sorted[j].key)
+      let l_vals = list_push(l_vals, sorted[j].val)
+    }
+    let alloc = alloc_leaf(nodes, l_keys, l_vals)
+    let nodes = alloc[0]
+    let level_ids = list_push(level_ids, alloc[1])
+    let idx = end
+  }
+  let height = 1
+  while level_ids.len() > 1 {
+    let next_level : List<Int> = []
+    let ln = level_ids.len()
+    let pos = 0
+    let fanout = ord + 1
+    while pos < ln {
+      let end = if pos + fanout < ln { pos + fanout } else { ln }
+      let c_ids = list_slice(level_ids, pos, end)
+      let sep_keys : List<String> = []
+      let cn = c_ids.len()
+      for k in 1..cn {
+        let sep_keys = list_push(sep_keys, nodes[c_ids[k]].fence_lo)
+      }
+      let alloc = alloc_internal(nodes, sep_keys, c_ids)
+      let nodes = alloc[0]
+      let next_level = list_push(next_level, alloc[1])
+      let pos = end
+    }
+    let level_ids = next_level
+    let height = height + 1
+  }
+  let root_id = level_ids[0]
+  let snap = SnapshotRoot {
+    tx_id: 0,
+    root_id: root_id,
+    count: n,
+    height: height,
+    root_hash: compute_root_hash(nodes, root_id),
+  }
+  return MvccStore {
+    order: ord,
+    next_tx: 1,
+    nodes: nodes,
+    snapshots: [snap],
+  }
+}
+
+// ── Structural Invariant Checker ───────────────────────────────────────────
+
+fn check_node_invariants(nodes: List<BNode>, order: Int, node_id: Int, is_root: Bool) : Bool {
+  if node_id < 0 || node_id >= nodes.len() {
+    return false
+  }
+  let node = nodes[node_id]
+  if node.keys.len() > order {
+    return false
+  }
+  let kn = node.keys.len()
+  for i in 1..kn {
+    if node.keys[i] <= node.keys[i - 1] {
+      return false
+    }
+  }
+  if node.is_leaf {
+    if node.keys.len() != node.vals.len() {
+      return false
+    }
+    if !is_root && node.keys.len() == 0 {
+      return false
+    }
+    return true
+  }
+  if node.children.len() != node.keys.len() + 1 {
+    return false
+  }
+  let cn = node.children.len()
+  for i in 0..cn {
+    let cid = node.children[i]
+    if !check_node_invariants(nodes, order, cid, false) {
+      return false
+    }
+    if i > 0 {
+      if nodes[cid].fence_lo < node.keys[i - 1] {
+        return false
+      }
+    }
+    if i < kn {
+      if nodes[cid].fence_hi >= node.keys[i] {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify structural B+ tree invariants for snapshot `tx_id`.
+pub fn btree_invariants_hold(store: MvccStore, tx_id: Int) : Bool {
+  if store.order < 3 {
+    return false
+  }
+  return match get_snapshot(store, tx_id) {
+    Option::Some(snap) => check_node_invariants(store.nodes, store.order, snap.root_id, true),
+    Option::None => false,
+  }
+}

@@ -1,0 +1,635 @@
+use std::collections
+use std::string
+
+pub struct OAuthClient {
+  client_id: String,
+  redirect_uri: String,
+  confidential: Bool,
+  require_pkce: Bool,
+  allow_device_flow: Bool,
+  allow_token_exchange: Bool,
+}
+
+pub struct AuthSession {
+  session_id: String,
+  client_id: String,
+  flow_kind: String,
+  flow_phase: String,
+  csrf_token: String,
+  nonce: String,
+  code_challenge: String,
+  code_challenge_method: String,
+  auth_code: String,
+  device_code: String,
+  user_code: String,
+  scope: String,
+  created_sec: Int,
+  expires_sec: Int,
+  last_poll_sec: Int,
+  poll_interval_sec: Int,
+  used: Bool,
+}
+
+pub struct OAuthRegistry {
+  clients: Map<String, OAuthClient>,
+  sessions: Map<String, AuthSession>,
+  used_codes: Map<String, Int>,
+  seen_csrf: Map<String, Int>,
+  seen_nonces: Map<String, Int>,
+}
+
+pub struct OAuthOutcome {
+  ok: Bool,
+  error_code: String,
+  access_token_id: String,
+  id_token_nonce: String,
+  registry: OAuthRegistry,
+}
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = "0123456789"
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_oauth_registry() : OAuthRegistry {
+  return OAuthRegistry {
+    clients: map_new(),
+    sessions: map_new(),
+    used_codes: map_new(),
+    seen_csrf: map_new(),
+    seen_nonces: map_new(),
+  }
+}
+
+pub fn register_client(reg: OAuthRegistry, client: OAuthClient) : OAuthRegistry {
+  let next_clients = map_set(reg.clients, client.client_id, client)
+  return OAuthRegistry {
+    clients: next_clients,
+    sessions: reg.sessions,
+    used_codes: reg.used_codes,
+    seen_csrf: reg.seen_csrf,
+    seen_nonces: reg.seen_nonces,
+  }
+}
+
+pub fn start_auth_code_flow(
+reg: OAuthRegistry,
+session_id: String,
+client_id: String,
+redirect_uri: String,
+csrf_token: String,
+nonce: String,
+code_challenge: String,
+code_challenge_method: String,
+scope: String,
+now_sec: Int,
+ttl_sec: Int
+) : OAuthOutcome {
+  if csrf_token == "" {
+    return OAuthOutcome {
+      ok: false,
+      error_code: "MISSING_CSRF",
+      access_token_id: "",
+      id_token_nonce: "",
+      registry: reg,
+    }
+  }
+  if map_get(reg.seen_csrf, csrf_token).is_some() {
+    return OAuthOutcome {
+      ok: false,
+      error_code: "CSRF_REPLAYED",
+      access_token_id: "",
+      id_token_nonce: "",
+      registry: reg,
+    }
+  }
+  if nonce != "" {
+    if map_get(reg.seen_nonces, nonce).is_some() {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "NONCE_REPLAYED",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+  }
+  match map_get(reg.clients, client_id) {
+    Option::None => {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "UNKNOWN_CLIENT",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+    Option::Some(c) => {
+      if c.redirect_uri != redirect_uri {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "REDIRECT_URI_MISMATCH",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if c.require_pkce {
+        if code_challenge == "" {
+          return OAuthOutcome {
+            ok: false,
+            error_code: "PKCE_REQUIRED",
+            access_token_id: "",
+            id_token_nonce: "",
+            registry: reg,
+          }
+        }
+        if code_challenge_method != "S256" {
+          return OAuthOutcome {
+            ok: false,
+            error_code: "PKCE_DOWNGRADE_REJECTED",
+            access_token_id: "",
+            id_token_nonce: "",
+            registry: reg,
+          }
+        }
+      }
+      let code = "ac_" + session_id + "_" + fmt_int(now_sec)
+      let sess = AuthSession {
+        session_id: session_id,
+        client_id: client_id,
+        flow_kind: if nonce != "" { "oidc" } else { "auth_code" },
+        flow_phase: "authorized",
+        csrf_token: csrf_token,
+        nonce: nonce,
+        code_challenge: code_challenge,
+        code_challenge_method: code_challenge_method,
+        auth_code: code,
+        device_code: "",
+        user_code: "",
+        scope: scope,
+        created_sec: now_sec,
+        expires_sec: now_sec + ttl_sec,
+        last_poll_sec: now_sec,
+        poll_interval_sec: 0,
+        used: false,
+      }
+      let next_sessions = map_set(reg.sessions, session_id, sess)
+      let next_csrf = map_set(reg.seen_csrf, csrf_token, now_sec)
+      let next_nonces = if nonce != "" {
+        map_set(reg.seen_nonces, nonce, now_sec)
+      } else {
+        reg.seen_nonces
+      }
+      let next_reg = OAuthRegistry {
+        clients: reg.clients,
+        sessions: next_sessions,
+        used_codes: reg.used_codes,
+        seen_csrf: next_csrf,
+        seen_nonces: next_nonces,
+      }
+      return OAuthOutcome {
+        ok: true,
+        error_code: "OK",
+        access_token_id: code,
+        id_token_nonce: nonce,
+        registry: next_reg,
+      }
+    }
+  }
+}
+
+pub fn exchange_auth_code(
+reg: OAuthRegistry,
+session_id: String,
+client_id: String,
+auth_code: String,
+csrf_token: String,
+pkce_verifier_digest: String,
+now_sec: Int
+) : OAuthOutcome {
+  if map_get(reg.used_codes, auth_code).is_some() {
+    return OAuthOutcome {
+      ok: false,
+      error_code: "AUTH_CODE_REPLAYED",
+      access_token_id: "",
+      id_token_nonce: "",
+      registry: reg,
+    }
+  }
+  match map_get(reg.sessions, session_id) {
+    Option::None => {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "UNKNOWN_SESSION",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+    Option::Some(s) => {
+      if s.used || s.flow_phase == "exchanged" {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "SESSION_ALREADY_USED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.client_id != client_id {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "CLIENT_MISMATCH",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.csrf_token != csrf_token {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "CSRF_MISMATCH",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.auth_code != auth_code {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "INVALID_AUTH_CODE",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if now_sec > s.expires_sec {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "AUTH_CODE_EXPIRED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.code_challenge != pkce_verifier_digest {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "PKCE_VERIFICATION_FAILED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      let updated_sess = AuthSession {
+        session_id: s.session_id,
+        client_id: s.client_id,
+        flow_kind: s.flow_kind,
+        flow_phase: "exchanged",
+        csrf_token: s.csrf_token,
+        nonce: s.nonce,
+        code_challenge: s.code_challenge,
+        code_challenge_method: s.code_challenge_method,
+        auth_code: s.auth_code,
+        device_code: s.device_code,
+        user_code: s.user_code,
+        scope: s.scope,
+        created_sec: s.created_sec,
+        expires_sec: s.expires_sec,
+        last_poll_sec: now_sec,
+        poll_interval_sec: s.poll_interval_sec,
+        used: true,
+      }
+      let next_sessions = map_set(reg.sessions, session_id, updated_sess)
+      let next_used = map_set(reg.used_codes, auth_code, now_sec)
+      let next_reg = OAuthRegistry {
+        clients: reg.clients,
+        sessions: next_sessions,
+        used_codes: next_used,
+        seen_csrf: reg.seen_csrf,
+        seen_nonces: reg.seen_nonces,
+      }
+      return OAuthOutcome {
+        ok: true,
+        error_code: "OK",
+        access_token_id: "tok_" + session_id + "_" + fmt_int(now_sec),
+        id_token_nonce: s.nonce,
+        registry: next_reg,
+      }
+    }
+  }
+}
+
+pub fn start_device_flow(
+reg: OAuthRegistry,
+session_id: String,
+client_id: String,
+scope: String,
+now_sec: Int,
+ttl_sec: Int,
+poll_interval_sec: Int
+) : OAuthOutcome {
+  match map_get(reg.clients, client_id) {
+    Option::None => {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "UNKNOWN_CLIENT",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+    Option::Some(c) => {
+      if !c.allow_device_flow {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "DEVICE_FLOW_DISABLED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      let dcode = "dev_" + session_id
+      let ucode = "USR-" + fmt_int(now_sec % 10000)
+      let sess = AuthSession {
+        session_id: session_id,
+        client_id: client_id,
+        flow_kind: "device_code",
+        flow_phase: "pending",
+        csrf_token: "",
+        nonce: "",
+        code_challenge: "",
+        code_challenge_method: "",
+        auth_code: "",
+        device_code: dcode,
+        user_code: ucode,
+        scope: scope,
+        created_sec: now_sec,
+        expires_sec: now_sec + ttl_sec,
+        last_poll_sec: now_sec,
+        poll_interval_sec: poll_interval_sec,
+        used: false,
+      }
+      let next_sessions = map_set(reg.sessions, session_id, sess)
+      let next_reg = OAuthRegistry {
+        clients: reg.clients,
+        sessions: next_sessions,
+        used_codes: reg.used_codes,
+        seen_csrf: reg.seen_csrf,
+        seen_nonces: reg.seen_nonces,
+      }
+      return OAuthOutcome {
+        ok: true,
+        error_code: "OK",
+        access_token_id: dcode,
+        id_token_nonce: ucode,
+        registry: next_reg,
+      }
+    }
+  }
+}
+
+pub fn approve_device_session(reg: OAuthRegistry, session_id: String) : OAuthRegistry {
+  match map_get(reg.sessions, session_id) {
+    Option::None => {
+      return reg
+    }
+    Option::Some(s) => {
+      let updated = AuthSession {
+        session_id: s.session_id,
+        client_id: s.client_id,
+        flow_kind: s.flow_kind,
+        flow_phase: "authorized",
+        csrf_token: s.csrf_token,
+        nonce: s.nonce,
+        code_challenge: s.code_challenge,
+        code_challenge_method: s.code_challenge_method,
+        auth_code: s.auth_code,
+        device_code: s.device_code,
+        user_code: s.user_code,
+        scope: s.scope,
+        created_sec: s.created_sec,
+        expires_sec: s.expires_sec,
+        last_poll_sec: s.last_poll_sec,
+        poll_interval_sec: s.poll_interval_sec,
+        used: s.used,
+      }
+      return OAuthRegistry {
+        clients: reg.clients,
+        sessions: map_set(reg.sessions, session_id, updated),
+        used_codes: reg.used_codes,
+        seen_csrf: reg.seen_csrf,
+        seen_nonces: reg.seen_nonces,
+      }
+    }
+  }
+}
+
+pub fn poll_device_token(
+reg: OAuthRegistry,
+session_id: String,
+device_code: String,
+now_sec: Int
+) : OAuthOutcome {
+  match map_get(reg.sessions, session_id) {
+    Option::None => {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "UNKNOWN_SESSION",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+    Option::Some(s) => {
+      if s.device_code != device_code {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "INVALID_DEVICE_CODE",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if now_sec > s.expires_sec {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "DEVICE_CODE_EXPIRED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.used {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "DEVICE_CODE_REPLAYED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if now_sec - s.last_poll_sec < s.poll_interval_sec {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "SLOW_DOWN",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if s.flow_phase == "pending" {
+        let polled = AuthSession {
+          session_id: s.session_id,
+          client_id: s.client_id,
+          flow_kind: s.flow_kind,
+          flow_phase: s.flow_phase,
+          csrf_token: s.csrf_token,
+          nonce: s.nonce,
+          code_challenge: s.code_challenge,
+          code_challenge_method: s.code_challenge_method,
+          auth_code: s.auth_code,
+          device_code: s.device_code,
+          user_code: s.user_code,
+          scope: s.scope,
+          created_sec: s.created_sec,
+          expires_sec: s.expires_sec,
+          last_poll_sec: now_sec,
+          poll_interval_sec: s.poll_interval_sec,
+          used: false,
+        }
+        let next_reg = OAuthRegistry {
+          clients: reg.clients,
+          sessions: map_set(reg.sessions, session_id, polled),
+          used_codes: reg.used_codes,
+          seen_csrf: reg.seen_csrf,
+          seen_nonces: reg.seen_nonces,
+        }
+        return OAuthOutcome {
+          ok: false,
+          error_code: "AUTHORIZATION_PENDING",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: next_reg,
+        }
+      }
+      let done = AuthSession {
+        session_id: s.session_id,
+        client_id: s.client_id,
+        flow_kind: s.flow_kind,
+        flow_phase: "exchanged",
+        csrf_token: s.csrf_token,
+        nonce: s.nonce,
+        code_challenge: s.code_challenge,
+        code_challenge_method: s.code_challenge_method,
+        auth_code: s.auth_code,
+        device_code: s.device_code,
+        user_code: s.user_code,
+        scope: s.scope,
+        created_sec: s.created_sec,
+        expires_sec: s.expires_sec,
+        last_poll_sec: now_sec,
+        poll_interval_sec: s.poll_interval_sec,
+        used: true,
+      }
+      let next_reg = OAuthRegistry {
+        clients: reg.clients,
+        sessions: map_set(reg.sessions, session_id, done),
+        used_codes: map_set(reg.used_codes, device_code, now_sec),
+        seen_csrf: reg.seen_csrf,
+        seen_nonces: reg.seen_nonces,
+      }
+      return OAuthOutcome {
+        ok: true,
+        error_code: "OK",
+        access_token_id: "dev_tok_" + session_id,
+        id_token_nonce: "",
+        registry: next_reg,
+      }
+    }
+  }
+}
+
+pub fn perform_token_exchange(
+reg: OAuthRegistry,
+client_id: String,
+subject_token_id: String,
+subject_token_valid: Bool,
+actor_token_id: String,
+requested_scope: String,
+now_sec: Int
+) : OAuthOutcome {
+  match map_get(reg.clients, client_id) {
+    Option::None => {
+      return OAuthOutcome {
+        ok: false,
+        error_code: "UNKNOWN_CLIENT",
+        access_token_id: "",
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+    Option::Some(c) => {
+      if !c.allow_token_exchange {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "TOKEN_EXCHANGE_DISABLED",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if !subject_token_valid || subject_token_id == "" {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "INVALID_SUBJECT_TOKEN",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      if requested_scope == "" {
+        return OAuthOutcome {
+          ok: false,
+          error_code: "EMPTY_SCOPE",
+          access_token_id: "",
+          id_token_nonce: "",
+          registry: reg,
+        }
+      }
+      let exchanged = "xchg_" + subject_token_id + "_" + actor_token_id + "_" + fmt_int(now_sec)
+      return OAuthOutcome {
+        ok: true,
+        error_code: "OK",
+        access_token_id: exchanged,
+        id_token_nonce: "",
+        registry: reg,
+      }
+    }
+  }
+}
+
+state ActiveGrants(t) : Int = 0
+state DeniedGrants(t) : Int = 0
+
+branch OAuthTransitionStep {
+  commit ~> ActiveGrants(t + 1) = ActiveGrants(t) + 1
+  revert ~> DeniedGrants(t + 1) = DeniedGrants(t) + 1
+}

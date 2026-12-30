@@ -1,0 +1,193 @@
+/// `@veyll/amm-invariants` — Formal Automated Market Maker (AMM) Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::math`.
+/// Covers:
+/// - Constant-product (`x * y >= k`) swap & liquidity conservation
+/// - StableSwap amplification curve invariant bounds
+/// - Concentrated-liquidity tick range ordering & protocol bounds
+/// - LP share mint/burn conservation
+/// - TWAP manipulation deviation ceilings
+
+use std::decimal
+use std::math
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum PoolCurveKind {
+  ConstantProduct,
+  StableSwap,
+  ConcentratedLiquidity,
+}
+
+pub struct ConstantProductPool {
+  reserve_x: Decimal,
+  reserve_y: Decimal,
+  fee_bps: Int,
+  total_lp_shares: Decimal,
+}
+
+pub struct ConcentratedPosition {
+  tick_lower: Int,
+  tick_upper: Int,
+  tick_current: Int,
+  liquidity: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ReserveX(t) : Int = 1000
+state ReserveY(t) : Int = 1000
+state InvariantK(t) : Int = 1000000
+state TotalLpShares(t) : Int = 1000
+state TickCurrent(t) : Int = 0
+state TickLower(t) : Int = -887272
+state TickUpper(t) : Int = 887272
+state SpotPriceBps(t) : Int = 10000
+state TwapPriceBps(t) : Int = 10000
+state MaxTwapDevBps(t) : Int = 500
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Constant-product invariant `x * y >= k` must never decrease on swaps.
+constraint ConstantProductNonDecreasing {
+  forall t: ReserveX(t) * ReserveY(t) >= InvariantK(t)
+}
+
+/// Active pool reserves must remain strictly positive.
+constraint PositiveReserves {
+  forall t: ReserveX(t) > 0 && ReserveY(t) > 0
+}
+
+/// Total LP share supply must be non-negative.
+constraint LpSharesNonNegative {
+  forall t: TotalLpShares(t) >= 0
+}
+
+/// Concentrated-liquidity lower tick must be strictly less than upper tick.
+constraint TickBoundsOrdered {
+  forall t: TickLower(t) < TickUpper(t)
+}
+
+/// Current pool tick must stay within Uniswap-style `[-887272, 887272]` bounds.
+constraint TickWithinProtocolBounds {
+  forall t: TickCurrent(t) >= -887272 && TickCurrent(t) <= 887272
+}
+
+/// Spot price deviation from TWAP must stay within the manipulation ceiling.
+constraint TwapDeviationBounded {
+  forall t: SpotPriceBps(t) - TwapPriceBps(t) <= MaxTwapDevBps(t) && TwapPriceBps(t) - SpotPriceBps(t) <= MaxTwapDevBps(t)
+}
+
+/// Pool invariant `k` must be strictly positive.
+constraint PositiveInvariantK {
+  forall t: InvariantK(t) > 0
+}
+
+/// TWAP deviation ceiling must be non-negative.
+constraint PositiveTwapCeiling {
+  forall t: MaxTwapDevBps(t) >= 0
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Compute `k = reserve_x * reserve_y`.
+pub fn cpmm_k(pool: ConstantProductPool) : Decimal {
+  return dec_mul(pool.reserve_x, pool.reserve_y)
+}
+
+/// Compute output `dy` for swapping `dx` of X into Y with `fee_bps` fee.
+pub fn cpmm_swap_out_x_to_y(pool: ConstantProductPool, dx: Decimal) : Decimal {
+  if !dec_is_positive(dx) || !dec_is_positive(pool.reserve_x) || !dec_is_positive(pool.reserve_y) {
+    return decimal_zero()
+  }
+  if pool.fee_bps < 0 || pool.fee_bps >= 10000 {
+    return decimal_zero()
+  }
+  let keep_bps = 10000 - pool.fee_bps
+  let dx_eff = match dec_percent_bps(dx, keep_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let num = dec_mul(dx_eff, pool.reserve_y)
+  let den = dec_add(pool.reserve_x, dx_eff)
+  return dec_div(num, den, pool.reserve_y.scale, RoundingMode::Floor)
+}
+
+/// Verify constant-product invariant conservation `x1 * y1 >= x0 * y0`.
+pub fn cpmm_swap_preserves_k(x0: Decimal, y0: Decimal, x1: Decimal, y1: Decimal) : Bool {
+  if !dec_is_positive(x0) || !dec_is_positive(y0) || !dec_is_positive(x1) || !dec_is_positive(y1) {
+    return false
+  }
+  return dec_ge(dec_mul(x1, y1), dec_mul(x0, y0))
+}
+
+/// Verify 2-asset StableSwap invariant: `4*A*(x + y) + D >= 4*A*D + D^3 / (4*x*y)`.
+pub fn stableswap_holds(x: Decimal, y: Decimal, d: Decimal, amp: Int) : Bool {
+  if !dec_is_positive(x) || !dec_is_positive(y) || !dec_is_positive(d) || amp <= 0 {
+    return false
+  }
+  let four_a = decimal_from_int(4 * amp)
+  let lhs = dec_add(dec_mul(four_a, dec_add(x, y)), d)
+  let d3 = dec_mul(dec_mul(d, d), d)
+  let denom = dec_mul(decimal_from_int(4), dec_mul(x, y))
+  let term = dec_div(d3, denom, d.scale, RoundingMode::Ceil)
+  let rhs = dec_add(dec_mul(four_a, d), term)
+  return dec_ge(lhs, rhs)
+}
+
+/// Validate concentrated-liquidity tick bounds `[-887272, 887272]` and non-negative liquidity.
+pub fn tick_bounds_valid(pos: ConcentratedPosition) : Bool {
+  if pos.tick_lower < -887272 || pos.tick_upper > 887272 {
+    return false
+  }
+  if pos.tick_lower >= pos.tick_upper || pos.liquidity < 0 {
+    return false
+  }
+  return true
+}
+
+/// Return `true` if `pos.tick_current` is active inside `[tick_lower, tick_upper)`.
+pub fn tick_in_range(pos: ConcentratedPosition) : Bool {
+  return tick_bounds_valid(pos) && pos.tick_current >= pos.tick_lower && pos.tick_current < pos.tick_upper
+}
+
+/// Compute initial geometric-mean LP shares `floor(sqrt(x * y))` using `std::math`.
+pub fn geometric_mean_shares(x: Int, y: Int) : Int {
+  if x <= 0 || y <= 0 {
+    return 0
+  }
+  let prod = int_to_float(x) * int_to_float(y)
+  return float_to_int(floor(sqrt_f(prod)))
+}
+
+/// Verify LP share conservation across mint and burn operations.
+pub fn lp_share_conservation(
+shares_before: List<Decimal>,
+shares_after: List<Decimal>,
+minted: Decimal,
+burned: Decimal
+) : Bool {
+  if dec_is_negative(minted) || dec_is_negative(burned) {
+    return false
+  }
+  return match dec_sum(shares_before) {
+    Option::Some(s0) => match dec_sum(shares_after) {
+      Option::Some(s1) => dec_eq(dec_sub(dec_add(s0, minted), burned), s1),
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}
+
+/// Verify spot price stays within `max_dev_bps` of TWAP price.
+pub fn twap_manipulation_within_ceiling(spot: Decimal, twap: Decimal, max_dev_bps: Int) : Bool {
+  if !dec_is_positive(spot) || !dec_is_positive(twap) || max_dev_bps < 0 {
+    return false
+  }
+  let diff = dec_abs(dec_sub(spot, twap))
+  let max_diff = match dec_percent_bps(twap, max_dev_bps, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  return dec_le(diff, max_diff)
+}

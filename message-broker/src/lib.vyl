@@ -1,0 +1,1211 @@
+/// `@veyll/message-broker` — Partitioned Commit-Log Message Broker.
+///
+/// Implements partitioned append-only logs, consumer groups with generation-fenced
+/// rebalancing, exactly-once transactional produce/commit/abort, time/size retention,
+/// and key-based log compaction.
+
+use std::collections
+
+// ── Temporal Signals & Formal Constraints ─────────────────────────────────
+
+state HighWatermark(t) : Int = 0
+state NextAppendOffset(t) : Int = 0
+state CommittedConsumerOffset(t) : Int = 0
+state DuplicateTxCommits(t) : Int = 0
+state BrokerTotalBytes(t) : Int = 0
+state MultiOwnerPartitions(t) : Int = 0
+
+constraint MonotonicPartitionOffsets {
+  forall t: HighWatermark(t) >= 0 && NextAppendOffset(t) >= HighWatermark(t)
+}
+
+constraint ConsumerLagNonNegative {
+  forall t: CommittedConsumerOffset(t) <= HighWatermark(t)
+}
+
+constraint NoDuplicateTxCommit {
+  forall t: DuplicateTxCommits(t) == 0
+}
+
+constraint BoundedRetentionBytes {
+  forall t: BrokerTotalBytes(t) >= 0
+}
+
+constraint SinglePartitionOwner {
+  forall t: MultiOwnerPartitions(t) == 0
+}
+
+branch tx_commit_branch(t: Int, msg_bytes: Int) {
+  commit ~> NextAppendOffset(t + 1) = NextAppendOffset(t) + 1
+  commit ~> HighWatermark(t + 1) = HighWatermark(t) + 1
+  commit ~> BrokerTotalBytes(t + 1) = BrokerTotalBytes(t) + msg_bytes
+  revert ~> NextAppendOffset(t + 1) = NextAppendOffset(t)
+  revert ~> HighWatermark(t + 1) = HighWatermark(t)
+  revert ~> BrokerTotalBytes(t + 1) = BrokerTotalBytes(t)
+}
+
+branch consumer_ack_branch(t: Int, new_offset: Int) {
+  commit ~> CommittedConsumerOffset(t + 1) = new_offset
+  revert ~> CommittedConsumerOffset(t + 1) = CommittedConsumerOffset(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct BrokerRecord {
+  offset: Int,
+  key: String,
+  payload: String,
+  timestamp_ms: Int,
+  producer_id: String,
+  epoch: Int,
+  tx_id: String,
+  is_tombstone: Bool,
+  committed: Bool,
+  byte_size: Int,
+}
+
+pub struct PartitionLog {
+  topic: String,
+  partition_id: Int,
+  records: List<BrokerRecord>,
+  next_offset: Int,
+  high_watermark: Int,
+  log_start_offset: Int,
+  total_bytes: Int,
+  retention_ms: Int,
+  retention_bytes: Int,
+  compacted_count: Int,
+}
+
+pub struct ConsumerMember {
+  member_id: String,
+  topics: List<String>,
+  assigned_keys: List<String>,
+}
+
+pub struct ConsumerGroup {
+  group_id: String,
+  generation_id: Int,
+  members: List<ConsumerMember>,
+  committed_offsets: Map<String, Int>,
+  rebalance_count: Int,
+}
+
+pub struct ProducerSession {
+  producer_id: String,
+  epoch: Int,
+  last_seq: Int,
+  active_tx_id: String,
+}
+
+pub struct TransactionRecord {
+  tx_id: String,
+  producer_id: String,
+  epoch: Int,
+  tx_status: String,
+  staged_keys: List<String>,
+  staged_offsets: List<Int>,
+}
+
+pub struct BrokerCluster {
+  topics: Map<String, Int>,
+  partitions: Map<String, PartitionLog>,
+  groups: Map<String, ConsumerGroup>,
+  producers: Map<String, ProducerSession>,
+  transactions: Map<String, TransactionRecord>,
+  committed_tx_ids: Map<String, Bool>,
+  total_bytes: Int,
+  duplicate_tx_commits: Int,
+}
+
+pub struct ProduceResult {
+  broker: BrokerCluster,
+  ok: Bool,
+  assigned_offset: Int,
+  reason: String,
+}
+
+pub struct ConsumeResult {
+  records: List<BrokerRecord>,
+  high_watermark: Int,
+  lag: Int,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = n
+  if neg {
+    let v = 0 - n
+    return "-" + fmt_pos_int(v)
+  }
+  return fmt_pos_int(v)
+}
+
+fn fmt_pos_int(n: Int) : String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = n
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  return out
+}
+
+pub fn part_key(topic: String, partition_id: Int) : String {
+  return topic + ":" + fmt_int(partition_id)
+}
+
+fn list_contains_str(xs: List<String>, target: String) : Bool {
+  let i = 0
+  while i < xs.len() {
+    if xs[i] == target {
+      return true
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+fn recompute_broker_bytes(parts: Map<String, PartitionLog>, topics: Map<String, Int>, topic_names: List<String>) : Int {
+  let total = 0
+  let ti = 0
+  while ti < topic_names.len() {
+    let tname = topic_names[ti]
+    match map_get(topics, tname) {
+      Option::Some(pcount) => {
+        let p = 0
+        while p < pcount {
+          let pk = part_key(tname, p)
+          match map_get(parts, pk) {
+            Option::Some(plog) => {
+              let total = total + plog.total_bytes
+            },
+            Option::None => {},
+          }
+          let p = p + 1
+        }
+      },
+      Option::None => {},
+    }
+    let ti = ti + 1
+  }
+  return total
+}
+
+// ── Broker Construction & Topic Management ────────────────────────────────
+
+pub fn new_broker() : BrokerCluster {
+  return BrokerCluster {
+    topics: map_new(),
+    partitions: map_new(),
+    groups: map_new(),
+    producers: map_new(),
+    transactions: map_new(),
+    committed_tx_ids: map_new(),
+    total_bytes: 0,
+    duplicate_tx_commits: 0,
+  }
+}
+
+pub fn create_topic(
+broker: BrokerCluster,
+topic: String,
+num_partitions: Int,
+retention_ms: Int,
+retention_bytes: Int
+) : BrokerCluster {
+  if num_partitions <= 0 {
+    return broker
+  }
+  let next_topics = map_set(broker.topics, topic, num_partitions)
+  let next_parts = broker.partitions
+  let p = 0
+  while p < num_partitions {
+    let pk = part_key(topic, p)
+    let plog = PartitionLog {
+      topic: topic,
+      partition_id: p,
+      records: [],
+      next_offset: 0,
+      high_watermark: 0,
+      log_start_offset: 0,
+      total_bytes: 0,
+      retention_ms: retention_ms,
+      retention_bytes: retention_bytes,
+      compacted_count: 0,
+    }
+    let next_parts = map_set(next_parts, pk, plog)
+    let p = p + 1
+  }
+  return BrokerCluster {
+    topics: next_topics,
+    partitions: next_parts,
+    groups: broker.groups,
+    producers: broker.producers,
+    transactions: broker.transactions,
+    committed_tx_ids: broker.committed_tx_ids,
+    total_bytes: broker.total_bytes,
+    duplicate_tx_commits: broker.duplicate_tx_commits,
+  }
+}
+
+// ── Non-Transactional & Idempotent Produce ────────────────────────────────
+
+pub fn produce_record(
+broker: BrokerCluster,
+topic: String,
+partition_id: Int,
+key: String,
+payload: String,
+ts_ms: Int,
+is_tombstone: Bool
+) : ProduceResult {
+  let pk = part_key(topic, partition_id)
+  match map_get(broker.partitions, pk) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_topic_or_partition",
+      }
+    },
+    Option::Some(plog) => {
+      let off = plog.next_offset
+      let sz = key.len() + payload.len() + 32
+      let rec = BrokerRecord {
+        offset: off,
+        key: key,
+        payload: payload,
+        timestamp_ms: ts_ms,
+        producer_id: "direct",
+        epoch: 0,
+        tx_id: "",
+        is_tombstone: is_tombstone,
+        committed: true,
+        byte_size: sz,
+      }
+      let next_recs = push(plog.records, rec)
+      let next_plog = PartitionLog {
+        topic: plog.topic,
+        partition_id: plog.partition_id,
+        records: next_recs,
+        next_offset: off + 1,
+        high_watermark: off + 1,
+        log_start_offset: plog.log_start_offset,
+        total_bytes: plog.total_bytes + sz,
+        retention_ms: plog.retention_ms,
+        retention_bytes: plog.retention_bytes,
+        compacted_count: plog.compacted_count,
+      }
+      let next_parts = map_set(broker.partitions, pk, next_plog)
+      let next_broker = BrokerCluster {
+        topics: broker.topics,
+        partitions: next_parts,
+        groups: broker.groups,
+        producers: broker.producers,
+        transactions: broker.transactions,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: broker.total_bytes + sz,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+      return ProduceResult {
+        broker: next_broker,
+        ok: true,
+        assigned_offset: off,
+        reason: "ok",
+      }
+    },
+  }
+}
+
+// ── Exactly-Once Transactions ─────────────────────────────────────────────
+
+pub fn register_producer(broker: BrokerCluster, producer_id: String) : BrokerCluster {
+  let next_epoch = 1
+  match map_get(broker.producers, producer_id) {
+    Option::Some(existing) => {
+      let next_epoch = existing.epoch + 1
+      let sess = ProducerSession {
+        producer_id: producer_id,
+        epoch: next_epoch,
+        last_seq: -1,
+        active_tx_id: "",
+      }
+      let next_producers = map_set(broker.producers, producer_id, sess)
+      return BrokerCluster {
+        topics: broker.topics,
+        partitions: broker.partitions,
+        groups: broker.groups,
+        producers: next_producers,
+        transactions: broker.transactions,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: broker.total_bytes,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+    },
+    Option::None => {
+      let sess = ProducerSession {
+        producer_id: producer_id,
+        epoch: 1,
+        last_seq: -1,
+        active_tx_id: "",
+      }
+      let next_producers = map_set(broker.producers, producer_id, sess)
+      return BrokerCluster {
+        topics: broker.topics,
+        partitions: broker.partitions,
+        groups: broker.groups,
+        producers: next_producers,
+        transactions: broker.transactions,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: broker.total_bytes,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+    },
+  }
+}
+
+pub fn begin_tx(broker: BrokerCluster, producer_id: String, epoch: Int, tx_id: String) : ProduceResult {
+  match map_get(broker.producers, producer_id) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_producer",
+      }
+    },
+    Option::Some(sess) => {
+      if epoch < sess.epoch {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "producer_fenced",
+        }
+      }
+      if map_get(broker.committed_tx_ids, tx_id).is_some() {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "duplicate_tx_id",
+        }
+      }
+      let tx = TransactionRecord {
+        tx_id: tx_id,
+        producer_id: producer_id,
+        epoch: epoch,
+        tx_status: "OPEN",
+        staged_keys: [],
+        staged_offsets: [],
+      }
+      let next_sess = ProducerSession {
+        producer_id: sess.producer_id,
+        epoch: epoch,
+        last_seq: sess.last_seq,
+        active_tx_id: tx_id,
+      }
+      let next_txs = map_set(broker.transactions, tx_id, tx)
+      let next_prods = map_set(broker.producers, producer_id, next_sess)
+      let next_broker = BrokerCluster {
+        topics: broker.topics,
+        partitions: broker.partitions,
+        groups: broker.groups,
+        producers: next_prods,
+        transactions: next_txs,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: broker.total_bytes,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+      return ProduceResult {
+        broker: next_broker,
+        ok: true,
+        assigned_offset: 0,
+        reason: "tx_opened",
+      }
+    },
+  }
+}
+
+pub fn produce_tx(
+broker: BrokerCluster,
+tx_id: String,
+epoch: Int,
+seq: Int,
+topic: String,
+partition_id: Int,
+key: String,
+payload: String,
+ts_ms: Int
+) : ProduceResult {
+  match map_get(broker.transactions, tx_id) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_tx",
+      }
+    },
+    Option::Some(tx) => {
+      if tx.tx_status != "OPEN" {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "tx_not_open",
+        }
+      }
+      match map_get(broker.producers, tx.producer_id) {
+        Option::None => {
+          return ProduceResult {
+            broker: broker,
+            ok: false,
+            assigned_offset: -1,
+            reason: "unknown_producer",
+          }
+        },
+        Option::Some(sess) => {
+          if epoch < sess.epoch {
+            return ProduceResult {
+              broker: broker,
+              ok: false,
+              assigned_offset: -1,
+              reason: "producer_fenced",
+            }
+          }
+          if seq <= sess.last_seq {
+            return ProduceResult {
+              broker: broker,
+              ok: false,
+              assigned_offset: -1,
+              reason: "duplicate_sequence",
+            }
+          }
+          let pk = part_key(topic, partition_id)
+          match map_get(broker.partitions, pk) {
+            Option::None => {
+              return ProduceResult {
+                broker: broker,
+                ok: false,
+                assigned_offset: -1,
+                reason: "unknown_partition",
+              }
+            },
+            Option::Some(plog) => {
+              let off = plog.next_offset
+              let sz = key.len() + payload.len() + 32
+              let rec = BrokerRecord {
+                offset: off,
+                key: key,
+                payload: payload,
+                timestamp_ms: ts_ms,
+                producer_id: tx.producer_id,
+                epoch: epoch,
+                tx_id: tx_id,
+                is_tombstone: false,
+                committed: false,
+                byte_size: sz,
+              }
+              let next_recs = push(plog.records, rec)
+              let next_plog = PartitionLog {
+                topic: plog.topic,
+                partition_id: plog.partition_id,
+                records: next_recs,
+                next_offset: off + 1,
+                high_watermark: plog.high_watermark,
+                log_start_offset: plog.log_start_offset,
+                total_bytes: plog.total_bytes + sz,
+                retention_ms: plog.retention_ms,
+                retention_bytes: plog.retention_bytes,
+                compacted_count: plog.compacted_count,
+              }
+              let next_parts = map_set(broker.partitions, pk, next_plog)
+              let next_tx = TransactionRecord {
+                tx_id: tx.tx_id,
+                producer_id: tx.producer_id,
+                epoch: tx.epoch,
+                tx_status: tx.tx_status,
+                staged_keys: push(tx.staged_keys, pk),
+                staged_offsets: push(tx.staged_offsets, off),
+              }
+              let next_sess = ProducerSession {
+                producer_id: sess.producer_id,
+                epoch: sess.epoch,
+                last_seq: seq,
+                active_tx_id: sess.active_tx_id,
+              }
+              let next_broker = BrokerCluster {
+                topics: broker.topics,
+                partitions: next_parts,
+                groups: broker.groups,
+                producers: map_set(broker.producers, sess.producer_id, next_sess),
+                transactions: map_set(broker.transactions, tx_id, next_tx),
+                committed_tx_ids: broker.committed_tx_ids,
+                total_bytes: broker.total_bytes + sz,
+                duplicate_tx_commits: broker.duplicate_tx_commits,
+              }
+              return ProduceResult {
+                broker: next_broker,
+                ok: true,
+                assigned_offset: off,
+                reason: "staged",
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+fn mark_tx_committed_in_partition(plog: PartitionLog, tx_id: String) : PartitionLog {
+  let next_recs: List<BrokerRecord> = []
+  let i = 0
+  let new_hwm = plog.high_watermark
+  while i < plog.records.len() {
+    let r = plog.records[i]
+    if r.tx_id == tx_id {
+      let cr = BrokerRecord {
+        offset: r.offset,
+        key: r.key,
+        payload: r.payload,
+        timestamp_ms: r.timestamp_ms,
+        producer_id: r.producer_id,
+        epoch: r.epoch,
+        tx_id: r.tx_id,
+        is_tombstone: r.is_tombstone,
+        committed: true,
+        byte_size: r.byte_size,
+      }
+      let next_recs = push(next_recs, cr)
+    } else {
+      let next_recs = push(next_recs, r)
+    }
+    let i = i + 1
+  }
+  let j = 0
+  let contiguous = true
+  while j < next_recs.len() {
+    let r = next_recs[j]
+    if contiguous {
+      if r.committed {
+        if r.offset + 1 > new_hwm {
+          let new_hwm = r.offset + 1
+        }
+      } else {
+        let contiguous = false
+      }
+    }
+    let j = j + 1
+  }
+  return PartitionLog {
+    topic: plog.topic,
+    partition_id: plog.partition_id,
+    records: next_recs,
+    next_offset: plog.next_offset,
+    high_watermark: new_hwm,
+    log_start_offset: plog.log_start_offset,
+    total_bytes: plog.total_bytes,
+    retention_ms: plog.retention_ms,
+    retention_bytes: plog.retention_bytes,
+    compacted_count: plog.compacted_count,
+  }
+}
+
+pub fn commit_tx(broker: BrokerCluster, tx_id: String) : ProduceResult {
+  if map_get(broker.committed_tx_ids, tx_id).is_some() {
+    return ProduceResult {
+      broker: broker,
+      ok: false,
+      assigned_offset: -1,
+      reason: "already_committed",
+    }
+  }
+  match map_get(broker.transactions, tx_id) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_tx",
+      }
+    },
+    Option::Some(tx) => {
+      if tx.tx_status != "OPEN" {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "tx_not_open",
+        }
+      }
+      let next_parts = broker.partitions
+      let i = 0
+      while i < tx.staged_keys.len() {
+        let pk = tx.staged_keys[i]
+        if map_get(next_parts, pk).is_some() {
+          let next_parts = match map_get(next_parts, pk) {
+            Option::Some(plog) => map_set(next_parts, pk, mark_tx_committed_in_partition(plog, tx_id)),
+            Option::None => next_parts,
+          }
+        }
+        let i = i + 1
+      }
+      let done_tx = TransactionRecord {
+        tx_id: tx.tx_id,
+        producer_id: tx.producer_id,
+        epoch: tx.epoch,
+        tx_status: "COMMITTED",
+        staged_keys: tx.staged_keys,
+        staged_offsets: tx.staged_offsets,
+      }
+      let next_broker = BrokerCluster {
+        topics: broker.topics,
+        partitions: next_parts,
+        groups: broker.groups,
+        producers: broker.producers,
+        transactions: map_set(broker.transactions, tx_id, done_tx),
+        committed_tx_ids: map_set(broker.committed_tx_ids, tx_id, true),
+        total_bytes: broker.total_bytes,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+      return ProduceResult {
+        broker: next_broker,
+        ok: true,
+        assigned_offset: tx.staged_offsets.len(),
+        reason: "committed",
+      }
+    },
+  }
+}
+
+fn filter_aborted_in_partition(plog: PartitionLog, tx_id: String) : PartitionLog {
+  let next_recs: List<BrokerRecord> = []
+  let removed_bytes = 0
+  let i = 0
+  while i < plog.records.len() {
+    let r = plog.records[i]
+    if r.tx_id == tx_id {
+      let removed_bytes = removed_bytes + r.byte_size
+    } else {
+      let next_recs = push(next_recs, r)
+    }
+    let i = i + 1
+  }
+  let next_bytes = plog.total_bytes - removed_bytes
+  if next_bytes < 0 {
+    let next_bytes = 0
+  }
+  return PartitionLog {
+    topic: plog.topic,
+    partition_id: plog.partition_id,
+    records: next_recs,
+    next_offset: plog.next_offset,
+    high_watermark: plog.high_watermark,
+    log_start_offset: plog.log_start_offset,
+    total_bytes: next_bytes,
+    retention_ms: plog.retention_ms,
+    retention_bytes: plog.retention_bytes,
+    compacted_count: plog.compacted_count,
+  }
+}
+
+pub fn abort_tx(broker: BrokerCluster, tx_id: String) : ProduceResult {
+  match map_get(broker.transactions, tx_id) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_tx",
+      }
+    },
+    Option::Some(tx) => {
+      if tx.tx_status != "OPEN" {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "tx_not_open",
+        }
+      }
+      let next_parts = broker.partitions
+      let removed_total = 0
+      let i = 0
+      while i < tx.staged_keys.len() {
+        let pk = tx.staged_keys[i]
+        if map_get(next_parts, pk).is_some() {
+          let orig_bytes = match map_get(next_parts, pk) {
+            Option::Some(p) => p.total_bytes,
+            Option::None => 0,
+          }
+          let filtered = match map_get(next_parts, pk) {
+            Option::Some(p) => filter_aborted_in_partition(p, tx_id),
+            Option::None => PartitionLog {
+              topic: "",
+              partition_id: 0,
+              records: [],
+              next_offset: 0,
+              high_watermark: 0,
+              log_start_offset: 0,
+              total_bytes: 0,
+              retention_ms: 0,
+              retention_bytes: 0,
+              compacted_count: 0,
+            },
+          }
+          let removed_total = removed_total + (orig_bytes - filtered.total_bytes)
+          let next_parts = map_set(next_parts, pk, filtered)
+        }
+        let i = i + 1
+      }
+      let done_tx = TransactionRecord {
+        tx_id: tx.tx_id,
+        producer_id: tx.producer_id,
+        epoch: tx.epoch,
+        tx_status: "ABORTED",
+        staged_keys: tx.staged_keys,
+        staged_offsets: tx.staged_offsets,
+      }
+      let next_total = broker.total_bytes - removed_total
+      if next_total < 0 {
+        let next_total = 0
+      }
+      let next_broker = BrokerCluster {
+        topics: broker.topics,
+        partitions: next_parts,
+        groups: broker.groups,
+        producers: broker.producers,
+        transactions: map_set(broker.transactions, tx_id, done_tx),
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: next_total,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+      return ProduceResult {
+        broker: next_broker,
+        ok: true,
+        assigned_offset: 0,
+        reason: "aborted",
+      }
+    },
+  }
+}
+
+// ── Consumer Groups & Rebalancing ─────────────────────────────────────────
+
+pub fn join_and_rebalance(
+broker: BrokerCluster,
+group_id: String,
+member_id: String,
+topics: List<String>
+) : BrokerCluster {
+  let base_group = match map_get(broker.groups, group_id) {
+    Option::Some(g) => g,
+    Option::None => ConsumerGroup {
+      group_id: group_id,
+      generation_id: 0,
+      members: [],
+      committed_offsets: map_new(),
+      rebalance_count: 0,
+    },
+  }
+  let updated_members: List<ConsumerMember> = []
+  let found = false
+  let i = 0
+  while i < base_group.members.len() {
+    let m = base_group.members[i]
+    if m.member_id == member_id {
+      let found = true
+      let updated_members = push(updated_members, ConsumerMember {
+        member_id: member_id,
+        topics: topics,
+        assigned_keys: [],
+      })
+    } else {
+      let updated_members = push(updated_members, ConsumerMember {
+        member_id: m.member_id,
+        topics: m.topics,
+        assigned_keys: [],
+      })
+    }
+    let i = i + 1
+  }
+  if !found {
+    let updated_members = push(updated_members, ConsumerMember {
+      member_id: member_id,
+      topics: topics,
+      assigned_keys: [],
+    })
+  }
+  let all_pks: List<String> = []
+  let ti = 0
+  while ti < topics.len() {
+    let tname = topics[ti]
+    let pcount = match map_get(broker.topics, tname) {
+      Option::Some(pc) => pc,
+      Option::None => 0,
+    }
+    let p = 0
+    while p < pcount {
+      let all_pks = push(all_pks, part_key(tname, p))
+      let p = p + 1
+    }
+    let ti = ti + 1
+  }
+  let mcount = updated_members.len()
+  if mcount > 0 {
+    let pi = 0
+    while pi < all_pks.len() {
+      let pk = all_pks[pi]
+      let target_idx = pi % mcount
+      let mem = updated_members[target_idx]
+      let next_mem = ConsumerMember {
+        member_id: mem.member_id,
+        topics: mem.topics,
+        assigned_keys: push(mem.assigned_keys, pk),
+      }
+      let updated_members = list_set(updated_members, target_idx, next_mem)
+      let pi = pi + 1
+    }
+  }
+  let next_group = ConsumerGroup {
+    group_id: group_id,
+    generation_id: base_group.generation_id + 1,
+    members: updated_members,
+    committed_offsets: base_group.committed_offsets,
+    rebalance_count: base_group.rebalance_count + 1,
+  }
+  return BrokerCluster {
+    topics: broker.topics,
+    partitions: broker.partitions,
+    groups: map_set(broker.groups, group_id, next_group),
+    producers: broker.producers,
+    transactions: broker.transactions,
+    committed_tx_ids: broker.committed_tx_ids,
+    total_bytes: broker.total_bytes,
+    duplicate_tx_commits: broker.duplicate_tx_commits,
+  }
+}
+
+pub fn commit_consumer_offset(
+broker: BrokerCluster,
+group_id: String,
+member_id: String,
+generation_id: Int,
+topic: String,
+partition_id: Int,
+offset: Int
+) : ProduceResult {
+  let pk = part_key(topic, partition_id)
+  match map_get(broker.groups, group_id) {
+    Option::None => {
+      return ProduceResult {
+        broker: broker,
+        ok: false,
+        assigned_offset: -1,
+        reason: "unknown_group",
+      }
+    },
+    Option::Some(g) => {
+      if generation_id != g.generation_id {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "stale_generation",
+        }
+      }
+      let owns = false
+      let mi = 0
+      while mi < g.members.len() {
+        let m = g.members[mi]
+        if m.member_id == member_id {
+          if list_contains_str(m.assigned_keys, pk) {
+            let owns = true
+          }
+        }
+        let mi = mi + 1
+      }
+      if !owns {
+        return ProduceResult {
+          broker: broker,
+          ok: false,
+          assigned_offset: -1,
+          reason: "not_partition_owner",
+        }
+      }
+      match map_get(broker.partitions, pk) {
+        Option::None => {
+          return ProduceResult {
+            broker: broker,
+            ok: false,
+            assigned_offset: -1,
+            reason: "unknown_partition",
+          }
+        },
+        Option::Some(plog) => {
+          if offset < 0 || offset > plog.high_watermark {
+            return ProduceResult {
+              broker: broker,
+              ok: false,
+              assigned_offset: -1,
+              reason: "offset_out_of_bounds",
+            }
+          }
+          let next_group = ConsumerGroup {
+            group_id: g.group_id,
+            generation_id: g.generation_id,
+            members: g.members,
+            committed_offsets: map_set(g.committed_offsets, pk, offset),
+            rebalance_count: g.rebalance_count,
+          }
+          let next_broker = BrokerCluster {
+            topics: broker.topics,
+            partitions: broker.partitions,
+            groups: map_set(broker.groups, group_id, next_group),
+            producers: broker.producers,
+            transactions: broker.transactions,
+            committed_tx_ids: broker.committed_tx_ids,
+            total_bytes: broker.total_bytes,
+            duplicate_tx_commits: broker.duplicate_tx_commits,
+          }
+          return ProduceResult {
+            broker: next_broker,
+            ok: true,
+            assigned_offset: offset,
+            reason: "offset_committed",
+          }
+        },
+      }
+    },
+  }
+}
+
+pub fn consume_partition(
+broker: BrokerCluster,
+group_id: String,
+topic: String,
+partition_id: Int,
+max_records: Int
+) : ConsumeResult {
+  let pk = part_key(topic, partition_id)
+  let start_off = match map_get(broker.groups, group_id) {
+    Option::Some(g) => match map_get(g.committed_offsets, pk) {
+      Option::Some(co) => co,
+      Option::None => 0,
+    },
+    Option::None => 0,
+  }
+  match map_get(broker.partitions, pk) {
+    Option::None => {
+      return ConsumeResult {
+        records: [],
+        high_watermark: 0,
+        lag: 0,
+      }
+    },
+    Option::Some(plog) => {
+      let out: List<BrokerRecord> = []
+      let i = 0
+      while i < plog.records.len() {
+        let r = plog.records[i]
+        if r.committed && r.offset >= start_off && r.offset < plog.high_watermark {
+          if out.len() < max_records {
+            let out = push(out, r)
+          }
+        }
+        let i = i + 1
+      }
+      let lag = plog.high_watermark - start_off
+      if lag < 0 {
+        let lag = 0
+      }
+      return ConsumeResult {
+        records: out,
+        high_watermark: plog.high_watermark,
+        lag: lag,
+      }
+    },
+  }
+}
+
+// ── Retention & Key Compaction ────────────────────────────────────────────
+
+pub fn enforce_retention(
+broker: BrokerCluster,
+topic: String,
+partition_id: Int,
+now_ms: Int
+) : BrokerCluster {
+  let pk = part_key(topic, partition_id)
+  match map_get(broker.partitions, pk) {
+    Option::None => {
+      return broker
+    },
+    Option::Some(plog) => {
+      let kept: List<BrokerRecord> = []
+      let kept_bytes = 0
+      let i = 0
+      while i < plog.records.len() {
+        let r = plog.records[i]
+        let age = now_ms - r.timestamp_ms
+        if plog.retention_ms <= 0 || age <= plog.retention_ms {
+          let kept = push(kept, r)
+          let kept_bytes = kept_bytes + r.byte_size
+        }
+        let i = i + 1
+      }
+      if plog.retention_bytes > 0 {
+        while kept_bytes > plog.retention_bytes && kept.len() > 0 {
+          let dropped = kept[0]
+          let kept_bytes = kept_bytes - dropped.byte_size
+          let trimmed: List<BrokerRecord> = []
+          let j = 1
+          while j < kept.len() {
+            let trimmed = push(trimmed, kept[j])
+            let j = j + 1
+          }
+          let kept = trimmed
+        }
+      }
+      let new_start = plog.next_offset
+      if kept.len() > 0 {
+        let new_start = kept[0].offset
+      }
+      let delta_bytes = plog.total_bytes - kept_bytes
+      let next_plog = PartitionLog {
+        topic: plog.topic,
+        partition_id: plog.partition_id,
+        records: kept,
+        next_offset: plog.next_offset,
+        high_watermark: plog.high_watermark,
+        log_start_offset: new_start,
+        total_bytes: kept_bytes,
+        retention_ms: plog.retention_ms,
+        retention_bytes: plog.retention_bytes,
+        compacted_count: plog.compacted_count,
+      }
+      let next_total = broker.total_bytes - delta_bytes
+      if next_total < 0 {
+        let next_total = 0
+      }
+      return BrokerCluster {
+        topics: broker.topics,
+        partitions: map_set(broker.partitions, pk, next_plog),
+        groups: broker.groups,
+        producers: broker.producers,
+        transactions: broker.transactions,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: next_total,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+    },
+  }
+}
+
+pub fn compact_partition(
+broker: BrokerCluster,
+topic: String,
+partition_id: Int,
+now_ms: Int,
+tombstone_grace_ms: Int
+) : BrokerCluster {
+  let pk = part_key(topic, partition_id)
+  match map_get(broker.partitions, pk) {
+    Option::None => {
+      return broker
+    },
+    Option::Some(plog) => {
+      let latest_by_key: Map<String, Int> = map_new()
+      let i = 0
+      while i < plog.records.len() {
+        let r = plog.records[i]
+        if r.committed {
+          let latest_by_key = map_set(latest_by_key, r.key, r.offset)
+        }
+        let i = i + 1
+      }
+      let compacted: List<BrokerRecord> = []
+      let new_bytes = 0
+      let j = 0
+      while j < plog.records.len() {
+        let r = plog.records[j]
+        let best_off = match map_get(latest_by_key, r.key) {
+          Option::Some(bo) => bo,
+          Option::None => -1,
+        }
+        let keep = !r.committed
+        if r.committed && r.offset == best_off {
+          if r.is_tombstone {
+            if now_ms - r.timestamp_ms <= tombstone_grace_ms {
+              let keep = true
+            }
+          } else {
+            let keep = true
+          }
+        }
+        if keep {
+          let compacted = push(compacted, r)
+          let new_bytes = new_bytes + r.byte_size
+        }
+        let j = j + 1
+      }
+      let delta_bytes = plog.total_bytes - new_bytes
+      let next_plog = PartitionLog {
+        topic: plog.topic,
+        partition_id: plog.partition_id,
+        records: compacted,
+        next_offset: plog.next_offset,
+        high_watermark: plog.high_watermark,
+        log_start_offset: plog.log_start_offset,
+        total_bytes: new_bytes,
+        retention_ms: plog.retention_ms,
+        retention_bytes: plog.retention_bytes,
+        compacted_count: plog.compacted_count + 1,
+      }
+      let next_total = broker.total_bytes - delta_bytes
+      if next_total < 0 {
+        let next_total = 0
+      }
+      return BrokerCluster {
+        topics: broker.topics,
+        partitions: map_set(broker.partitions, pk, next_plog),
+        groups: broker.groups,
+        producers: broker.producers,
+        transactions: broker.transactions,
+        committed_tx_ids: broker.committed_tx_ids,
+        total_bytes: next_total,
+        duplicate_tx_commits: broker.duplicate_tx_commits,
+      }
+    },
+  }
+}
+
+pub fn count_partition_owners(broker: BrokerCluster, group_id: String, pk: String) : Int {
+  match map_get(broker.groups, group_id) {
+    Option::None => {
+      return 0
+    },
+    Option::Some(g) => {
+      let count = 0
+      let i = 0
+      while i < g.members.len() {
+        if list_contains_str(g.members[i].assigned_keys, pk) {
+          let count = count + 1
+        }
+        let i = i + 1
+      }
+      return count
+    },
+  }
+}

@@ -1,0 +1,571 @@
+/// `@core/interval-tree` — Augmented Treap Interval Index (Strand).
+///
+/// Implements a deterministic-priority augmented Treap interval index with:
+/// - O(log N) expected-height insert & delete with bottom-up `max_hi` augmentation
+/// - Point stabbing (`itree_stab`), overlap (`itree_overlap`), containment (`itree_contained_in`, `itree_containing`)
+/// - Nearest-neighbor interval search (`itree_nearest`)
+/// - Temporal-range batch queries (`itree_batch_temporal`)
+/// - Full structural invariant verification (BST order, Treap heap priority, `max_hi`)
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state IndexTick(t) : Int = 0
+state IntervalCount(t) : Int = 0
+state AugmentedValid(t) : Int = 1
+state TreapHeapValid(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: IndexTick(t) >= 0
+}
+
+constraint NonNegativeIntervals {
+  forall t: IntervalCount(t) >= 0
+}
+
+constraint MaxHiConsistent {
+  forall t: AugmentedValid(t) == 1
+}
+
+constraint HeapPropertyValid {
+  forall t: TreapHeapValid(t) == 1
+}
+
+branch insert_interval(delta: Int) {
+  commit ~> IndexTick(t + 1) = IndexTick(t) + 1
+  commit ~> IntervalCount(t + 1) = IntervalCount(t) + delta
+  revert ~> IndexTick(t + 1) = IndexTick(t)
+  revert ~> IntervalCount(t + 1) = IntervalCount(t)
+}
+
+branch remove_interval() {
+  commit ~> IndexTick(t + 1) = IndexTick(t) + 1
+  commit ~> IntervalCount(t + 1) = IntervalCount(t) - 1
+  revert ~> IndexTick(t + 1) = IndexTick(t)
+  revert ~> IntervalCount(t + 1) = IntervalCount(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub struct IntervalItem {
+  id: Int,
+  lo: Int,
+  hi: Int,
+  payload: Int,
+  tick_start: Int,
+  tick_end: Int,
+}
+
+pub struct ItreeNode {
+  item: IntervalItem,
+  priority: Int,
+  max_hi: Int,
+  left: Int,
+  right: Int,
+}
+
+pub struct IntervalTree {
+  nodes: List<ItreeNode>,
+  root: Int,
+  count: Int,
+  next_id: Int,
+  rng: SplitMix64,
+}
+
+pub struct NearestResult {
+  item: IntervalItem,
+  distance: Int,
+}
+
+pub struct TemporalQuery {
+  qlo: Int,
+  qhi: Int,
+  tick: Int,
+}
+
+// ── Internal Treap & Augmentation Helpers ──────────────────────────────────
+
+fn node_max_hi(nodes: List<ItreeNode>, nid: Int) : Int {
+  if nid < 0 {
+    return -9223372036854775807
+  }
+  return nodes[nid].max_hi
+}
+
+fn recompute_max_hi(nodes: List<ItreeNode>, item_hi: Int, left: Int, right: Int) : Int {
+  let m = item_hi
+  if left >= 0 {
+    let lm = nodes[left].max_hi
+    if lm > m {
+      let m = lm
+    }
+  }
+  if right >= 0 {
+    let rm = nodes[right].max_hi
+    if rm > m {
+      let m = rm
+    }
+  }
+  return m
+}
+
+fn alloc_node(nodes: List<ItreeNode>, nd: ItreeNode) : (List<ItreeNode>, Int) {
+  let nid = nodes.len()
+  return (list_push(nodes, nd), nid)
+}
+
+fn update_node(nodes: List<ItreeNode>, nid: Int, left: Int, right: Int) : (List<ItreeNode>, Int) {
+  let orig = nodes[nid]
+  let m = recompute_max_hi(nodes, orig.item.hi, left, right)
+  let next_nd = ItreeNode {
+    item: orig.item,
+    priority: orig.priority,
+    max_hi: m,
+    left: left,
+    right: right,
+  }
+  return alloc_node(nodes, next_nd)
+}
+
+fn rotate_right(nodes: List<ItreeNode>, y_id: Int) : (List<ItreeNode>, Int) {
+  let y = nodes[y_id]
+  let x_id = y.left
+  let x = nodes[x_id]
+  let r1 = update_node(nodes, y_id, x.right, y.right)
+  let nodes1 = r1[0]
+  let new_y = r1[1]
+  return update_node(nodes1, x_id, x.left, new_y)
+}
+
+fn rotate_left(nodes: List<ItreeNode>, x_id: Int) : (List<ItreeNode>, Int) {
+  let x = nodes[x_id]
+  let y_id = x.right
+  let y = nodes[y_id]
+  let r1 = update_node(nodes, x_id, x.left, y.left)
+  let nodes1 = r1[0]
+  let new_x = r1[1]
+  return update_node(nodes1, y_id, new_x, y.right)
+}
+
+fn key_less(a: IntervalItem, b: IntervalItem) : Bool {
+  if a.lo < b.lo {
+    return true
+  }
+  if a.lo > b.lo {
+    return false
+  }
+  return a.id < b.id
+}
+
+fn treap_insert_node(
+nodes: List<ItreeNode>,
+nid: Int,
+item: IntervalItem,
+prio: Int
+) : (List<ItreeNode>, Int) {
+  if nid < 0 {
+    let nd = ItreeNode {
+      item: item,
+      priority: prio,
+      max_hi: item.hi,
+      left: -1,
+      right: -1,
+    }
+    return alloc_node(nodes, nd)
+  }
+  let cur = nodes[nid]
+  if key_less(item, cur.item) {
+    let sub = treap_insert_node(nodes, cur.left, item, prio)
+    let nodes1 = sub[0]
+    let new_left = sub[1]
+    let upd = update_node(nodes1, nid, new_left, cur.right)
+    let nodes2 = upd[0]
+    let new_nid = upd[1]
+    if nodes2[new_left].priority > nodes2[new_nid].priority {
+      return rotate_right(nodes2, new_nid)
+    }
+    return (nodes2, new_nid)
+  } else {
+    let sub = treap_insert_node(nodes, cur.right, item, prio)
+    let nodes1 = sub[0]
+    let new_right = sub[1]
+    let upd = update_node(nodes1, nid, cur.left, new_right)
+    let nodes2 = upd[0]
+    let new_nid = upd[1]
+    if nodes2[new_right].priority > nodes2[new_nid].priority {
+      return rotate_left(nodes2, new_nid)
+    }
+    return (nodes2, new_nid)
+  }
+}
+
+fn treap_merge_nodes(nodes: List<ItreeNode>, left_id: Int, right_id: Int) : (List<ItreeNode>, Int) {
+  if left_id < 0 {
+    return (nodes, right_id)
+  }
+  if right_id < 0 {
+    return (nodes, left_id)
+  }
+  let l = nodes[left_id]
+  let r = nodes[right_id]
+  if l.priority >= r.priority {
+    let sub = treap_merge_nodes(nodes, l.right, right_id)
+    return update_node(sub[0], left_id, l.left, sub[1])
+  } else {
+    let sub = treap_merge_nodes(nodes, left_id, r.left)
+    return update_node(sub[0], right_id, sub[1], r.right)
+  }
+}
+
+fn treap_delete_by_id(
+nodes: List<ItreeNode>,
+nid: Int,
+target_id: Int
+) : (List<ItreeNode>, Int, Bool) {
+  if nid < 0 {
+    return (nodes, -1, false)
+  }
+  let cur = nodes[nid]
+  if cur.item.id == target_id {
+    let merged = treap_merge_nodes(nodes, cur.left, cur.right)
+    return (merged[0], merged[1], true)
+  }
+  let res_l = treap_delete_by_id(nodes, cur.left, target_id)
+  if res_l[2] {
+    let upd = update_node(res_l[0], nid, res_l[1], cur.right)
+    return (upd[0], upd[1], true)
+  }
+  let res_r = treap_delete_by_id(nodes, cur.right, target_id)
+  if res_r[2] {
+    let upd = update_node(res_r[0], nid, cur.left, res_r[1])
+    return (upd[0], upd[1], true)
+  }
+  return (nodes, nid, false)
+}
+
+fn interval_dist(item: IntervalItem, point: Int) : Int {
+  if point < item.lo {
+    return item.lo - point
+  }
+  if point > item.hi {
+    return point - item.hi
+  }
+  return 0
+}
+
+// ── Query Traversals ───────────────────────────────────────────────────────
+
+fn collect_stab(nodes: List<ItreeNode>, nid: Int, point: Int, acc: List<IntervalItem>) : List<IntervalItem> {
+  if nid < 0 {
+    return acc
+  }
+  let nd = nodes[nid]
+  if nd.max_hi < point {
+    return acc
+  }
+  let out = collect_stab(nodes, nd.left, point, acc)
+  if nd.item.lo <= point {
+    if point <= nd.item.hi {
+      let out = list_push(out, nd.item)
+    }
+    let out = collect_stab(nodes, nd.right, point, out)
+  }
+  return out
+}
+
+fn collect_overlap(
+nodes: List<ItreeNode>,
+nid: Int,
+qlo: Int,
+qhi: Int,
+acc: List<IntervalItem>
+) : List<IntervalItem> {
+  if nid < 0 {
+    return acc
+  }
+  let nd = nodes[nid]
+  if nd.max_hi < qlo {
+    return acc
+  }
+  let out = collect_overlap(nodes, nd.left, qlo, qhi, acc)
+  if nd.item.lo <= qhi {
+    if nd.item.hi >= qlo {
+      let out = list_push(out, nd.item)
+    }
+    let out = collect_overlap(nodes, nd.right, qlo, qhi, out)
+  }
+  return out
+}
+
+fn collect_contained_in(
+nodes: List<ItreeNode>,
+nid: Int,
+qlo: Int,
+qhi: Int,
+acc: List<IntervalItem>
+) : List<IntervalItem> {
+  if nid < 0 {
+    return acc
+  }
+  let nd = nodes[nid]
+  if nd.max_hi < qlo {
+    return acc
+  }
+  let out = collect_contained_in(nodes, nd.left, qlo, qhi, acc)
+  if nd.item.lo <= qhi {
+    if nd.item.lo >= qlo {
+      if nd.item.hi <= qhi {
+        let out = list_push(out, nd.item)
+      }
+    }
+    let out = collect_contained_in(nodes, nd.right, qlo, qhi, out)
+  }
+  return out
+}
+
+fn collect_containing(
+nodes: List<ItreeNode>,
+nid: Int,
+qlo: Int,
+qhi: Int,
+acc: List<IntervalItem>
+) : List<IntervalItem> {
+  if nid < 0 {
+    return acc
+  }
+  let nd = nodes[nid]
+  if nd.max_hi < qhi {
+    return acc
+  }
+  let out = collect_containing(nodes, nd.left, qlo, qhi, acc)
+  if nd.item.lo <= qlo {
+    if nd.item.hi >= qhi {
+      let out = list_push(out, nd.item)
+    }
+    let out = collect_containing(nodes, nd.right, qlo, qhi, out)
+  }
+  return out
+}
+
+fn find_nearest_node(
+nodes: List<ItreeNode>,
+nid: Int,
+point: Int,
+best: Option<NearestResult>
+) : Option<NearestResult> {
+  if nid < 0 {
+    return best
+  }
+  let nd = nodes[nid]
+  let d = interval_dist(nd.item, point)
+  let cur_best = match best {
+    Option::None => Option::Some(NearestResult { item: nd.item, distance: d }),
+    Option::Some(b) => if d < b.distance {
+      Option::Some(NearestResult { item: nd.item, distance: d })
+    } else {
+      Option::Some(b)
+    },
+  }
+  let cur_dist = match cur_best {
+    Option::Some(b) => b.distance,
+    Option::None => 9223372036854775807,
+  }
+  if cur_dist == 0 {
+    return cur_best
+  }
+  // Check if left subtree can possibly beat cur_dist
+  let after_left = if nd.left >= 0 {
+    if nodes[nd.left].max_hi >= point - cur_dist {
+      find_nearest_node(nodes, nd.left, point, cur_best)
+    } else {
+      cur_best
+    }
+  } else {
+    cur_best
+  }
+  let after_dist = match after_left {
+    Option::Some(b) => b.distance,
+    Option::None => 9223372036854775807,
+  }
+  if nd.item.lo <= point + after_dist {
+    return find_nearest_node(nodes, nd.right, point, after_left)
+  }
+  return after_left
+}
+
+// ── Public IntervalTree API ────────────────────────────────────────────────
+
+/// Construct an empty augmented Treap `IntervalTree` with deterministic `seed`.
+pub fn itree_new(seed: Int) : IntervalTree {
+  return IntervalTree {
+    nodes: [],
+    root: -1,
+    count: 0,
+    next_id: 1,
+    rng: rng_from_seed(seed),
+  }
+}
+
+/// Insert `[lo, hi]` with `payload` and temporal validity `[tick_start, tick_end]` (`tick_end < 0` = unbounded).
+pub fn itree_insert_temporal(
+t: IntervalTree,
+lo: Int,
+hi: Int,
+payload: Int,
+tick_start: Int,
+tick_end: Int
+) : Option<(IntervalTree, Int)> {
+  if lo > hi || tick_start < 0 {
+    return Option::None
+  }
+  if tick_end >= 0 {
+    if tick_end < tick_start {
+      return Option::None
+    }
+  }
+  let id = t.next_id
+  let item = IntervalItem {
+    id: id,
+    lo: lo,
+    hi: hi,
+    payload: payload,
+    tick_start: tick_start,
+    tick_end: tick_end,
+  }
+  let step = rng_next_int(t.rng)
+  let next_rng = step[0]
+  let prio = abs_int(step[1])
+  let ins = treap_insert_node(t.nodes, t.root, item, prio)
+  let next_tree = IntervalTree {
+    nodes: ins[0],
+    root: ins[1],
+    count: t.count + 1,
+    next_id: id + 1,
+    rng: next_rng,
+  }
+  return Option::Some((next_tree, id))
+}
+
+/// Insert a timeless interval `[lo, hi]` with `payload`.
+pub fn itree_insert(t: IntervalTree, lo: Int, hi: Int, payload: Int) : Option<(IntervalTree, Int)> {
+  return itree_insert_temporal(t, lo, hi, payload, 0, -1)
+}
+
+/// Delete the interval with `id` from `t`.
+pub fn itree_delete(t: IntervalTree, id: Int) : Option<IntervalTree> {
+  let res = treap_delete_by_id(t.nodes, t.root, id)
+  if !res[2] {
+    return Option::None
+  }
+  return Option::Some(IntervalTree {
+    nodes: res[0],
+    root: res[1],
+    count: t.count - 1,
+    next_id: t.next_id,
+    rng: t.rng,
+  })
+}
+
+/// Return all intervals containing `point` (`lo <= point <= hi`).
+pub fn itree_stab(t: IntervalTree, point: Int) : List<IntervalItem> {
+  return collect_stab(t.nodes, t.root, point, [])
+}
+
+/// Return all intervals overlapping `[qlo, qhi]`.
+pub fn itree_overlap(t: IntervalTree, qlo: Int, qhi: Int) : List<IntervalItem> {
+  if qhi < qlo {
+    return []
+  }
+  return collect_overlap(t.nodes, t.root, qlo, qhi, [])
+}
+
+/// Return all intervals completely contained inside `[qlo, qhi]`.
+pub fn itree_contained_in(t: IntervalTree, qlo: Int, qhi: Int) : List<IntervalItem> {
+  if qhi < qlo {
+    return []
+  }
+  return collect_contained_in(t.nodes, t.root, qlo, qhi, [])
+}
+
+/// Return all intervals that completely contain `[qlo, qhi]`.
+pub fn itree_containing(t: IntervalTree, qlo: Int, qhi: Int) : List<IntervalItem> {
+  if qhi < qlo {
+    return []
+  }
+  return collect_containing(t.nodes, t.root, qlo, qhi, [])
+}
+
+/// Find the nearest interval to `point`.
+pub fn itree_nearest(t: IntervalTree, point: Int) : Option<NearestResult> {
+  return find_nearest_node(t.nodes, t.root, point, Option::None)
+}
+
+/// Execute a batch of temporal-range queries, filtering by overlap and `[tick_start, tick_end]`.
+pub fn itree_batch_temporal(t: IntervalTree, queries: List<TemporalQuery>) : List<List<IntervalItem>> {
+  let out : List<List<IntervalItem>> = []
+  let qn = queries.len()
+  for i in 0..qn {
+    let q = queries[i]
+    let candidates = itree_overlap(t, q.qlo, q.qhi)
+    let filtered : List<IntervalItem> = []
+    let cn = candidates.len()
+    for j in 0..cn {
+      let item = candidates[j]
+      if q.tick >= item.tick_start {
+        let active_end = if item.tick_end < 0 { true } else { q.tick <= item.tick_end }
+        if active_end {
+          let filtered = list_push(filtered, item)
+        }
+      }
+    }
+    let out = list_push(out, filtered)
+  }
+  return out
+}
+
+fn check_node_invariants(nodes: List<ItreeNode>, nid: Int) : (Bool, Int) {
+  if nid < 0 {
+    return (true, 0)
+  }
+  let nd = nodes[nid]
+  if nd.item.lo > nd.item.hi {
+    return (false, 0)
+  }
+  if nd.left >= 0 {
+    let l = nodes[nd.left]
+    if !key_less(l.item, nd.item) || l.priority > nd.priority {
+      return (false, 0)
+    }
+  }
+  if nd.right >= 0 {
+    let r = nodes[nd.right]
+    if !key_less(nd.item, r.item) || r.priority > nd.priority {
+      return (false, 0)
+    }
+  }
+  let expected_max = recompute_max_hi(nodes, nd.item.hi, nd.left, nd.right)
+  if nd.max_hi != expected_max {
+    return (false, 0)
+  }
+  let lres = check_node_invariants(nodes, nd.left)
+  if !lres[0] {
+    return (false, 0)
+  }
+  let rres = check_node_invariants(nodes, nd.right)
+  if !rres[0] {
+    return (false, 0)
+  }
+  return (true, 1 + lres[1] + rres[1])
+}
+
+/// Verify BST ordering, Treap heap priority, `max_hi` augmentation, and node count.
+pub fn itree_invariants_hold(t: IntervalTree) : Bool {
+  let res = check_node_invariants(t.nodes, t.root)
+  if !res[0] {
+    return false
+  }
+  return res[1] == t.count
+}

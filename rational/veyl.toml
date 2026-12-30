@@ -1,0 +1,15 @@
+[package]
+name = "@veyll/rational"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Arbitrary-precision exact p/q rational and big-integer arithmetic with continued-fraction approximation"
+license = "MIT OR Apache-2.0"
+keywords = ["rational", "bigint", "arbitrary-precision", "continued-fraction", "exact-arithmetic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NonNegativeOps = "forall t: ExactOpsCount(t) >= 0"
+NonNegativeReductions = "forall t: ReductionCount(t) >= 0"

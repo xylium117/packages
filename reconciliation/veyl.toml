@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/reconciliation"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "High-throughput N-way ledger, bank, and PSP reconciliation engine with fuzzy matching, exception workflows, and audit trails."
+license = "MIT OR Apache-2.0"
+keywords = ["reconciliation", "ledger", "bank", "psp", "fuzzy-matching", "audit-trail"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/double-entry" = { version = "1.0.0", path = "../double-entry" }
+"@veyll/diff-myers" = { version = "1.0.0", path = "../diff-myers" }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+
+[constraints]
+MatchedVarianceWithinTolerance = "forall t: MatchedAmountDiff(t) <= MatchToleranceCents(t)"
+ReconciledCountBounded = "forall t: MatchedCount(t) <= TotalLedgerEntries(t)"
+UnmatchedExceptionsTracked = "forall t: OpenExceptions(t) + ResolvedExceptions(t) >= 0"
+AuditTrailAppendOnly = "forall t: AuditEntryCount(t) >= PreviousAuditCount(t)"
+NetBreakZeroWhenClean = "forall t: OpenExceptions(t) > 0 || UnreconciledBreakCents(t) == 0"

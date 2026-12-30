@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/abac-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Attribute-based access control (XACML/Cedar-style) policy engine with deny-overrides, partial evaluation, conflict analysis, and immutable audit logs."
+license = "MIT OR Apache-2.0"
+keywords = ["abac", "xacml", "cedar", "policy", "partial-eval", "audit", "weave"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/access-policy" = { version = "1.0.0", path = "../access-policy" }
+"@veyll/query-parser" = { version = "1.0.0", path = "../query-parser" }
+"@veyll/schema-laws" = { version = "1.0.0", path = "../schema-laws" }
+
+[constraints]
+DenyOverridesPermit = "forall t: ExplicitDenyMatched(t) * PermitDecision(t) == 0"
+DefaultDenyFallback = "forall t: MatchedRules(t) > 0 || PermitDecision(t) == 0"
+SchemaValidatedAttributes = "forall t: InvalidAttributeTypes(t) == 0"
+AuditLogMonotonic = "forall t: AuditEntryCount(t) >= 0"

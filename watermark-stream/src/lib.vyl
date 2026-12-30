@@ -1,0 +1,331 @@
+/// `@veyll/watermark-stream` — Event-Time Watermark Generator (Strand).
+
+use std::time
+use std::temporal
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state GlobalWatermarkMs(t) : Int = 0
+state OnTimeCount(t) : Int = 0
+state LateSideOutputCount(t) : Int = 0
+state IdlePartitionCount(t) : Int = 0
+
+constraint WatermarkNonNegative {
+  forall t: GlobalWatermarkMs(t) >= 0
+}
+
+constraint OnTimeNonNegative {
+  forall t: OnTimeCount(t) >= 0
+}
+
+constraint LateNonNegative {
+  forall t: LateSideOutputCount(t) >= 0
+}
+
+constraint IdleNonNegative {
+  forall t: IdlePartitionCount(t) >= 0
+}
+
+branch advance_watermark_state(delta: Int) {
+  commit ~> GlobalWatermarkMs(t + 1) = GlobalWatermarkMs(t) + delta
+  revert ~> GlobalWatermarkMs(t + 1) = GlobalWatermarkMs(t)
+}
+
+branch record_on_time_state(delta: Int) {
+  commit ~> OnTimeCount(t + 1) = OnTimeCount(t) + delta
+  revert ~> OnTimeCount(t + 1) = OnTimeCount(t)
+}
+
+branch record_late_state(delta: Int) {
+  commit ~> LateSideOutputCount(t + 1) = LateSideOutputCount(t) + delta
+  revert ~> LateSideOutputCount(t + 1) = LateSideOutputCount(t)
+}
+
+branch idle_partition_state(delta: Int) {
+  commit ~> IdlePartitionCount(t + 1) = IdlePartitionCount(t) + delta
+  revert ~> IdlePartitionCount(t + 1) = IdlePartitionCount(t)
+}
+
+// ── Data Types ─────────────────────────────────────────────────────────────
+
+pub enum LateDisposition {
+  OnTime,
+  LateWithinAllowed,
+  DroppedTooLate,
+}
+
+pub struct PartitionState {
+  partition_id: Int,
+  max_event_time_ms: Int,
+  watermark_ms: Int,
+  last_activity_wall_ms: Int,
+  is_idle: Bool,
+  has_events: Bool,
+}
+
+pub struct StreamEvent {
+  partition_id: Int,
+  seq_id: Int,
+  event_time_ms: Int,
+  value: Int,
+}
+
+pub struct LateEventOutput {
+  partition_id: Int,
+  seq_id: Int,
+  event_time_ms: Int,
+  watermark_at_arrival_ms: Int,
+  lateness_ms: Int,
+  disposition: LateDisposition,
+}
+
+pub struct WatermarkGenerator {
+  max_out_of_orderness_ms: Int,
+  allowed_lateness_ms: Int,
+  idle_timeout_ms: Int,
+  partitions: List<PartitionState>,
+  global_wm_ms: Int,
+  on_time_events: List<StreamEvent>,
+  late_side_output: List<LateEventOutput>,
+}
+
+pub fn new_watermark_generator(
+max_out_of_orderness_ms: Int,
+allowed_lateness_ms: Int,
+idle_timeout_ms: Int,
+) : WatermarkGenerator {
+  return WatermarkGenerator {
+    max_out_of_orderness_ms: clamp_int(max_out_of_orderness_ms, 0, 86400000),
+    allowed_lateness_ms: clamp_int(allowed_lateness_ms, 0, 86400000),
+    idle_timeout_ms: clamp_int(idle_timeout_ms, 1, 86400000),
+    partitions: [],
+    global_wm_ms: 0,
+    on_time_events: [],
+    late_side_output: [],
+  }
+}
+
+pub fn register_partition(gen: WatermarkGenerator, partition_id: Int, now_wall_ms: Int) : WatermarkGenerator {
+  let n = gen.partitions.len()
+  for i in 0..n {
+    if gen.partitions[i].partition_id == partition_id {
+      return gen
+    }
+  }
+  let p = PartitionState {
+    partition_id: partition_id,
+    max_event_time_ms: 0,
+    watermark_ms: 0,
+    last_activity_wall_ms: now_wall_ms,
+    is_idle: false,
+    has_events: false,
+  }
+  return WatermarkGenerator {
+    max_out_of_orderness_ms: gen.max_out_of_orderness_ms,
+    allowed_lateness_ms: gen.allowed_lateness_ms,
+    idle_timeout_ms: gen.idle_timeout_ms,
+    partitions: list_push(gen.partitions, p),
+    global_wm_ms: gen.global_wm_ms,
+    on_time_events: gen.on_time_events,
+    late_side_output: gen.late_side_output,
+  }
+}
+
+fn recompute_global_wm(parts: List<PartitionState>, prev_wm: Int) : Int {
+  let n = parts.len()
+  if n == 0 {
+    return prev_wm
+  }
+  let found_active = false
+  let min_active_wm = 0
+  let max_any_wm = prev_wm
+  for i in 0..n {
+    let p = parts[i]
+    if p.watermark_ms > max_any_wm {
+      let max_any_wm = p.watermark_ms
+    }
+    if !p.is_idle {
+      if !found_active {
+        let min_active_wm = p.watermark_ms
+        let found_active = true
+      } else {
+        if p.watermark_ms < min_active_wm {
+          let min_active_wm = p.watermark_ms
+        }
+      }
+    }
+  }
+  let candidate = prev_wm
+  if found_active {
+    let candidate = min_active_wm
+  } else {
+    let candidate = max_any_wm
+  }
+  if candidate > prev_wm {
+    return candidate
+  }
+  return prev_wm
+}
+
+pub fn ingest_event(
+gen: WatermarkGenerator,
+partition_id: Int,
+seq_id: Int,
+event_time_ms: Int,
+value: Int,
+now_wall_ms: Int,
+) : WatermarkGenerator {
+  let g = register_partition(gen, partition_id, now_wall_ms)
+  let next_parts = g.partitions
+  let idx = -1
+  let n = next_parts.len()
+  for i in 0..n {
+    if next_parts[i].partition_id == partition_id {
+      let idx = i
+    }
+  }
+
+  let p = next_parts[idx]
+  let new_max_et = p.max_event_time_ms
+  if !p.has_events {
+    let new_max_et = event_time_ms
+  } else {
+    if event_time_ms > new_max_et {
+      let new_max_et = event_time_ms
+    }
+  }
+
+  let raw_wm = new_max_et - g.max_out_of_orderness_ms
+  let new_wm = p.watermark_ms
+  if raw_wm > new_wm {
+    let new_wm = raw_wm
+  }
+  if new_wm < 0 {
+    let new_wm = 0
+  }
+
+  let updated_p = PartitionState {
+    partition_id: p.partition_id,
+    max_event_time_ms: new_max_et,
+    watermark_ms: new_wm,
+    last_activity_wall_ms: now_wall_ms,
+    is_idle: false,
+    has_events: true,
+  }
+  let next_parts = list_set(next_parts, idx, updated_p)
+
+  let next_on_time = g.on_time_events
+  let next_late = g.late_side_output
+
+  if event_time_ms < g.global_wm_ms {
+    let lateness = g.global_wm_ms - event_time_ms
+    let disp = LateDisposition::LateWithinAllowed
+    if lateness > g.allowed_lateness_ms {
+      let disp = LateDisposition::DroppedTooLate
+    }
+    let late_rec = LateEventOutput {
+      partition_id: partition_id,
+      seq_id: seq_id,
+      event_time_ms: event_time_ms,
+      watermark_at_arrival_ms: g.global_wm_ms,
+      lateness_ms: lateness,
+      disposition: disp,
+    }
+    let next_late = list_push(next_late, late_rec)
+  } else {
+    let ev = StreamEvent {
+      partition_id: partition_id,
+      seq_id: seq_id,
+      event_time_ms: event_time_ms,
+      value: value,
+    }
+    let next_on_time = list_push(next_on_time, ev)
+  }
+
+  let next_global_wm = recompute_global_wm(next_parts, g.global_wm_ms)
+  return WatermarkGenerator {
+    max_out_of_orderness_ms: g.max_out_of_orderness_ms,
+    allowed_lateness_ms: g.allowed_lateness_ms,
+    idle_timeout_ms: g.idle_timeout_ms,
+    partitions: next_parts,
+    global_wm_ms: next_global_wm,
+    on_time_events: next_on_time,
+    late_side_output: next_late,
+  }
+}
+
+pub fn punctuate_watermark(
+gen: WatermarkGenerator,
+partition_id: Int,
+punctuated_wm_ms: Int,
+now_wall_ms: Int,
+) : WatermarkGenerator {
+  let g = register_partition(gen, partition_id, now_wall_ms)
+  let next_parts = g.partitions
+  let idx = -1
+  let n = next_parts.len()
+  for i in 0..n {
+    if next_parts[i].partition_id == partition_id {
+      let idx = i
+    }
+  }
+
+  let p = next_parts[idx]
+  let next_wm = p.watermark_ms
+  if punctuated_wm_ms > next_wm {
+    let next_wm = punctuated_wm_ms
+  }
+  let updated_p = PartitionState {
+    partition_id: p.partition_id,
+    max_event_time_ms: p.max_event_time_ms,
+    watermark_ms: next_wm,
+    last_activity_wall_ms: now_wall_ms,
+    is_idle: false,
+    has_events: p.has_events,
+  }
+  let next_parts = list_set(next_parts, idx, updated_p)
+
+  let next_global_wm = recompute_global_wm(next_parts, g.global_wm_ms)
+  return WatermarkGenerator {
+    max_out_of_orderness_ms: g.max_out_of_orderness_ms,
+    allowed_lateness_ms: g.allowed_lateness_ms,
+    idle_timeout_ms: g.idle_timeout_ms,
+    partitions: next_parts,
+    global_wm_ms: next_global_wm,
+    on_time_events: g.on_time_events,
+    late_side_output: g.late_side_output,
+  }
+}
+
+pub fn check_idle_partitions(gen: WatermarkGenerator, now_wall_ms: Int) : WatermarkGenerator {
+  let next_parts = gen.partitions
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if !p.is_idle {
+      if now_wall_ms - p.last_activity_wall_ms >= gen.idle_timeout_ms {
+        let idled = PartitionState {
+          partition_id: p.partition_id,
+          max_event_time_ms: p.max_event_time_ms,
+          watermark_ms: p.watermark_ms,
+          last_activity_wall_ms: p.last_activity_wall_ms,
+          is_idle: true,
+          has_events: p.has_events,
+        }
+        let next_parts = list_set(next_parts, i, idled)
+      }
+    }
+  }
+
+  let next_global_wm = recompute_global_wm(next_parts, gen.global_wm_ms)
+  return WatermarkGenerator {
+    max_out_of_orderness_ms: gen.max_out_of_orderness_ms,
+    allowed_lateness_ms: gen.allowed_lateness_ms,
+    idle_timeout_ms: gen.idle_timeout_ms,
+    partitions: next_parts,
+    global_wm_ms: next_global_wm,
+    on_time_events: gen.on_time_events,
+    late_side_output: gen.late_side_output,
+  }
+}

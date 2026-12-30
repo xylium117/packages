@@ -1,0 +1,59 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/merkle-log`.
+
+use src::lib
+
+fn check_tampered_and_split_view() : Bool {
+  let l0 = tlog_new("sec.log")
+  let l1_opt = tlog_append(l0, "item-0", 10, "s", "sk")
+  if l1_opt.is_none() { return false }
+  let l1 = match l1_opt { Option::Some(l) => l, Option::None => l0 }
+  let l2_opt = tlog_append(l1, "item-1", 20, "s", "sk")
+  if l2_opt.is_none() { return false }
+  let log = match l2_opt { Option::Some(l) => l, Option::None => l1 }
+
+  let sth = log.sth_history[1]
+  let p_opt = tlog_prove_inclusion(log, 0)
+  if p_opt.is_none() { return false }
+  let p = match p_opt {
+    Option::Some(pr) => pr,
+    Option::None => LogInclusionProof { leaf_index: 0, tree_size: 0, leaf_hash: "", audit_path: [] },
+  }
+
+  let bad_leaf = tlog_verify_inclusion(sth.head.root_hash, "forged-item", p)
+  let bad_root = tlog_verify_inclusion("0xbadroot", "item-0", p)
+  let bad_key = verify_sth(sth, "wrong-key")
+
+  let reg = GossipRegistry {
+    quorum_threshold: 1,
+    seen_roots_by_size: map_insert(map_empty(), "2", "0xdifferent_root"),
+    split_view_detected: false,
+  }
+  let w1 = witness_cosign(sth.head, "w1", "k1", 25)
+  let keys = map_insert(map_empty(), "w1", "k1")
+  let rep = gossip_submit_sth(reg, sth, "sk", [w1], keys)
+
+  return !bad_leaf && !bad_root && !bad_key &&
+    tlog_prove_inclusion(log, -1).is_none() &&
+    tlog_prove_inclusion(log, 2).is_none() &&
+    tlog_prove_consistency(log, 0, 2).is_none() &&
+    tlog_prove_consistency(log, 3, 2).is_none() &&
+    rep.split_view_detected && !rep.accepted
+}
+
+test pruned_non_monotonic_log_or_invalid_sth {
+  append_log_branch(3, 1)
+  assert LogTreeSize(1) == 3
+
+  append_log_branch(2, 1)
+  assert LogTreeSize(2) == 3
+
+  append_log_branch(4, 0)
+  assert LogTreeSize(3) == 3
+
+  record_witness_quorum(1, 2)
+  assert WitnessCount(4) == 2
+}
+
+test adversarial_tampered_proofs_and_split_view_gossip {
+  assert check_tampered_and_split_view()
+}

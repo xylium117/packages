@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0xfb2424a22dc2ae8932c45ffc6ea23f3bfab3f246928a6945cad0e291b435ffa4",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "SmtEntryCount",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xc80acba0b3096da5e9ff54193efe1bb939c38051a5f9674efa9f406812a511aa",
+  "proof": {
+    "key": "SmtEntryCount",
+    "siblings": [
+      [
+        false,
+        2,
+        [
+          221,
+          84,
+          2,
+          139,
+          250,
+          179,
+          245,
+          132,
+          4,
+          89,
+          104,
+          62,
+          86,
+          108,
+          232,
+          42,
+          18,
+          109,
+          151,
+          55,
+          247,
+          216,
+          246,
+          14,
+          152,
+          251,
+          139,
+          82,
+          64,
+          253,
+          130,
+          216
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x9a255f88ca4bc997afe91edb2f3f14815f68bb52b6e15d877424d348a1c5db7e"
+}

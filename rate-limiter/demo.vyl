@@ -1,0 +1,67 @@
+/// End-to-end demonstration of `@veyll/rate-limiter`.
+
+use src::lib
+
+fn run_rate_limiter_demo() : Bool {
+  let tb_opt = token_bucket_new(10, 5, 0)
+  if tb_opt.is_none() { return false }
+  let tb = match tb_opt {
+    Option::Some(b) => b,
+    Option::None => TokenBucket { capacity: 1, tokens: 0, refill_per_sec: 0, last_refill_ms: 0 },
+  }
+  let s1_opt = token_bucket_allow(tb, 0, 7)
+  if s1_opt.is_none() { return false }
+  let s1 = match s1_opt {
+    Option::Some(s) => s,
+    Option::None => TokenBucketStep { bucket: tb, decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: 0 } },
+  }
+  let s2_opt = token_bucket_allow(s1.bucket, 1000, 5)
+  if s2_opt.is_none() { return false }
+  let s2_ok = match s2_opt {
+    Option::Some(s) => s.decision.allowed,
+    Option::None => false,
+  }
+
+  let g_opt = gcra_new(100, 3)
+  if g_opt.is_none() { return false }
+  let g = match g_opt {
+    Option::Some(l) => l,
+    Option::None => GcraLimiter { emission_interval_ms: 1, burst_tolerance_ms: 0, tat_ms: 0 },
+  }
+  let g1_opt = gcra_allow(g, 0, 2)
+  let g1_ok = match g1_opt {
+    Option::Some(s) => s.decision.allowed,
+    Option::None => false,
+  }
+
+  let mt0_opt = multi_tier_new(100)
+  if mt0_opt.is_none() { return false }
+  let mt0 = match mt0_opt {
+    Option::Some(m) => m,
+    Option::None => MultiTierLimiter { shared_pool_cap: 0, shared_pool_used: 0, tenants: map_empty() },
+  }
+  let mt1_opt = multi_tier_register_tenant(mt0, "acme", 20)
+  if mt1_opt.is_none() { return false }
+  let mt1 = match mt1_opt {
+    Option::Some(m) => m,
+    Option::None => mt0,
+  }
+  let step_opt = multi_tier_admit(mt1, "acme", 35, "us-east")
+  if step_opt.is_none() { return false }
+  let step = match step_opt {
+    Option::Some(s) => s,
+    Option::None => MultiTierStep { limiter: mt1, decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: 0 } },
+  }
+  let synced_opt = multi_tier_merge_replica(step.limiter, "acme", "eu-west", 12)
+  if synced_opt.is_none() { return false }
+  let synced = match synced_opt {
+    Option::Some(m) => m,
+    Option::None => step.limiter,
+  }
+
+  return s1.decision.allowed && s2_ok && g1_ok && step.decision.allowed && step.limiter.shared_pool_used == 15 && multi_tier_get_replica_count(synced, "acme", "eu-west") == 12
+}
+
+test demo_rate_limiter_suite {
+  assert run_rate_limiter_demo()
+}

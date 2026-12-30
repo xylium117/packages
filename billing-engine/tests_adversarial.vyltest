@@ -1,0 +1,21 @@
+use src::lib
+
+test adversarial_duplicate_event_idempotency_and_negative_units {
+  let eng = billing_new(0)
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "DUP-1", customer_id: "C1", metric: "m", units: 50, event_tick: 1, tx_tick: 1 })
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "DUP-1", customer_id: "C1", metric: "m", units: 50, event_tick: 1, tx_tick: 2 })
+  let eng = billing_ingest_event(eng, UsageEvent { event_id: "NEG-1", customer_id: "C1", metric: "m", units: -100, event_tick: 1, tx_tick: 3 })
+  assert eng.events.len() == 1
+  assert billing_aggregate_window_units(eng.events, "C1", 0, 10) == 50
+}
+
+test adversarial_revenue_recognition_cannot_exceed_total_invoice {
+  let inv = Invoice {
+    invoice_id: "I-OV", customer_id: "C1", period_start: 0, period_end: 30,
+    lines: [], subtotal_cents: 1000, tax_bps: 0, tax_cents: 0, total_cents: 1000,
+    status: InvoiceStatus::Issued, recognized_cents: 0, deferred_cents: 1000,
+  }
+  let inv_after = billing_recognize_revenue(inv, 999, 30)
+  assert inv_after.recognized_cents == 1000
+  assert inv_after.deferred_cents == 0
+}

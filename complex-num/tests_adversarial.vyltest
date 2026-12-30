@@ -1,0 +1,32 @@
+use src::lib
+
+test pruned_negative_eval_count {
+  record_root_solve(-1, 3, 0)
+  assert RootEvalCount(1) == 0
+}
+
+test adversarial_zero_division_and_zero_sqrt {
+  let q = c_div(c_one(), c_zero())
+  assert c_abs(q) == 0.0
+
+  let s = c_sqrt(c_zero())
+  assert c_abs(s) == 0.0
+
+  let s_neg = c_sqrt(c_new(-4.0, 0.0))
+  assert abs(s_neg.re) < 0.000000000001
+  assert abs(s_neg.im - 2.0) < 0.000000000001
+}
+
+test adversarial_constant_and_linear_polynomials {
+  let c0 = [c_new(5.0, -2.0)]
+  let r0 = roots_aberth(c0, 0.0000000001, 20)
+  assert r0.converged
+  assert r0.roots.len() == 0
+
+  let c1 = [c_new(2.0, 0.0), c_new(4.0, 0.0)]
+  let r1_dk = roots_durand_kerner(c1, 0.0000000001, 20)
+  let r1_ab = roots_aberth(c1, 0.0000000001, 20)
+  assert r1_dk.converged && r1_ab.converged
+  assert c_abs(c_sub(r1_dk.roots[0], c_new(-0.5, 0.0))) < 0.000000000001
+  assert c_abs(c_sub(r1_ab.roots[0], c_new(-0.5, 0.0))) < 0.000000000001
+}

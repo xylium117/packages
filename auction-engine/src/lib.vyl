@@ -1,0 +1,437 @@
+/// `@veyll/auction-engine` — Multi-Format Auction Clearing & Anti-Collusion Engine.
+///
+/// Supports English (with anti-sniping soft close), Dutch descending clock,
+/// Vickrey second-price sealed-bid, and combinatorial bundle auctions.
+
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum AuctionFormat {
+  English,
+  Dutch,
+  Vickrey,
+  SealedBid,
+  Combinatorial,
+}
+
+pub enum AuctionStatus {
+  Open,
+  Extended,
+  Cleared,
+  ReserveNotMet,
+  HaltedCollusion,
+}
+
+pub struct Bid {
+  bidder_id: String,
+  amount_cents: Int,
+  timestamp_ms: Int,
+}
+
+pub struct AuctionConfig {
+  auction_id: String,
+  format: AuctionFormat,
+  reserve_cents: Int,
+  min_increment_cents: Int,
+  base_deadline_ms: Int,
+  sniping_window_ms: Int,
+  extension_ms: Int,
+  collusion_spread_bps: Int,
+}
+
+pub struct AuctionOutcome {
+  status: AuctionStatus,
+  winner_id: String,
+  winning_bid_cents: Int,
+  clearing_price_cents: Int,
+  final_deadline_ms: Int,
+  collusion_detected: Bool,
+}
+
+pub struct DutchTickResult {
+  current_price_cents: Int,
+  reserve_reached: Bool,
+}
+
+pub struct CombinatorialBundle {
+  bidder_id: String,
+  item_mask: Int,
+  bid_cents: Int,
+}
+
+pub struct CombinatorialOutcome {
+  selected_indices: List<Int>,
+  total_revenue_cents: Int,
+  cleared: Bool,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state ClearingPrice(t) : Int = 12000
+state ReservePrice(t) : Int = 10000
+state ExtendedDeadlineMs(t) : Int = 65000
+state BaseDeadlineMs(t) : Int = 60000
+state SecondPricePaid(t) : Int = 11500
+state WinningBid(t) : Int = 12500
+state WinnerCount(t) : Int = 1
+state CollusionFlagged(t) : Int = 0
+state AuctionCleared(t) : Int = 1
+
+constraint ClearingExceedsReserve {
+  forall t: ClearingPrice(t) == 0 || ClearingPrice(t) >= ReservePrice(t)
+}
+
+constraint AntiSnipingExtensionBounded {
+  forall t: ExtendedDeadlineMs(t) >= BaseDeadlineMs(t)
+}
+
+constraint VickreySecondPrice {
+  forall t: SecondPricePaid(t) <= WinningBid(t)
+}
+
+constraint UniqueWinnerAssigned {
+  forall t: WinnerCount(t) <= 1
+}
+
+constraint NoCollusionCleared {
+  forall t: CollusionFlagged(t) == 0 || AuctionCleared(t) == 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+// ── Core Auction Algorithms ────────────────────────────────────────────────
+
+/// Compute effective deadline after anti-sniping soft-close checks across ordered bids.
+pub fn compute_extended_deadline(cfg: AuctionConfig, bids: List<Bid>) : Int {
+  let deadline = cfg.base_deadline_ms
+  for i in 0..bids.len() {
+    let b = bids[i]
+    if b.timestamp_ms <= deadline && b.timestamp_ms >= deadline - cfg.sniping_window_ms {
+      let deadline = deadline + cfg.extension_ms
+    }
+  }
+  return deadline
+}
+
+/// Detect potential bid-rigging: 3+ distinct bidders within `max_spread_bps` at identical timestamp.
+pub fn detect_collusion_rings(bids: List<Bid>, max_spread_bps: Int) : Bool {
+  let n = bids.len()
+  if n < 3 {
+    return false
+  }
+  for i in 0..n {
+    let cluster = 1
+    let base_amt = bids[i].amount_cents
+    let base_ts = bids[i].timestamp_ms
+    if base_amt > 0 {
+      for j in 0..n {
+        if j != i && bids[j].bidder_id != bids[i].bidder_id {
+          if bids[j].timestamp_ms == base_ts {
+            let diff = bids[j].amount_cents - base_amt
+            if diff < 0 {
+              let diff = -diff
+            }
+            let tol = (base_amt * max_spread_bps) / 10000
+            if diff <= tol {
+              let cluster = cluster + 1
+            }
+          }
+        }
+      }
+      if cluster >= 3 {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/// Clear an English ascending auction with anti-sniping, increment, reserve, and collusion checks.
+pub fn clear_english_auction(cfg: AuctionConfig, bids: List<Bid>) : AuctionOutcome {
+  if detect_collusion_rings(bids, cfg.collusion_spread_bps) {
+    return AuctionOutcome {
+      status: AuctionStatus::HaltedCollusion,
+      winner_id: "",
+      winning_bid_cents: 0,
+      clearing_price_cents: 0,
+      final_deadline_ms: cfg.base_deadline_ms,
+      collusion_detected: true,
+    }
+  }
+
+  let deadline = cfg.base_deadline_ms
+  let high_bid = 0
+  let high_bidder = ""
+
+  for i in 0..bids.len() {
+    let b = bids[i]
+    if b.timestamp_ms <= deadline {
+      let min_req = high_bid + cfg.min_increment_cents
+      if high_bid == 0 {
+        let min_req = 1
+      }
+      if b.amount_cents >= min_req {
+        let high_bid = b.amount_cents
+        let high_bidder = b.bidder_id
+        if b.timestamp_ms >= deadline - cfg.sniping_window_ms {
+          let deadline = deadline + cfg.extension_ms
+        }
+      }
+    }
+  }
+
+  if high_bid < cfg.reserve_cents || high_bid == 0 {
+    return AuctionOutcome {
+      status: AuctionStatus::ReserveNotMet,
+      winner_id: "",
+      winning_bid_cents: high_bid,
+      clearing_price_cents: 0,
+      final_deadline_ms: deadline,
+      collusion_detected: false,
+    }
+  }
+
+  return AuctionOutcome {
+    status: AuctionStatus::Cleared,
+    winner_id: high_bidder,
+    winning_bid_cents: high_bid,
+    clearing_price_cents: high_bid,
+    final_deadline_ms: deadline,
+    collusion_detected: false,
+  }
+}
+
+/// Evaluate Dutch descending clock price after `ticks_elapsed` ticks.
+pub fn step_dutch_clock(
+start_price_cents: Int,
+decrement_per_tick: Int,
+ticks_elapsed: Int,
+reserve_price_cents: Int
+) : DutchTickResult {
+  let raw = start_price_cents - decrement_per_tick * ticks_elapsed
+  if raw <= reserve_price_cents {
+    return DutchTickResult {
+      current_price_cents: reserve_price_cents,
+      reserve_reached: true,
+    }
+  }
+  return DutchTickResult {
+    current_price_cents: raw,
+    reserve_reached: false,
+  }
+}
+
+/// Clear a Vickrey second-price (or first-price SealedBid) auction.
+pub fn clear_sealed_auction(cfg: AuctionConfig, bids: List<Bid>) : AuctionOutcome {
+  if detect_collusion_rings(bids, cfg.collusion_spread_bps) {
+    return AuctionOutcome {
+      status: AuctionStatus::HaltedCollusion,
+      winner_id: "",
+      winning_bid_cents: 0,
+      clearing_price_cents: 0,
+      final_deadline_ms: cfg.base_deadline_ms,
+      collusion_detected: true,
+    }
+  }
+
+  let best_amt = 0
+  let second_amt = 0
+  let best_bidder = ""
+
+  for i in 0..bids.len() {
+    let b = bids[i]
+    if b.timestamp_ms <= cfg.base_deadline_ms && b.amount_cents > 0 {
+      if b.amount_cents > best_amt {
+        let second_amt = best_amt
+        let best_amt = b.amount_cents
+        let best_bidder = b.bidder_id
+      } else {
+        if b.amount_cents > second_amt {
+          let second_amt = b.amount_cents
+        }
+      }
+    }
+  }
+
+  if best_amt < cfg.reserve_cents || best_amt == 0 {
+    return AuctionOutcome {
+      status: AuctionStatus::ReserveNotMet,
+      winner_id: "",
+      winning_bid_cents: best_amt,
+      clearing_price_cents: 0,
+      final_deadline_ms: cfg.base_deadline_ms,
+      collusion_detected: false,
+    }
+  }
+
+  let clearing = best_amt
+  let is_vickrey = match cfg.format {
+    AuctionFormat::Vickrey => true,
+    _ => false,
+  }
+  if is_vickrey {
+    let clearing = second_amt
+    if clearing < cfg.reserve_cents {
+      let clearing = cfg.reserve_cents
+    }
+  }
+
+  return AuctionOutcome {
+    status: AuctionStatus::Cleared,
+    winner_id: best_bidder,
+    winning_bid_cents: best_amt,
+    clearing_price_cents: clearing,
+    final_deadline_ms: cfg.base_deadline_ms,
+    collusion_detected: false,
+  }
+}
+
+fn masks_disjoint(a: Int, b: Int) : Bool {
+  let x = a
+  let y = b
+  for bit in 0..31 {
+    if x <= 0 || y <= 0 {
+      return true
+    }
+    if (x % 2) == 1 && (y % 2) == 1 {
+      return false
+    }
+    let x = x / 2
+    let y = y / 2
+  }
+  return true
+}
+
+fn mask_union(a: Int, b: Int) : Int {
+  let x = a
+  let y = b
+  let res = 0
+  let p = 1
+  for bit in 0..31 {
+    if x <= 0 && y <= 0 {
+      return res
+    }
+    if (x % 2) == 1 || (y % 2) == 1 {
+      let res = res + p
+    }
+    let x = x / 2
+    let y = y / 2
+    let p = p * 2
+  }
+  return res
+}
+
+/// Greedy disjoint-mask winner determination for combinatorial bundle auctions.
+pub fn clear_combinatorial_bundles(
+bundles: List<CombinatorialBundle>,
+reserve_total_cents: Int
+) : CombinatorialOutcome {
+  let n = bundles.len()
+  let used_mask = 0
+  let chosen: List<Int> = []
+  let used_bundle: List<Bool> = []
+  for i in 0..n {
+    let used_bundle = push(used_bundle, false)
+  }
+  let total_rev = 0
+  let done = false
+
+  for step in 0..n {
+    if !done {
+      let best_idx = -1
+      let best_val = 0
+      for i in 0..n {
+        if !used_bundle[i] {
+          let b = bundles[i]
+          if b.item_mask > 0 && masks_disjoint(b.item_mask, used_mask) {
+            if b.bid_cents > best_val {
+              let best_val = b.bid_cents
+              let best_idx = i
+            }
+          }
+        }
+      }
+      if best_idx < 0 {
+        let done = true
+      } else {
+        let chosen = push(chosen, best_idx)
+        let used_mask = mask_union(used_mask, bundles[best_idx].item_mask)
+        let total_rev = total_rev + bundles[best_idx].bid_cents
+        let next_used: List<Bool> = []
+        for k in 0..n {
+          if k == best_idx {
+            let next_used = push(next_used, true)
+          } else {
+            let next_used = push(next_used, used_bundle[k])
+          }
+        }
+        let used_bundle = next_used
+      }
+    }
+  }
+
+  return CombinatorialOutcome {
+    selected_indices: chosen,
+    total_revenue_cents: total_rev,
+    cleared: total_rev >= reserve_total_cents && chosen.len() > 0,
+  }
+}
+
+// ── Evaluators & Transactional Branches ────────────────────────────────────
+
+/// Evaluate an English auction bid, enforcing minimum increment and deadline.
+pub fn eval_english_bid(
+current_high_cents: Int,
+min_increment_cents: Int,
+current_deadline_ms: Int,
+sniping_window_ms: Int,
+extension_ms: Int,
+bid: Bid
+) : Int {
+  if bid.timestamp_ms > current_deadline_ms {
+    return current_high_cents
+  }
+  if bid.amount_cents < current_high_cents + min_increment_cents {
+    return current_high_cents
+  }
+  return bid.amount_cents
+}
+
+/// Evaluate a Vickrey auction clearing price if top bid meets reserve price.
+pub fn eval_vickrey_step(
+top_bid_cents: Int,
+second_bid_cents: Int,
+reserve_cents: Int
+) : Int {
+  if top_bid_cents < reserve_cents || top_bid_cents <= 0 {
+    return 0
+  }
+  let price = second_bid_cents
+  if price < reserve_cents {
+    let price = reserve_cents
+  }
+  return price
+}
+
+/// Commit an English auction bid.
+pub branch submit_english_bid(next_high_cents: Int) {
+  commit ~> WinningBid(t + 1) = next_high_cents
+  revert ~> WinningBid(t + 1) = WinningBid(t)
+}
+
+/// Commit a Vickrey auction clearing step.
+pub branch clear_vickrey_step(
+top_bid_cents: Int,
+second_bid_cents: Int,
+reserve_cents: Int
+) {
+  commit ~> ClearingPrice(t + 1) = eval_vickrey_step(top_bid_cents, second_bid_cents, reserve_cents)
+  revert ~> ClearingPrice(t + 1) = ClearingPrice(t)
+}
+
+/// Revert an auction step to fallback value.
+pub branch revert_auction_step(fallback_cents: Int) {
+  commit ~> ClearingPrice(t + 1) = fallback_cents
+  revert ~> ClearingPrice(t + 1) = ClearingPrice(t)
+}

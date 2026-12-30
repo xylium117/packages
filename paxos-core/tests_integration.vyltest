@@ -1,0 +1,41 @@
+/// Integration tests (● VERIFIED) for `@veyll/paxos-core`.
+
+use src::lib
+
+test integration_synod_multipaxos_catchup_and_reconfig {
+  let s0 = synod_slot_new(0)
+  let b1 = PaxosBallot { round: 1, proposer_id: 1 }
+  let p1 = synod_prepare(s0, b1)
+  assert p1[1]
+  let a1 = synod_accept(p1[0], b1, 777)
+  assert a1[1]
+
+  let mp0 = multi_paxos_new(5, 1)
+  let mp1 = match multi_paxos_propose_slot(mp0, 0, 101, 3) { Option::Some(m) => m, Option::None => mp0 }
+  let mp2 = match multi_paxos_propose_slot(mp1, 1, 102, 4) { Option::Some(m) => m, Option::None => mp1 }
+  let catchup = learner_catch_up(mp2, 1)
+  assert len(catchup) == 1
+  assert catchup[0][1] == 102
+
+  let mp3 = match reconfigure_epoch(mp2, 7, 2) { Option::Some(m) => m, Option::None => mp2 }
+  assert mp3.epoch == 2
+  assert mp3.cluster_size == 7
+}
+
+test integration_epaxos_fast_path_and_mencius_partition {
+  let cmd = EpaxosCmd {
+    replica_id: 1,
+    seq: 1,
+    command_id: 50,
+    deps: [0],
+    fast_quorum_acks: 4,
+    committed: false
+  }
+  let committed = epaxos_try_fast_commit(cmd, 5)
+  assert committed.committed
+
+  let ring0 = mencius_new(3)
+  // Slot 4 belongs to node 4 % 3 == 1
+  let ring1 = match mencius_propose(ring0, 1, 4, 999, 2) { Option::Some(r) => r, Option::None => ring0 }
+  assert len(ring1.committed_slots) == 1
+}

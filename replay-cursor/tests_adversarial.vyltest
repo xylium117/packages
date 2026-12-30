@@ -1,0 +1,52 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/replay-cursor`.
+
+use src::lib
+
+test pruned_cursor_out_of_bounds_and_negative_bookmarks {
+  // CursorPos > LogLength violates CursorInBounds -> commit pruned, revert survives
+  advance_cursor(5, 3)
+  assert CursorPos(1) == 0
+  assert LogLength(1) == 0
+
+  // Negative CursorPos violates CursorInBounds
+  advance_cursor(-1, 3)
+  assert CursorPos(2) == 0
+
+  // Negative BookmarkCount violates NonNegativeBookmarks
+  add_bookmark(-1)
+  assert BookmarkCount(3) == 0
+}
+
+test adversarial_boundary_steps_tampered_chain_and_missing_targets {
+  let l0 = log_new()
+  // Reject negative tick, invalid op, and non-monotonic ticks
+  assert log_append(l0, -1, "k", "", "v", "SET").is_none()
+  assert log_append(l0, 10, "k", "", "v", "BADOP").is_none()
+
+  let l1 = match log_append(l0, 10, "k", "", "v1", "SET") { Option::Some(x) => x, Option::None => l0 }
+  assert log_append(l1, 10, "k", "v1", "v2", "SET").is_none()
+  assert log_append(l1, 5, "k", "v1", "v2", "SET").is_none()
+
+  // Tampered entry hash must fail chain verification
+  let bad_entry = LogEntry {
+    tick: l1.entries[0].tick,
+    entry_hash: "0xdeadbeef",
+    prev_hash: l1.entries[0].prev_hash,
+    key: l1.entries[0].key,
+    old_val: l1.entries[0].old_val,
+    new_val: l1.entries[0].new_val,
+    op: l1.entries[0].op,
+  }
+  let tampered = ReplayLog { entries: [bad_entry], head_hash: "0xdeadbeef" }
+  assert !log_verify_chain(tampered)
+
+  // Step boundaries & missing seeks/bookmarks
+  let c0 = cursor_new(l1)
+  assert step_rev(c0).is_none()
+  assert seek_tick(c0, 999).is_none()
+  assert seek_tick(c0, -5).is_none()
+  assert seek_hash(c0, "nonexistent").is_none()
+  assert bookmark_set(c0, "").is_none()
+  assert bookmark_jump(c0, "missing").is_none()
+  assert bookmark_remove(c0, "missing").is_none()
+}

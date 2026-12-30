@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/backpressure-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Backpressure and flow-control laws: bounded buffer non-overflow, high/low watermark hysteresis, priority drop ordering, fair queue weighting, and producer/consumer flow credit invariants."
+license = "MIT OR Apache-2.0"
+keywords = ["backpressure", "flow-control", "watermark", "hysteresis", "fair-queuing", "temporal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+BufferNonOverflow = "forall t: BufferOccupancy(t) >= 0 && BufferOccupancy(t) <= BufferCapacity(t)"
+WatermarkOrdering = "forall t: LowWatermark(t) >= 0 && LowWatermark(t) < HighWatermark(t) && HighWatermark(t) <= BufferCapacity(t)"
+HighWatermarkTriggersBackpressure = "forall t: !(BufferOccupancy(t) >= HighWatermark(t) && BackpressureActive(t) == 0)"
+LowWatermarkReleasesBackpressure = "forall t: !(BufferOccupancy(t) <= LowWatermark(t) && BackpressureActive(t) == 1)"
+HysteresisBandPreserved = "forall t: !(BufferOccupancy(t) > LowWatermark(t) && BufferOccupancy(t) < HighWatermark(t) && BackpressureActive(t) != PrevBackpressureActive(t))"
+FlowCreditConservation = "forall t: FlowCredits(t) >= 0 && FlowCredits(t) + InFlightItems(t) <= BufferCapacity(t)"
+PriorityDropOrdering = "forall t: !(DroppedPriority(t) > MinQueuedPriority(t))"

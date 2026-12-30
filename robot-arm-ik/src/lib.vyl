@@ -1,0 +1,599 @@
+/// `@veyll/robot-arm-ik` — 6-DOF/7-DOF Serial Manipulator Kinematics & Planning (Weave).
+///
+/// Implements:
+/// - Denavit-Hartenberg (DH) Forward Kinematics for arbitrary N-DOF (6-DOF / 7-DOF) arms
+/// - 6xN Geometric Jacobian (`J_v`, `J_w`)
+/// - Yoshikawa manipulability index (`sqrt(det(J * J^T))`) & singularity margin checks
+/// - Damped Least Squares (Levenberg-Marquardt) Inverse Kinematics with joint limits
+/// - Deterministic RRT* joint-space path planning with spherical obstacle clearance & rewiring
+/// - Static joint torque envelope verification (`tau = J^T * wrench`)
+
+use std::collections
+use std::linalg
+use std::math
+
+// ── Temporal State & Formal Constraints ───────────────────────────────────
+
+state KinematicsSteps(t) : Int = 0
+state JointOutOfRange(t) : Int = 0
+state ManipulabilityMicro(t) : Int = 10000
+state MinManipulabilityMicro(t) : Int = 500
+state PeakTorqueMnm(t) : Int = 0
+state MaxTorqueMnm(t) : Int = 150000
+
+constraint KinematicsStepsNonNeg {
+  forall t: KinematicsSteps(t) >= 0
+}
+
+constraint JointLimitsValid {
+  forall t: JointOutOfRange(t) == 0
+}
+
+constraint SingularityMarginOk {
+  forall t: ManipulabilityMicro(t) >= MinManipulabilityMicro(t)
+}
+
+constraint TorqueEnvelopeOk {
+  forall t: PeakTorqueMnm(t) <= MaxTorqueMnm(t)
+}
+
+branch record_arm_motion(step_delta: Int, out_of_range: Int, manip_micro: Int, peak_torque_mnm: Int) {
+  commit ~> KinematicsSteps(t + 1) = KinematicsSteps(t) + step_delta
+  commit ~> JointOutOfRange(t + 1) = out_of_range
+  commit ~> ManipulabilityMicro(t + 1) = manip_micro
+  commit ~> PeakTorqueMnm(t + 1) = peak_torque_mnm
+  revert ~> KinematicsSteps(t + 1) = KinematicsSteps(t)
+  revert ~> JointOutOfRange(t + 1) = JointOutOfRange(t)
+  revert ~> ManipulabilityMicro(t + 1) = ManipulabilityMicro(t)
+  revert ~> PeakTorqueMnm(t + 1) = PeakTorqueMnm(t)
+}
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct DhLink {
+  a: Float,
+  alpha: Float,
+  d: Float,
+  theta_offset: Float,
+  q_min: Float,
+  q_max: Float,
+  max_torque_nm: Float,
+}
+
+pub struct FkResult {
+  ee_pos: Vec3,
+  link_positions: List<Vec3>,
+  joint_axes: List<Vec3>,
+}
+
+pub struct IkResult {
+  q: List<Float>,
+  pos_error: Float,
+  manipulability: Float,
+  iterations: Int,
+  converged: Bool,
+}
+
+pub struct SphereObstacle {
+  center: Vec3,
+  radius: Float,
+}
+
+pub struct RrtPlanResult {
+  waypoints: List<List<Float>>,
+  total_cost: Float,
+  tree_nodes: Int,
+  goal_reached: Bool,
+}
+
+pub struct TorqueCheckResult {
+  torques_nm: List<Float>,
+  peak_torque_nm: Float,
+  within_limits: Bool,
+}
+
+// ── Vector & 4x4 Transform Helpers ────────────────────────────────────────
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 { return -x }
+  return x
+}
+
+fn clamp_f(x: Float, lo: Float, hi: Float) : Float {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}
+
+fn v3(x: Float, y: Float, z: Float) : Vec3 {
+  return Vec3 { x: x, y: y, z: z }
+}
+
+fn v3_sub(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn v3_cross(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  }
+}
+
+fn v3_norm(a: Vec3) : Float {
+  return sqrt_f(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+fn mat4_identity() : List<Float> {
+  return [
+  1.0, 0.0, 0.0, 0.0,
+  0.0, 1.0, 0.0, 0.0,
+  0.0, 0.0, 1.0, 0.0,
+  0.0, 0.0, 0.0, 1.0,
+  ]
+}
+
+fn mat4_mul(a: List<Float>, b: List<Float>) : List<Float> {
+  let out = []
+  for r in 0..4 {
+    for c in 0..4 {
+      let s = 0.0
+      for k in 0..4 {
+        let s = s + a[r * 4 + k] * b[k * 4 + c]
+      }
+      let out = push(out, s)
+    }
+  }
+  return out
+}
+
+fn dh_transform(link: DhLink, q_i: Float) : List<Float> {
+  let th = q_i + link.theta_offset
+  let ct = cos_f(th)
+  let st = sin_f(th)
+  let ca = cos_f(link.alpha)
+  let sa = sin_f(link.alpha)
+  return [
+  ct, -st * ca, st * sa, link.a * ct,
+  st, ct * ca, -ct * sa, link.a * st,
+  0.0, sa, ca, link.d,
+  0.0, 0.0, 0.0, 1.0,
+  ]
+}
+
+// ── Forward Kinematics & Geometric Jacobian ───────────────────────────────
+
+/// Compute Denavit-Hartenberg forward kinematics for an N-DOF serial arm.
+pub fn forward_kinematics(links: List<DhLink>, q: List<Float>) : Option<FkResult> {
+  let n = links.len()
+  if n < 1 || q.len() != n {
+    return Option::None
+  }
+  let t_acc = mat4_identity()
+  let origins = [v3(0.0, 0.0, 0.0)]
+  let axes = [v3(0.0, 0.0, 1.0)]
+
+  for i in 0..n {
+    let a_i = dh_transform(links[i], q[i])
+    let t_acc = mat4_mul(t_acc, a_i)
+    let p_i = v3(t_acc[3], t_acc[7], t_acc[11])
+    let z_i = v3(t_acc[2], t_acc[6], t_acc[10])
+    let origins = push(origins, p_i)
+    if i < n - 1 {
+      let axes = push(axes, z_i)
+    }
+  }
+
+  let ee = origins[n]
+  return Option::Some(FkResult {
+    ee_pos: ee,
+    link_positions: origins,
+    joint_axes: axes,
+  })
+}
+
+/// Compute the 6 x N geometric Jacobian (row-major flat list of length `6 * N`).
+pub fn compute_jacobian(links: List<DhLink>, q: List<Float>) : Option<List<Float>> {
+  let fk_opt = forward_kinematics(links, q)
+  if fk_opt.is_none() {
+    return Option::None
+  }
+  let fk = match fk_opt {
+    Option::Some(v) => v,
+    Option::None => FkResult { ee_pos: v3(0.0, 0.0, 0.0), link_positions: [], joint_axes: [] },
+  }
+  let n = links.len()
+  let jac = []
+  for r in 0..(6 * n) {
+    let jac = push(jac, 0.0)
+  }
+
+  for i in 0..n {
+    let p_i = fk.link_positions[i]
+    let z_i = fk.joint_axes[i]
+    let j_v = v3_cross(z_i, v3_sub(fk.ee_pos, p_i))
+    let jac = list_set(jac, 0 * n + i, j_v.x)
+    let jac = list_set(jac, 1 * n + i, j_v.y)
+    let jac = list_set(jac, 2 * n + i, j_v.z)
+    let jac = list_set(jac, 3 * n + i, z_i.x)
+    let jac = list_set(jac, 4 * n + i, z_i.y)
+    let jac = list_set(jac, 5 * n + i, z_i.z)
+  }
+  return Option::Some(jac)
+}
+
+fn solve_linear_system(a_in: List<Float>, b_in: List<Float>, m: Int) : Option<List<Float>> {
+  let a = a_in
+  let b = b_in
+  for k in 0..m {
+    // Partial pivot
+    let piv = k
+    let max_val = abs_f(a[k * m + k])
+    for r in (k + 1)..m {
+      let v = abs_f(a[r * m + k])
+      if v > max_val {
+        let max_val = v
+        let piv = r
+      }
+    }
+    if max_val < 0.000000000001 {
+      return Option::None
+    }
+    if piv != k {
+      for c in 0..m {
+        let tmp = a[k * m + c]
+        let a = list_set(a, k * m + c, a[piv * m + c])
+        let a = list_set(a, piv * m + c, tmp)
+      }
+      let bt = b[k]
+      let b = list_set(b, k, b[piv])
+      let b = list_set(b, piv, bt)
+    }
+    let diag = a[k * m + k]
+    for r in (k + 1)..m {
+      let factor = a[r * m + k] / diag
+      for c in k..m {
+        let a = list_set(a, r * m + c, a[r * m + c] - factor * a[k * m + c])
+      }
+      let b = list_set(b, r, b[r] - factor * b[k])
+    }
+  }
+  let x = []
+  for i in 0..m {
+    let x = push(x, 0.0)
+  }
+  for rev in 0..m {
+    let i = m - 1 - rev
+    let s = b[i]
+    for c in (i + 1)..m {
+      let s = s - a[i * m + c] * x[c]
+    }
+    let x = list_set(x, i, s / a[i * m + i])
+  }
+  return Option::Some(x)
+}
+
+/// Compute Yoshikawa manipulability `sqrt(det(J * J^T))` via Gaussian elimination.
+pub fn compute_manipulability(links: List<DhLink>, q: List<Float>) : Option<Float> {
+  let j_opt = compute_jacobian(links, q)
+  if j_opt.is_none() { return Option::None }
+  let j = match j_opt {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+  let n = links.len()
+  // J * J^T (6x6)
+  let jjt = []
+  for r in 0..6 {
+    for c in 0..6 {
+      let s = 0.0
+      for k in 0..n {
+        let s = s + j[r * n + k] * j[c * n + k]
+      }
+      let jjt = push(jjt, s)
+    }
+  }
+  // Determinant via upper triangularization
+  let a = jjt
+  let det = 1.0
+  for k in 0..6 {
+    let diag = a[k * 6 + k]
+    if abs_f(diag) < 0.000000000001 {
+      return Option::Some(0.0)
+    }
+    let det = det * diag
+    for r in (k + 1)..6 {
+      let factor = a[r * 6 + k] / diag
+      for c in k..6 {
+        let a = list_set(a, r * 6 + c, a[r * 6 + c] - factor * a[k * 6 + c])
+      }
+    }
+  }
+  if det <= 0.0 {
+    return Option::Some(0.0)
+  }
+  return Option::Some(sqrt_f(det))
+}
+
+// ── Damped Least Squares Inverse Kinematics ───────────────────────────────
+
+/// Solve positional Inverse Kinematics via Damped Least Squares (`lambda` damping) with joint limits.
+pub fn solve_ik_dls(links: List<DhLink>, q_init: List<Float>, target_pos: Vec3, damping: Float, max_iters: Int, tol: Float) : Option<IkResult> {
+  let n = links.len()
+  if n < 1 || q_init.len() != n || damping <= 0.0 || max_iters < 1 {
+    return Option::None
+  }
+
+  let q = q_init
+  let iters = 0
+  let converged = false
+  let err_norm = 999.0
+
+  for it in 0..max_iters {
+    if !converged {
+      let fk_opt = forward_kinematics(links, q)
+      let fk = match fk_opt {
+        Option::Some(v) => v,
+        Option::None => FkResult { ee_pos: v3(0.0, 0.0, 0.0), link_positions: [], joint_axes: [] },
+      }
+      let e = v3_sub(target_pos, fk.ee_pos)
+      let err_norm = v3_norm(e)
+      let iters = it + 1
+      if err_norm <= tol {
+        let converged = true
+      } else {
+        let j_opt = compute_jacobian(links, q)
+        let j = match j_opt {
+          Option::Some(v) => v,
+          Option::None => [],
+        }
+        // Position-only 3xN Jacobian J_p -> J_p * J_p^T + lambda^2 * I (3x3)
+        let a3 = []
+        for r in 0..3 {
+          for c in 0..3 {
+            let s = 0.0
+            for k in 0..n {
+              let s = s + j[r * n + k] * j[c * n + k]
+            }
+            let reg = if r == c { damping * damping } else { 0.0 }
+            let a3 = push(a3, s + reg)
+          }
+        }
+        let y_opt = solve_linear_system(a3, [e.x, e.y, e.z], 3)
+        if y_opt.is_some() {
+          let y = match y_opt {
+            Option::Some(v) => v,
+            Option::None => [0.0, 0.0, 0.0],
+          }
+          for i in 0..n {
+            let dq_i = j[0 * n + i] * y[0] + j[1 * n + i] * y[1] + j[2 * n + i] * y[2]
+            let q_next = clamp_f(q[i] + dq_i, links[i].q_min, links[i].q_max)
+            let q = list_set(q, i, q_next)
+          }
+        }
+      }
+    }
+  }
+
+  let manip = match compute_manipulability(links, q) {
+    Option::Some(m) => m,
+    Option::None => 0.0,
+  }
+
+  return Option::Some(IkResult {
+    q: q,
+    pos_error: err_norm,
+    manipulability: manip,
+    iterations: iters,
+    converged: converged,
+  })
+}
+
+// ── Deterministic RRT* Joint-Space Path Planning ──────────────────────────
+
+fn config_dist(a: List<Float>, b: List<Float>) : Float {
+  let n = a.len()
+  let s = 0.0
+  for i in 0..n {
+    let d = b[i] - a[i]
+    let s = s + d * d
+  }
+  return sqrt_f(s)
+}
+
+fn config_collision_free(links: List<DhLink>, q: List<Float>, obstacles: List<SphereObstacle>) : Bool {
+  let n = links.len()
+  for i in 0..n {
+    if q[i] < links[i].q_min || q[i] > links[i].q_max {
+      return false
+    }
+  }
+  let fk_opt = forward_kinematics(links, q)
+  if fk_opt.is_none() { return false }
+  let fk = match fk_opt {
+    Option::Some(v) => v,
+    Option::None => FkResult { ee_pos: v3(0.0, 0.0, 0.0), link_positions: [], joint_axes: [] },
+  }
+  let np = fk.link_positions.len()
+  let no = obstacles.len()
+  for pi in 1..np {
+    let pt = fk.link_positions[pi]
+    for oi in 0..no {
+      let obs = obstacles[oi]
+      if v3_norm(v3_sub(pt, obs.center)) <= obs.radius {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+fn steer_config(from: List<Float>, to: List<Float>, max_step: Float) : List<Float> {
+  let d = config_dist(from, to)
+  if d <= max_step || d <= 0.000000001 {
+    return to
+  }
+  let ratio = max_step / d
+  let n = from.len()
+  let out = []
+  for i in 0..n {
+    let out = push(out, from[i] + ratio * (to[i] - from[i]))
+  }
+  return out
+}
+
+/// Deterministic RRT* planner in joint configuration space with spherical obstacle checks.
+pub fn plan_rrt_star(links: List<DhLink>, q_start: List<Float>, q_goal: List<Float>, obstacles: List<SphereObstacle>, step_rad: Float, max_iters: Int) : Option<RrtPlanResult> {
+  let n = links.len()
+  if n < 1 || q_start.len() != n || q_goal.len() != n || step_rad <= 0.0 || max_iters < 1 {
+    return Option::None
+  }
+  if !config_collision_free(links, q_start, obstacles) || !config_collision_free(links, q_goal, obstacles) {
+    return Option::None
+  }
+
+  let nodes = [q_start]
+  let parents = [-1]
+  let costs = [0.0]
+  let goal_idx = -1
+  let seed = 1337
+
+  for it in 0..max_iters {
+    let seed = (seed * 1103515245 + 12345) % 2147483647
+    let sample = []
+    if it % 5 == 0 {
+      let sample = q_goal
+    } else {
+      for j in 0..n {
+        let seed = (seed * 1103515245 + 12345) % 2147483647
+        let u = int_to_float(seed % 10000) / 10000.0
+        let val = links[j].q_min + u * (links[j].q_max - links[j].q_min)
+        let sample = push(sample, val)
+      }
+    }
+
+    // Nearest node
+    let nn_idx = 0
+    let nn_dist = config_dist(nodes[0], sample)
+    let cur_len = nodes.len()
+    for ni in 1..cur_len {
+      let d = config_dist(nodes[ni], sample)
+      if d < nn_dist {
+        let nn_dist = d
+        let nn_idx = ni
+      }
+    }
+
+    let q_new = steer_config(nodes[nn_idx], sample, step_rad)
+    if config_collision_free(links, q_new, obstacles) {
+      let best_parent = nn_idx
+      let best_cost = costs[nn_idx] + config_dist(nodes[nn_idx], q_new)
+      let r_near = step_rad * 1.8
+
+      // Choose best parent in neighborhood
+      for ni in 0..cur_len {
+        let d = config_dist(nodes[ni], q_new)
+        if d <= r_near {
+          let cand_cost = costs[ni] + d
+          if cand_cost < best_cost {
+            let best_cost = cand_cost
+            let best_parent = ni
+          }
+        }
+      }
+
+      let new_idx = nodes.len()
+      let nodes = push(nodes, q_new)
+      let parents = push(parents, best_parent)
+      let costs = push(costs, best_cost)
+
+      // Rewire neighbors
+      for ni in 0..cur_len {
+        let d = config_dist(q_new, nodes[ni])
+        if d <= r_near && best_cost + d < costs[ni] {
+          let parents = list_set(parents, ni, new_idx)
+          let costs = list_set(costs, ni, best_cost + d)
+        }
+      }
+
+      if config_dist(q_new, q_goal) <= step_rad && goal_idx < 0 {
+        let goal_idx = nodes.len()
+        let nodes = push(nodes, q_goal)
+        let parents = push(parents, new_idx)
+        let costs = push(costs, best_cost + config_dist(q_new, q_goal))
+      }
+    }
+  }
+
+  if goal_idx < 0 {
+    return Option::Some(RrtPlanResult {
+      waypoints: [q_start],
+      total_cost: 0.0,
+      tree_nodes: nodes.len(),
+      goal_reached: false,
+    })
+  }
+
+  // Reconstruct path
+  let rev_path = []
+  let cur = goal_idx
+  for step in 0..(nodes.len() + 1) {
+    if cur >= 0 {
+      let rev_path = push(rev_path, nodes[cur])
+      let cur = parents[cur]
+    }
+  }
+  let path = []
+  let plen = rev_path.len()
+  for i in 0..plen {
+    let path = push(path, rev_path[plen - 1 - i])
+  }
+
+  return Option::Some(RrtPlanResult {
+    waypoints: path,
+    total_cost: costs[goal_idx],
+    tree_nodes: nodes.len(),
+    goal_reached: true,
+  })
+}
+
+// ── Static Joint Torque Envelope Check ────────────────────────────────────
+
+/// Verify static joint torques `tau = J^T * wrench` against per-joint torque limits.
+pub fn check_static_torques(links: List<DhLink>, q: List<Float>, wrench_6: List<Float>) : Option<TorqueCheckResult> {
+  let n = links.len()
+  if n < 1 || q.len() != n || wrench_6.len() != 6 {
+    return Option::None
+  }
+  let j_opt = compute_jacobian(links, q)
+  if j_opt.is_none() { return Option::None }
+  let j = match j_opt {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+
+  let torques = []
+  let peak = 0.0
+  let ok = true
+  for i in 0..n {
+    let tau = 0.0
+    for r in 0..6 {
+      let tau = tau + j[r * n + i] * wrench_6[r]
+    }
+    let torques = push(torques, tau)
+    let abs_tau = abs_f(tau)
+    if abs_tau > peak {
+      let peak = abs_tau
+    }
+    if abs_tau > links[i].max_torque_nm {
+      let ok = false
+    }
+  }
+
+  return Option::Some(TorqueCheckResult {
+    torques_nm: torques,
+    peak_torque_nm: peak,
+    within_limits: ok,
+  })
+}

@@ -1,0 +1,41 @@
+/// Adversarial & Conflict Suite (✕ PRUNED) for `@veyll/diff-myers`.
+
+use src::lib
+
+fn contains_marker(lines: List<String>, marker: String) : Bool {
+  for i in 0..lines.len() {
+    if lines[i] == marker {
+      return true
+    }
+  }
+  return false
+}
+
+test pruned_negative_hunks_and_conflicts {
+  // Negative HunkCount violates NonNegativeHunks -> commit pruned
+  apply_diff_step(-1, 0)
+  assert HunkCount(1) == 0
+
+  // Negative ConflictCount violates NonNegativeConflicts -> commit pruned
+  apply_diff_step(1, -2)
+  assert ConflictCount(2) == 0
+  assert HunkCount(2) == 0
+}
+
+test adversarial_3way_conflict_markers_and_mismatched_patch {
+  let base = ["header", "shared", "footer"]
+  let ours = ["header", "ours-edit", "footer"]
+  let theirs = ["header", "theirs-edit", "footer"]
+
+  let m = merge_3way(base, ours, theirs)
+  assert !m.clean
+  assert m.conflict_count == 1
+  assert contains_marker(m.lines, "<<<<<<< ours")
+  assert contains_marker(m.lines, "=======")
+  assert contains_marker(m.lines, ">>>>>>> theirs")
+
+  // Applying a patch to mismatched target lines must fail cleanly
+  let patch = make_patch(["a", "b"], ["a", "c"], "myers", 1)
+  assert patch_apply(["x", "y"], patch).is_none()
+  assert patch_apply(["a"], patch).is_none()
+}

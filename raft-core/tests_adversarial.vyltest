@@ -1,0 +1,34 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/raft-core`.
+
+use src::lib
+
+test pruned_raft_safety_violations {
+  // Decreasing term violates MonotonicTerm -> pruned
+  advance_term_and_elect(3, 1)
+  advance_term_and_elect(2, 1)
+  assert RaftCurrentTerm(2) == 3
+
+  // Two leaders in same term violates SingleLeaderPerTerm -> pruned
+  advance_term_and_elect(4, 2)
+  assert RaftLeadersInTerm(3) == 1
+
+  // Snapshot beyond commit_index (0) violates SnapshotWithinCommit -> pruned
+  compact_snapshot(5)
+  assert RaftSnapshotIndex(4) == 0
+}
+
+test adversarial_stale_vote_and_uncommitted_snapshot {
+  let n0 = raft_node_new(1, [1, 2, 3])
+  let n1 = start_pre_vote(n0)
+  let n2 = receive_pre_vote(n1, 2, true)
+  let n3 = receive_vote(n2, 2, 1, true)
+  let n4 = match leader_append(n3, 42, false) { Option::Some(x) => x, Option::None => n3 }
+
+  // Cannot compact uncommitted entry 1
+  assert compact_log_to_snapshot(n4, 1).is_none()
+  // Cannot commit without quorum
+  assert leader_advance_commit(n4, [1], 1).is_none()
+  // Stale term vote request rejected
+  let res = handle_vote_request(n4, 3, 0, 10, 10)
+  assert !res[1]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/amm-invariants"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Constant-product (xy=k), StableSwap amplification curves, concentrated-liquidity tick math bounds, LP share conservation, and TWAP manipulation ceilings."
+license = "MIT OR Apache-2.0"
+keywords = ["amm", "defi", "constant-product", "stableswap", "twap", "liquidity"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+ConstantProductNonDecreasing = "forall t: ReserveX(t) * ReserveY(t) >= InvariantK(t)"
+PositiveReserves = "forall t: ReserveX(t) > 0 && ReserveY(t) > 0"
+LpSharesNonNegative = "forall t: TotalLpShares(t) >= 0"
+TickBoundsOrdered = "forall t: TickLower(t) < TickUpper(t)"
+TickWithinProtocolBounds = "forall t: TickCurrent(t) >= -887272 && TickCurrent(t) <= 887272"
+TwapDeviationBounded = "forall t: SpotPriceBps(t) - TwapPriceBps(t) <= MaxTwapDevBps(t) && TwapPriceBps(t) - SpotPriceBps(t) <= MaxTwapDevBps(t)"
+PositiveInvariantK = "forall t: InvariantK(t) > 0"
+PositiveTwapCeiling = "forall t: MaxTwapDevBps(t) >= 0"

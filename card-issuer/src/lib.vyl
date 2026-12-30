@@ -1,0 +1,510 @@
+/// `@veyll/card-issuer` — Card Issuing & Authorization Engine (Weave).
+///
+/// Composes `@veyll/rate-limits`, `@veyll/ledger`, and `std::state_machine`:
+/// - Card authorization state machine (Pending -> Authorized -> Captured -> Settled | Reversed | Chargeback)
+/// - MCC allow/block rules and per-card velocity limits
+/// - Hold, partial/full capture, reversal, and chargeback lifecycle
+/// - Clearing settlement batch generation
+
+use std::collections
+use std::state_machine
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state CardTick(t) : Int = 0
+state CardBalanceTotal(t) : Int = 1000000
+state CardHoldsTotal(t) : Int = 0
+state CardSettledTotal(t) : Int = 0
+state CardChargebackTotal(t) : Int = 0
+state CardVelocityWindowAmt(t) : Int = 0
+state CardVelocityLimit(t) : Int = 500000
+
+constraint HoldsWithinBalance {
+  forall t: CardHoldsTotal(t) <= CardBalanceTotal(t)
+}
+
+constraint NonNegativeHolds {
+  forall t: CardHoldsTotal(t) >= 0
+}
+
+constraint NonNegativeSettled {
+  forall t: CardSettledTotal(t) >= 0
+}
+
+constraint VelocityWithinLimit {
+  forall t: CardVelocityWindowAmt(t) <= CardVelocityLimit(t)
+}
+
+constraint ChargebackBounded {
+  forall t: CardChargebackTotal(t) <= CardSettledTotal(t)
+}
+
+constraint MonotonicCardTick {
+  forall t: CardTick(t) >= 0
+}
+
+branch authorize_hold(amt: Int) {
+  commit ~> CardTick(t + 1) = CardTick(t) + 1
+  commit ~> CardHoldsTotal(t + 1) = CardHoldsTotal(t) + amt
+  commit ~> CardVelocityWindowAmt(t + 1) = CardVelocityWindowAmt(t) + amt
+  revert ~> CardTick(t + 1) = CardTick(t)
+  revert ~> CardHoldsTotal(t + 1) = CardHoldsTotal(t)
+  revert ~> CardVelocityWindowAmt(t + 1) = CardVelocityWindowAmt(t)
+}
+
+branch capture_hold(hold_amt: Int, capture_amt: Int) {
+  commit ~> CardTick(t + 1) = CardTick(t) + 1
+  commit ~> CardHoldsTotal(t + 1) = CardHoldsTotal(t) - hold_amt
+  commit ~> CardBalanceTotal(t + 1) = CardBalanceTotal(t) - capture_amt
+  commit ~> CardSettledTotal(t + 1) = CardSettledTotal(t) + capture_amt
+  revert ~> CardTick(t + 1) = CardTick(t)
+  revert ~> CardHoldsTotal(t + 1) = CardHoldsTotal(t)
+  revert ~> CardBalanceTotal(t + 1) = CardBalanceTotal(t)
+  revert ~> CardSettledTotal(t + 1) = CardSettledTotal(t)
+}
+
+branch file_chargeback(amt: Int) {
+  commit ~> CardTick(t + 1) = CardTick(t) + 1
+  commit ~> CardChargebackTotal(t + 1) = CardChargebackTotal(t) + amt
+  commit ~> CardBalanceTotal(t + 1) = CardBalanceTotal(t) + amt
+  revert ~> CardTick(t + 1) = CardTick(t)
+  revert ~> CardChargebackTotal(t + 1) = CardChargebackTotal(t)
+  revert ~> CardBalanceTotal(t + 1) = CardBalanceTotal(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum CardStatus {
+  Active,
+  Frozen,
+  Closed
+}
+
+pub enum AuthLifecycle {
+  Authorized,
+  Captured,
+  Reversed,
+  Settled,
+  ChargedBack,
+  Declined
+}
+
+pub struct CardAccount {
+  card_id: Int,
+  account_balance: Int,
+  active_holds: Int,
+  velocity_limit: Int,
+  velocity_used: Int,
+  window_start_ts: Int,
+  blocked_mccs: List<Int>,
+  card_status: CardStatus,
+}
+
+pub struct AuthTx {
+  auth_id: Int,
+  card_id: Int,
+  merchant_id: Int,
+  mcc: Int,
+  auth_amount: Int,
+  captured_amount: Int,
+  lifecycle: AuthLifecycle,
+  timestamp: Int,
+}
+
+pub struct SettlementRecord {
+  batch_id: Int,
+  auth_id: Int,
+  card_id: Int,
+  net_amount: Int,
+  interchange_bps: Int,
+}
+
+pub struct IssuerEngine {
+  cards: List<CardAccount>,
+  txs: List<AuthTx>,
+  settlements: List<SettlementRecord>,
+  window_duration: Int,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn issuer_new(window_duration: Int) : IssuerEngine {
+  return IssuerEngine {
+    cards: [],
+    txs: [],
+    settlements: [],
+    window_duration: window_duration
+  }
+}
+
+pub fn issue_card(
+eng: IssuerEngine,
+card_id: Int,
+initial_balance: Int,
+velocity_limit: Int,
+blocked_mccs: List<Int>
+) : Option<IssuerEngine> {
+  if initial_balance < 0 || velocity_limit <= 0 {
+    return Option::None
+  }
+  for i in 0..len(eng.cards) {
+    if eng.cards[i].card_id == card_id {
+      return Option::None
+    }
+  }
+  let c = CardAccount {
+    card_id: card_id,
+    account_balance: initial_balance,
+    active_holds: 0,
+    velocity_limit: velocity_limit,
+    velocity_used: 0,
+    window_start_ts: 0,
+    blocked_mccs: blocked_mccs,
+    card_status: CardStatus::Active
+  }
+  return Option::Some(IssuerEngine {
+    cards: push(eng.cards, c),
+    txs: eng.txs,
+    settlements: eng.settlements,
+    window_duration: eng.window_duration
+  })
+}
+
+pub fn is_mcc_blocked(blocked: List<Int>, mcc: Int) : Bool {
+  for i in 0..len(blocked) {
+    if blocked[i] == mcc {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn card_available_balance(c: CardAccount) : Int {
+  return c.account_balance - c.active_holds
+}
+
+// ── Authorization, Capture, Reversal, Chargeback ──────────────────────────
+
+pub fn authorize_tx(
+eng: IssuerEngine,
+auth_id: Int,
+card_id: Int,
+merchant_id: Int,
+mcc: Int,
+amount: Int,
+ts: Int
+) : Option<IssuerEngine> {
+  if amount <= 0 {
+    return Option::None
+  }
+  for i in 0..len(eng.txs) {
+    if eng.txs[i].auth_id == auth_id {
+      return Option::None
+    }
+  }
+  let c_idx = -1
+  for i in 0..len(eng.cards) {
+    if eng.cards[i].card_id == card_id {
+      let c_idx = i
+    }
+  }
+  if c_idx < 0 {
+    return Option::None
+  }
+  let card = eng.cards[c_idx]
+  let active = match card.card_status {
+    CardStatus::Active => true,
+    _ => false
+  }
+  if !active {
+    return Option::None
+  }
+  if is_mcc_blocked(card.blocked_mccs, mcc) {
+    let dec = AuthTx {
+      auth_id: auth_id,
+      card_id: card_id,
+      merchant_id: merchant_id,
+      mcc: mcc,
+      auth_amount: amount,
+      captured_amount: 0,
+      lifecycle: AuthLifecycle::Declined,
+      timestamp: ts
+    }
+    return Option::Some(IssuerEngine {
+      cards: eng.cards,
+      txs: push(eng.txs, dec),
+      settlements: eng.settlements,
+      window_duration: eng.window_duration
+    })
+  }
+
+  let reset_window = (ts - card.window_start_ts) >= eng.window_duration
+  let cur_vel = if reset_window { 0 } else { card.velocity_used }
+  let new_start = if reset_window { ts } else { card.window_start_ts }
+
+  if cur_vel + amount > card.velocity_limit {
+    return Option::None
+  }
+  if card_available_balance(card) < amount {
+    return Option::None
+  }
+
+  let updated_card = CardAccount {
+    card_id: card.card_id,
+    account_balance: card.account_balance,
+    active_holds: card.active_holds + amount,
+    velocity_limit: card.velocity_limit,
+    velocity_used: cur_vel + amount,
+    window_start_ts: new_start,
+    blocked_mccs: card.blocked_mccs,
+    card_status: card.card_status
+  }
+  let tx = AuthTx {
+    auth_id: auth_id,
+    card_id: card_id,
+    merchant_id: merchant_id,
+    mcc: mcc,
+    auth_amount: amount,
+    captured_amount: 0,
+    lifecycle: AuthLifecycle::Authorized,
+    timestamp: ts
+  }
+  return Option::Some(IssuerEngine {
+    cards: list_set(eng.cards, c_idx, updated_card),
+    txs: push(eng.txs, tx),
+    settlements: eng.settlements,
+    window_duration: eng.window_duration
+  })
+}
+
+pub fn capture_tx(eng: IssuerEngine, auth_id: Int, capture_amt: Int) : Option<IssuerEngine> {
+  if capture_amt <= 0 {
+    return Option::None
+  }
+  let t_idx = -1
+  for i in 0..len(eng.txs) {
+    if eng.txs[i].auth_id == auth_id {
+      let t_idx = i
+    }
+  }
+  if t_idx < 0 {
+    return Option::None
+  }
+  let tx = eng.txs[t_idx]
+  let is_auth = match tx.lifecycle {
+    AuthLifecycle::Authorized => true,
+    _ => false
+  }
+  if !is_auth || capture_amt > tx.auth_amount {
+    return Option::None
+  }
+  let c_idx = -1
+  for i in 0..len(eng.cards) {
+    if eng.cards[i].card_id == tx.card_id {
+      let c_idx = i
+    }
+  }
+  if c_idx < 0 {
+    return Option::None
+  }
+  let card = eng.cards[c_idx]
+  let updated_card = CardAccount {
+    card_id: card.card_id,
+    account_balance: card.account_balance - capture_amt,
+    active_holds: card.active_holds - tx.auth_amount,
+    velocity_limit: card.velocity_limit,
+    velocity_used: card.velocity_used,
+    window_start_ts: card.window_start_ts,
+    blocked_mccs: card.blocked_mccs,
+    card_status: card.card_status
+  }
+  let updated_tx = AuthTx {
+    auth_id: tx.auth_id,
+    card_id: tx.card_id,
+    merchant_id: tx.merchant_id,
+    mcc: tx.mcc,
+    auth_amount: tx.auth_amount,
+    captured_amount: capture_amt,
+    lifecycle: AuthLifecycle::Captured,
+    timestamp: tx.timestamp
+  }
+  return Option::Some(IssuerEngine {
+    cards: list_set(eng.cards, c_idx, updated_card),
+    txs: list_set(eng.txs, t_idx, updated_tx),
+    settlements: eng.settlements,
+    window_duration: eng.window_duration
+  })
+}
+
+pub fn reverse_tx(eng: IssuerEngine, auth_id: Int) : Option<IssuerEngine> {
+  let t_idx = -1
+  for i in 0..len(eng.txs) {
+    if eng.txs[i].auth_id == auth_id {
+      let t_idx = i
+    }
+  }
+  if t_idx < 0 {
+    return Option::None
+  }
+  let tx = eng.txs[t_idx]
+  let is_auth = match tx.lifecycle {
+    AuthLifecycle::Authorized => true,
+    _ => false
+  }
+  if !is_auth {
+    return Option::None
+  }
+  let c_idx = -1
+  for i in 0..len(eng.cards) {
+    if eng.cards[i].card_id == tx.card_id {
+      let c_idx = i
+    }
+  }
+  if c_idx < 0 {
+    return Option::None
+  }
+  let card = eng.cards[c_idx]
+  let updated_card = CardAccount {
+    card_id: card.card_id,
+    account_balance: card.account_balance,
+    active_holds: card.active_holds - tx.auth_amount,
+    velocity_limit: card.velocity_limit,
+    velocity_used: card.velocity_used,
+    window_start_ts: card.window_start_ts,
+    blocked_mccs: card.blocked_mccs,
+    card_status: card.card_status
+  }
+  let updated_tx = AuthTx {
+    auth_id: tx.auth_id,
+    card_id: tx.card_id,
+    merchant_id: tx.merchant_id,
+    mcc: tx.mcc,
+    auth_amount: tx.auth_amount,
+    captured_amount: 0,
+    lifecycle: AuthLifecycle::Reversed,
+    timestamp: tx.timestamp
+  }
+  return Option::Some(IssuerEngine {
+    cards: list_set(eng.cards, c_idx, updated_card),
+    txs: list_set(eng.txs, t_idx, updated_tx),
+    settlements: eng.settlements,
+    window_duration: eng.window_duration
+  })
+}
+
+pub fn run_settlement_batch(eng: IssuerEngine, batch_id: Int, interchange_bps: Int) : IssuerEngine {
+  let new_txs = eng.txs
+  let new_settles = eng.settlements
+  for i in 0..len(new_txs) {
+    let tx = new_txs[i]
+    let is_cap = match tx.lifecycle {
+      AuthLifecycle::Captured => true,
+      _ => false
+    }
+    if is_cap {
+      let fee = (tx.captured_amount * interchange_bps) / 10000
+      let net = tx.captured_amount - fee
+      let sr = SettlementRecord {
+        batch_id: batch_id,
+        auth_id: tx.auth_id,
+        card_id: tx.card_id,
+        net_amount: net,
+        interchange_bps: interchange_bps
+      }
+      let new_settles = push(new_settles, sr)
+      let stx = AuthTx {
+        auth_id: tx.auth_id,
+        card_id: tx.card_id,
+        merchant_id: tx.merchant_id,
+        mcc: tx.mcc,
+        auth_amount: tx.auth_amount,
+        captured_amount: tx.captured_amount,
+        lifecycle: AuthLifecycle::Settled,
+        timestamp: tx.timestamp
+      }
+      let new_txs = list_set(new_txs, i, stx)
+    }
+  }
+  return IssuerEngine {
+    cards: eng.cards,
+    txs: new_txs,
+    settlements: new_settles,
+    window_duration: eng.window_duration
+  }
+}
+
+pub fn process_chargeback(eng: IssuerEngine, auth_id: Int) : Option<IssuerEngine> {
+  let t_idx = -1
+  for i in 0..len(eng.txs) {
+    if eng.txs[i].auth_id == auth_id {
+      let t_idx = i
+    }
+  }
+  if t_idx < 0 {
+    return Option::None
+  }
+  let tx = eng.txs[t_idx]
+  let is_settled = match tx.lifecycle {
+    AuthLifecycle::Settled => true,
+    _ => false
+  }
+  if !is_settled {
+    return Option::None
+  }
+  let c_idx = -1
+  for i in 0..len(eng.cards) {
+    if eng.cards[i].card_id == tx.card_id {
+      let c_idx = i
+    }
+  }
+  if c_idx < 0 {
+    return Option::None
+  }
+  let card = eng.cards[c_idx]
+  let updated_card = CardAccount {
+    card_id: card.card_id,
+    account_balance: card.account_balance + tx.captured_amount,
+    active_holds: card.active_holds,
+    velocity_limit: card.velocity_limit,
+    velocity_used: card.velocity_used,
+    window_start_ts: card.window_start_ts,
+    blocked_mccs: card.blocked_mccs,
+    card_status: card.card_status
+  }
+  let updated_tx = AuthTx {
+    auth_id: tx.auth_id,
+    card_id: tx.card_id,
+    merchant_id: tx.merchant_id,
+    mcc: tx.mcc,
+    auth_amount: tx.auth_amount,
+    captured_amount: tx.captured_amount,
+    lifecycle: AuthLifecycle::ChargedBack,
+    timestamp: tx.timestamp
+  }
+  return Option::Some(IssuerEngine {
+    cards: list_set(eng.cards, c_idx, updated_card),
+    txs: list_set(eng.txs, t_idx, updated_tx),
+    settlements: eng.settlements,
+    window_duration: eng.window_duration
+  })
+}

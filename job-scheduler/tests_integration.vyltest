@@ -1,0 +1,79 @@
+/// Integration tests for `@veyll/job-scheduler`.
+
+use src::lib
+
+test dag_priority_dispatch_and_lease_lifecycle {
+  let sched = new_scheduler(2, 5000)
+  let j1 = make_job("extract", "0 * * * *", 5, [], 10000)
+  let j2 = make_job("load", "0 * * * *", 50, ["extract"], 10000)
+  let sched = register_job(sched, j1)
+  let sched = register_job(sched, j2)
+
+  // "load" has higher priority but depends on "extract"
+  let picked = pick_highest_priority_ready(sched, 100)
+  let picked_id = match picked { Option::Some(v) => v, Option::None => "" }
+  assert picked_id == "extract"
+
+  let lease = match grant_worker_lease(sched, "w1", "extract", 100) {
+    Option::Some(v) => v,
+    Option::None => WorkerLease { worker_id: "", job_id: "", acquired_ms: 0, expires_ms: 0, fencing_token: 0 },
+  }
+  let sched = commit_lease_and_start(sched, lease, 100)
+  enqueue_job()
+  acquire_lease()
+  start_job()
+
+  let sched = complete_job_execution(sched, "w1", "extract")
+  complete_job()
+  release_lease()
+
+  let next_picked = pick_highest_priority_ready(sched, 200)
+  let next_id = match next_picked { Option::Some(v) => v, Option::None => "" }
+  assert next_id == "load"
+}
+
+test retry_backoff_and_dead_letter_queue_routing {
+  let sched = new_scheduler(2, 5000)
+  let j1 = make_job("flaky", "*/5 * * * *", 10, [], 5000)
+  let sched = register_job(sched, j1)
+
+  let empty_lease = WorkerLease { worker_id: "", job_id: "", acquired_ms: 0, expires_ms: 0, fencing_token: 0 }
+  let l1 = match grant_worker_lease(sched, "w1", "flaky", 1000) { Option::Some(v) => v, Option::None => empty_lease }
+  let sched = commit_lease_and_start(sched, l1, 1000)
+  let sched = handle_job_failure(sched, "w1", "flaky", "timeout", 1100)
+  assert len(sched.dlq) == 0
+
+  let l2 = match grant_worker_lease(sched, "w1", "flaky", 3000) { Option::Some(v) => v, Option::None => empty_lease }
+  let sched = commit_lease_and_start(sched, l2, 3000)
+  let sched = handle_job_failure(sched, "w1", "flaky", "timeout", 3100)
+  assert len(sched.dlq) == 0
+
+  let l3 = match grant_worker_lease(sched, "w1", "flaky", 10000) { Option::Some(v) => v, Option::None => empty_lease }
+  let sched = commit_lease_and_start(sched, l3, 10000)
+  let sched = handle_job_failure(sched, "w1", "flaky", "oom", 10100)
+  assert len(sched.dlq) == 1
+  assert sched.dlq[0].reason == "oom"
+}
+
+test backfill_window_generation_and_sla_check {
+  let sched = new_scheduler(4, 3000)
+  let j1 = make_job("hourly", "0 * * * *", 10, [], 500)
+  let sched = register_job(sched, j1)
+  let sched = schedule_backfill(sched, "hourly", 0, 300, 100)
+  assert len(sched.backfills) == 4
+
+  start_backfill()
+  finish_backfill()
+
+  let lease = match grant_worker_lease(sched, "w1", "hourly", 100) {
+    Option::Some(v) => v,
+    Option::None => WorkerLease { worker_id: "", job_id: "", acquired_ms: 0, expires_ms: 0, fencing_token: 0 },
+  }
+  let sched = commit_lease_and_start(sched, lease, 100)
+  let running_job = match map_get(sched.jobs, "hourly") {
+    Option::Some(v) => v,
+    Option::None => j1,
+  }
+  assert(check_sla_breach(running_job, 800))
+  record_sla_violation()
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/rate-limiter"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Distributed multi-tier rate limiter (Token Bucket, GCRA, Sliding-Window Log) with tenant quota floors, shared burst borrowing, and CRDT G-Counter global sync."
+license = "MIT OR Apache-2.0"
+keywords = ["rate-limiter", "token-bucket", "gcra", "sliding-window", "multi-tenant", "crdt", "distributed"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/rate-limits" = { version = "1.0.0", path = "../rate-limits" }
+"@veyll/crdt-sets" = { version = "1.0.0", path = "../crdt-sets" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+
+[constraints]
+TokenBucketBounded = "forall t: BucketTokens(t) >= 0 && BucketTokens(t) <= BucketCapacity(t)"
+GcraTatValid = "forall t: GcraTat(t) >= 0"
+SlidingWindowCap = "forall t: WindowRequests(t) <= WindowLimit(t)"
+TenantShareConserved = "forall t: SharedPoolUsed(t) <= SharedPoolCap(t)"
+TenantFloorGuaranteed = "forall t: TenantReserved(t) >= TenantMinQuota(t)"

@@ -1,0 +1,223 @@
+/// `@veyll/schedule-laws` — Formal RCPSP & Crew-Scheduling Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::graph` and `std::time`.
+/// Covers:
+/// - Resource-Constrained Project Scheduling Problem (RCPSP) capacity envelopes
+/// - No-double-booking per worker/resource
+/// - Precedence DAG acyclicity & finish-before-start legality
+/// - Crew shift maximum duration regulations
+/// - Mandatory inter-shift rest-period laws
+
+use std::graph
+use std::time
+
+// ── Domain Structs ─────────────────────────────────────────────────────────
+
+pub struct TaskWindow {
+  task_id: String,
+  worker_id: Int,
+  start: Int,
+  end: Int,
+  resource_units: Int,
+}
+
+pub struct ShiftRule {
+  max_shift_ticks: Int,
+  min_rest_ticks: Int,
+}
+
+pub struct PrecedenceEdge {
+  pred: String,
+  succ: String,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ActiveWorkers(t) : Int = 0
+state WorkerCapacity(t) : Int = 10
+state ResourceDemand(t) : Int = 0
+state ResourceSupply(t) : Int = 100
+state DoubleBookedSlots(t) : Int = 0
+state PrecedenceViolations(t) : Int = 0
+state ShiftDurationTicks(t) : Int = 8
+state MaxShiftTicks(t) : Int = 12
+state RestPeriodTicks(t) : Int = 10
+state MinRestTicks(t) : Int = 8
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Resource demand at any tick must stay within `[0, ResourceSupply]`.
+constraint CapacityEnvelope {
+  forall t: ResourceDemand(t) >= 0 && ResourceDemand(t) <= ResourceSupply(t)
+}
+
+/// Active workers must not exceed available worker headcount capacity.
+constraint WorkerHeadcountBounded {
+  forall t: ActiveWorkers(t) >= 0 && ActiveWorkers(t) <= WorkerCapacity(t)
+}
+
+/// No worker or exclusive resource may be double-booked at any tick.
+constraint NoDoubleBooking {
+  forall t: DoubleBookedSlots(t) == 0
+}
+
+/// All precedence DAG edges must be acyclic and finish-before-start compliant.
+constraint PrecedenceDagLegal {
+  forall t: PrecedenceViolations(t) == 0
+}
+
+/// Crew shift duration must be positive and within regulated maximum shift ticks.
+constraint CrewShiftRegulation {
+  forall t: ShiftDurationTicks(t) > 0 && ShiftDurationTicks(t) <= MaxShiftTicks(t)
+}
+
+/// Inter-shift rest duration must meet or exceed mandatory minimum rest ticks.
+constraint RestPeriodLaw {
+  forall t: RestPeriodTicks(t) >= MinRestTicks(t)
+}
+
+// ── Pure Domain Validators & Calculators ───────────────────────────────────
+
+/// Convert `TaskWindow` into a normalized `TimeRange`.
+pub fn task_time_range(tw: TaskWindow) : TimeRange {
+  return time_range_new(tw.start, tw.end)
+}
+
+/// Return `true` if `tw` has valid non-empty bounds and non-negative resource demand.
+pub fn task_window_valid(tw: TaskWindow) : Bool {
+  return tw.start >= 0 && tw.end > tw.start && tw.resource_units >= 0 && tw.worker_id > 0
+}
+
+/// Return `true` if two `TaskWindow`s overlap in time.
+pub fn tasks_overlap(a: TaskWindow, b: TaskWindow) : Bool {
+  return time_range_overlaps(task_time_range(a), task_time_range(b))
+}
+
+/// Return `true` if no two tasks assigned to the same worker overlap in time.
+pub fn no_double_booking(tasks: List<TaskWindow>) : Bool {
+  let n = tasks.len()
+  for i in 0..n {
+    if !task_window_valid(tasks[i]) {
+      return false
+    }
+    for j in (i + 1)..n {
+      if tasks[i].worker_id == tasks[j].worker_id && tasks_overlap(tasks[i], tasks[j]) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Build a directed precedence `Graph` from `tasks` and `edges`.
+pub fn build_precedence_dag(tasks: List<TaskWindow>, edges: List<PrecedenceEdge>) : Graph {
+  let g = graph_new()
+  let n = tasks.len()
+  for i in 0..n {
+    let g = graph_add_node(g, tasks[i].task_id)
+  }
+  let m = edges.len()
+  for j in 0..m {
+    let e = edges[j]
+    let g = graph_add_edge(g, e.pred, e.succ)
+  }
+  return g
+}
+
+/// Return `true` if the precedence graph is acyclic (topologically sortable).
+pub fn precedence_dag_acyclic(g: Graph) : Bool {
+  return graph_topo_sort(g).is_ok()
+}
+
+fn find_task_end(tasks: List<TaskWindow>, id: String) : Option<Int> {
+  let n = tasks.len()
+  for i in 0..n {
+    if tasks[i].task_id == id {
+      return Option::Some(tasks[i].end)
+    }
+  }
+  return Option::None
+}
+
+fn find_task_start(tasks: List<TaskWindow>, id: String) : Option<Int> {
+  let n = tasks.len()
+  for i in 0..n {
+    if tasks[i].task_id == id {
+      return Option::Some(tasks[i].start)
+    }
+  }
+  return Option::None
+}
+
+/// Return `true` if the precedence graph is acyclic and every edge `pred -> succ` satisfies `pred.end <= succ.start`.
+pub fn precedence_order_valid(tasks: List<TaskWindow>, edges: List<PrecedenceEdge>) : Bool {
+  let g = build_precedence_dag(tasks, edges)
+  if !precedence_dag_acyclic(g) {
+    return false
+  }
+  let m = edges.len()
+  for i in 0..m {
+    let e = edges[i]
+    let p_end = find_task_end(tasks, e.pred)
+    let s_start = find_task_start(tasks, e.succ)
+    let ok = match p_end {
+      Option::Some(pe) => match s_start {
+        Option::Some(ss) => pe <= ss,
+        Option::None => false,
+      },
+      Option::None => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}
+
+/// Return `true` if aggregate resource demand never exceeds `max_resource` across `[0, horizon)`.
+pub fn rcpsp_capacity_respected(tasks: List<TaskWindow>, max_resource: Int, horizon: Int) : Bool {
+  if max_resource < 0 || horizon < 0 {
+    return false
+  }
+  let n = tasks.len()
+  for tick in 0..horizon {
+    let demand = 0
+    for i in 0..n {
+      let tw = tasks[i]
+      if time_range_contains(task_time_range(tw), tick) {
+        let demand = demand + tw.resource_units
+      }
+    }
+    if demand > max_resource {
+      return false
+    }
+  }
+  return true
+}
+
+/// Validate crew shift duration and mandatory rest period between consecutive shifts `a` then `b`.
+pub fn crew_shift_and_rest_valid(a: TaskWindow, b: TaskWindow, rule: ShiftRule) : Bool {
+  if rule.max_shift_ticks <= 0 || rule.min_rest_ticks < 0 {
+    return false
+  }
+  if !task_window_valid(a) || !task_window_valid(b) {
+    return false
+  }
+  let len_a = time_range_len(task_time_range(a))
+  let len_b = time_range_len(task_time_range(b))
+  if len_a > rule.max_shift_ticks || len_b > rule.max_shift_ticks {
+    return false
+  }
+  if a.worker_id == b.worker_id {
+    if a.end <= b.start {
+      return (b.start - a.end) >= rule.min_rest_ticks
+    } else {
+      if b.end <= a.start {
+        return (a.start - b.end) >= rule.min_rest_ticks
+      } else {
+        return false
+      }
+    }
+  }
+  return true
+}

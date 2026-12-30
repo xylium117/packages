@@ -1,0 +1,184 @@
+/// `@veyll/replication-laws` — Formal Raft-Style Log Replication & State-Machine Safety Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::sync` and `std::time`.
+/// Covers:
+/// - Election Safety: at most one leader elected per term
+/// - Leader Append-Only: leaders never overwrite or truncate their own log
+/// - Log Matching: equal `(index, term)` implies identical prefix up to `index`
+/// - Leader Completeness: committed entries appear in all future leaders' logs
+/// - State-Machine Safety: no two servers apply different commands at the same index
+/// - Lagging-Replica Catch-Up Bounds: replication lag and catch-up duration bounded
+
+use std::sync
+use std::time
+
+// ── Domain Structs ─────────────────────────────────────────────────────────
+
+pub struct LogEntry {
+  index: Int,
+  term: Int,
+  command_id: Int,
+}
+
+pub struct ReplicaState {
+  node_id: String,
+  current_term: Int,
+  commit_index: Int,
+  last_applied: Int,
+  log: List<LogEntry>,
+}
+
+pub struct ElectionResult {
+  term: Int,
+  ballot: Ballot,
+  elected_count: Int,
+}
+
+pub struct CatchUpWindow {
+  lag_entries: Int,
+  max_lag_entries: Int,
+  elapsed: Duration,
+  max_catchup: Duration,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ElectedLeadersInTerm(t) : Int = 1
+state LeaderLogLen(t) : Int = 1
+state PrevLeaderLogLen(t) : Int = 1
+state LogMatchMismatches(t) : Int = 0
+state MissingCommittedEntries(t) : Int = 0
+state StateMachineDivergence(t) : Int = 0
+state LeaderCommitIndex(t) : Int = 1
+state ReplicaAppliedIndex(t) : Int = 1
+state MaxReplicaLag(t) : Int = 10
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Election Safety: at most one leader can be elected in a given term.
+constraint ElectionSafety {
+  forall t: ElectedLeadersInTerm(t) <= 1 && ElectedLeadersInTerm(t) >= 0
+}
+
+/// Leader Append-Only: a leader's log length is monotonically non-decreasing.
+constraint LeaderAppendOnly {
+  forall t: LeaderLogLen(t) >= PrevLeaderLogLen(t)
+}
+
+/// Log Matching: if two logs share an entry with the same index and term, prefixes match.
+constraint LogMatchingProperty {
+  forall t: LogMatchMismatches(t) == 0
+}
+
+/// Leader Completeness: every committed entry is present in every higher-term leader's log.
+constraint LeaderCompleteness {
+  forall t: MissingCommittedEntries(t) == 0
+}
+
+/// State-Machine Safety: no two replicas ever apply different commands at the same log index.
+constraint StateMachineSafety {
+  forall t: StateMachineDivergence(t) == 0
+}
+
+/// Lagging-Replica Catch-Up Bound: follower applied index stays within `MaxReplicaLag` of leader commit.
+constraint ReplicaLagBounded {
+  forall t: LeaderCommitIndex(t) - ReplicaAppliedIndex(t) <= MaxReplicaLag(t)
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Validate Election Safety: at most 1 elected leader, and if 1 elected, ballot reached quorum.
+pub fn election_safety_valid(res: ElectionResult) : Bool {
+  if res.elected_count < 0 || res.elected_count > 1 {
+    return false
+  }
+  if res.elected_count == 1 {
+    return ballot_is_accepted(res.ballot) && !ballot_is_rejected(res.ballot)
+  }
+  return true
+}
+
+/// Validate Leader Append-Only: `after_log` has at least `before_log.len()` entries and preserves prefix identically.
+pub fn leader_append_only_valid(before_log: List<LogEntry>, after_log: List<LogEntry>) : Bool {
+  let nb = before_log.len()
+  let na = after_log.len()
+  if na < nb {
+    return false
+  }
+  let ok = true
+  for i in 0..nb {
+    let b = before_log[i]
+    let a = after_log[i]
+    if a.index != b.index || a.term != b.term || a.command_id != b.command_id {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate Log Matching across two logs: if any index `i` has `a[i].index == b[i].index && a[i].term == b[i].term`,
+/// then all entries `0..=i` must have identical `(index, term, command_id)`.
+pub fn log_matching_valid(a: List<LogEntry>, b: List<LogEntry>) : Bool {
+  let n = min(a.len(), b.len())
+  let highest_match = -1
+  for i in 0..n {
+    if a[i].index == b[i].index && a[i].term == b[i].term {
+      let highest_match = i
+    }
+  }
+  if highest_match < 0 {
+    return true
+  }
+  let ok = true
+  for j in 0..(highest_match + 1) {
+    if a[j].index != b[j].index || a[j].term != b[j].term || a[j].command_id != b[j].command_id {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate Leader Completeness: every committed entry from `committed` appears at the same
+/// `(index, term, command_id)` in `new_leader.log` (assuming `new_leader.current_term >= entry.term`).
+pub fn leader_completeness_valid(committed: List<LogEntry>, new_leader: ReplicaState) : Bool {
+  let nc = committed.len()
+  let nl = new_leader.log.len()
+  let ok = true
+  for i in 0..nc {
+    let ce = committed[i]
+    let found = false
+    for j in 0..nl {
+      let le = new_leader.log[j]
+      if le.index == ce.index && le.term == ce.term && le.command_id == ce.command_id {
+        let found = true
+      }
+    }
+    if !found {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate State-Machine Safety across two replicas up to `min(a.last_applied, b.last_applied)`.
+pub fn state_machine_safety_valid(a: ReplicaState, b: ReplicaState) : Bool {
+  let applied = min(a.last_applied, b.last_applied)
+  let bound = min(applied, min(a.log.len(), b.log.len()))
+  let ok = true
+  for i in 0..bound {
+    if a.log[i].index != b.log[i].index || a.log[i].command_id != b.log[i].command_id {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate lagging-replica catch-up bounds using `std::time::Duration`.
+pub fn replica_catchup_bounded(win: CatchUpWindow) : Bool {
+  if win.lag_entries < 0 || win.max_lag_entries < 0 {
+    return false
+  }
+  let lag_ok = win.lag_entries <= win.max_lag_entries
+  let time_ok = win.elapsed.ticks <= win.max_catchup.ticks
+  return lag_ok && time_ok
+}

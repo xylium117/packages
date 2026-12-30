@@ -1,0 +1,89 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/bloom-deterministic`.
+
+use std::hash
+use src::lib
+
+fn count_bloom_false_positives(bf: BloomFilter, seed: Int, probes: Int) : Int {
+  let rng = rng_from_seed(seed)
+  let fp = 0
+  for i in 0..probes {
+    let step = rng_next_int(rng)
+    let rng = step[0]
+    let k = "absent_" + hash_state(step[1])
+    if bloom_contains(bf, k) {
+      let fp = fp + 1
+    }
+  }
+  return fp
+}
+
+test property_bloom_zero_fn_merge_and_fpr_bound {
+  let bf_a = bloom_optimal(20, 0.01, 42)
+  let bf_a = bloom_insert(bloom_insert(bf_a, "alpha"), "beta")
+  let bf_b = bloom_optimal(20, 0.01, 42)
+  let bf_b = bloom_insert(bloom_insert(bf_b, "gamma"), "beta")
+
+  assert bloom_contains(bf_a, "alpha")
+  assert bloom_contains(bf_a, "beta")
+  assert bloom_estimated_fpr(bf_a) < 0.05
+
+  let merged = match bloom_merge(bf_a, bf_b) { Option::Some(v) => v, Option::None => bf_a }
+  assert bloom_contains(merged, "alpha")
+  assert bloom_contains(merged, "beta")
+  assert bloom_contains(merged, "gamma")
+
+  let inter = match bloom_intersect(bf_a, bf_b) { Option::Some(v) => v, Option::None => bf_a }
+  assert bloom_contains(inter, "beta")
+
+  let fps = count_bloom_false_positives(bf_a, 999, 50)
+  assert fps <= 5
+}
+
+test property_counting_bloom_insert_and_delete {
+  let cbf = cbloom_new(128, 4, 101)
+  let cbf = cbloom_insert(cbf, "tx1")
+  let cbf = cbloom_insert(cbf, "tx2")
+  assert cbloom_contains(cbf, "tx1")
+  assert cbloom_contains(cbf, "tx2")
+
+  let cbf = match cbloom_remove(cbf, "tx1") { Option::Some(v) => v, Option::None => cbf }
+  assert cbf.inserted == 1
+  assert cbloom_contains(cbf, "tx2")
+}
+
+test property_cuckoo_filter_insert_query_delete {
+  let cf = cuckoo_new(16, 4, 77, 32)
+  let cf = match cuckoo_insert(cf, "node_a") { Option::Some(v) => v, Option::None => cf }
+  let cf = match cuckoo_insert(cf, "node_b") { Option::Some(v) => v, Option::None => cf }
+  let cf = match cuckoo_insert(cf, "node_c") { Option::Some(v) => v, Option::None => cf }
+  assert cf.count == 3
+  assert cuckoo_contains(cf, "node_a")
+  assert cuckoo_contains(cf, "node_b")
+  assert cuckoo_contains(cf, "node_c")
+
+  let cf2 = match cuckoo_delete(cf, "node_b") { Option::Some(v) => v, Option::None => cf }
+  assert cf2.count == 2
+  assert !cuckoo_contains(cf2, "node_b")
+  assert cuckoo_contains(cf2, "node_a")
+}
+
+test property_xor_filter_peeling_and_lookup {
+  let keys = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
+  let xf = match xor_filter_build(keys, 555) {
+    Option::Some(v) => v,
+    Option::None => XorFilter { block_len: 4, seed: 555, fingerprints: [], count: 0 },
+  }
+  assert xf.count == 8
+  assert xor_filter_contains(xf, "k0")
+  assert xor_filter_contains(xf, "k3")
+  assert xor_filter_contains(xf, "k7")
+}
+
+test witness_reversible_filter_branches {
+  filter_init(64)
+  filter_insert(3)
+  filter_remove(1)
+  assert FilterCapacity(3) == 64
+  assert FilterTick(3) == 2
+  assert FilterItems(3) == 2
+}

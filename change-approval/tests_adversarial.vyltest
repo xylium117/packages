@@ -1,0 +1,42 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/change-approval`.
+
+use src::lib
+
+fn check_adversarial_approvals() : Bool {
+  let e0 = change_engine_new(2, ["a1", "a2"], ["bg1"], [])
+  let s_opt = submit_change(e0, "CHG-1", "core", "v2", "v1", "dev", 100)
+  if s_opt.is_none() { return false }
+  let e1 = match s_opt { Option::Some(e) => e, Option::None => e0 }
+
+  let unauth = approve_change(e1, "CHG-1", "attacker", 110)
+  let a1_opt = approve_change(e1, "CHG-1", "a1", 120)
+  if a1_opt.is_none() { return false }
+  let e2 = match a1_opt { Option::Some(e) => e, Option::None => e1 }
+
+  let dup_approve = approve_change(e2, "CHG-1", "a1", 130)
+  let early_deploy = execute_deploy(e2, "CHG-1", "ci", 140)
+  let unauth_bg = break_glass_deploy(e2, "CHG-1", "attacker", "fake sev1", 150)
+
+  return unauth.is_none() &&
+    dup_approve.is_none() &&
+    early_deploy.is_none() &&
+    unauth_bg.is_none() &&
+    verify_change_audit(e2)
+}
+
+test pruned_freeze_window_deploy_violation {
+  approve_deploy_branch(0)
+  assert ApprovedDeploys(1) == 1
+
+  approve_deploy_branch(1)
+  assert ApprovedDeploys(2) == 1
+  assert FreezeBlocked(2) == 0
+
+  break_glass_branch()
+  assert BreakGlassCount(3) == 1
+  assert AuditRecords(3) == 2
+}
+
+test adversarial_multisig_and_break_glass_guards {
+  assert check_adversarial_approvals()
+}

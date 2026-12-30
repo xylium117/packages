@@ -1,0 +1,85 @@
+/// Integration tests for `@veyll/mvcc-kv`.
+
+use src::lib
+
+fn setup_initial_balance() : MvccStore {
+  let s0 = mvcc_new()
+  let b1 = mvcc_begin(s0)
+  let s1 = b1[0]
+  let t1 = b1[1]
+  let s2 = match mvcc_put(s1, t1, "k1", "v1") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s1,
+  }
+  let s3 = match mvcc_put(s2, t1, "k2", "v2") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s2,
+  }
+  let s4 = match mvcc_commit(s3, t1) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s3,
+  }
+  return s4
+}
+
+test snapshot_isolation_and_read_your_writes {
+  let s = setup_initial_balance()
+  let b1 = mvcc_begin(s)
+  let s1 = b1[0]
+  let t2 = b1[1]
+  let b2 = mvcc_begin(s1)
+  let s2 = b2[0]
+  let t3 = b2[1]
+
+  // t2 updates k1 and commits.
+  let s3 = match mvcc_put(s2, t2, "k1", "v1_updated") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s2,
+  }
+  let s4 = match mvcc_commit(s3, t2) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s3,
+  }
+
+  // t3 still sees old snapshot "v1".
+  let gp = match mvcc_get(s4, t3, "k1") {
+    Result::Ok(pair) => pair,
+    Result::Err(_) => (s4, Option::None),
+  }
+  let s5 = gp[0]
+  let seen = gp[1]
+  let is_v1 = match seen {
+    Option::Some(v) => v == "v1",
+    Option::None => false,
+  }
+  assert is_v1
+  assert mvcc_invariants_hold(s5)
+}
+
+test tpc_prepare_commit_and_compaction {
+  let s = setup_initial_balance()
+  let b1 = mvcc_begin(s)
+  let s1 = b1[0]
+  let t2 = b1[1]
+  let s2 = match mvcc_put(s1, t2, "k1", "v1_new") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s1,
+  }
+  let s3 = match mvcc_prepare_2pc(s2, t2) {
+    Result::Ok(st) => st,
+    Result::Err(_) => s2,
+  }
+  let cp = match mvcc_commit(s3, t2) {
+    Result::Ok(pair) => pair,
+    Result::Err(_) => (s3, 0),
+  }
+  let s4 = cp[0]
+  let cts = cp[1]
+  assert cts > 0
+  let s5 = match mvcc_compact(s4, cts) {
+    Result::Ok(st) => st,
+    Result::Err(_) => s4,
+  }
+  assert s5.compact_runs == 1
+  assert s5.versions.len() == 2
+}

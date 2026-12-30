@@ -1,0 +1,17 @@
+[package]
+name = "@core/patricia-trie"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Canonical radix/Patricia Merkle trie with nibble compression, prefix proofs, state diffs, mark-and-sweep pruning, and deterministic snapshot serialization."
+license = "MIT OR Apache-2.0"
+keywords = ["patricia", "radix", "merkle-trie", "mpt", "nibble-compression", "pruning", "snapshot"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: TrieTick(t) >= 0"
+NonNegativeKeys = "forall t: TrieKeyCount(t) >= 0"
+NodesCoverKeys = "forall t: TrieNodeCount(t) >= TrieKeyCount(t)"
+RootIntegrity = "forall t: TrieRootValid(t) == 1"

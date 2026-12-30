@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/uuid-det"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Seeded deterministic UUIDv4/v7/v8, ULID, and Snowflake-tick ID generators with monotonic collision-free guarantees."
+license = "MIT OR Apache-2.0"
+keywords = ["uuid", "uuidv4", "uuidv7", "uuidv8", "ulid", "snowflake", "deterministic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: IdTick(t) >= 0"
+NonNegativeCount = "forall t: GeneratedCount(t) >= 0"
+NonNegativeTimestamp = "forall t: LastTimestampMs(t) >= 0"
+ValidSeq = "forall t: MonotonicSeq(t) >= 0"

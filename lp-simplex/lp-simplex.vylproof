@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x8359ea3a9d8aaeeedd21b73e8f2dc8d60ed986846d3073a03f8eade86d4fcc1b",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "SimplexPhase",
+  "value": {
+    "Int": 1
+  },
+  "root_hash": "0x3b4835da605cec19c76edfa9f0ae56a06ee0da9c2d5053b3db87ba6b3192f37e",
+  "proof": {
+    "key": "SimplexPhase",
+    "siblings": [
+      [
+        true,
+        2,
+        [
+          51,
+          142,
+          176,
+          13,
+          171,
+          147,
+          13,
+          8,
+          53,
+          59,
+          130,
+          112,
+          190,
+          239,
+          36,
+          212,
+          72,
+          103,
+          234,
+          20,
+          17,
+          236,
+          89,
+          124,
+          163,
+          66,
+          28,
+          168,
+          129,
+          47,
+          133,
+          29
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xc33e6584b7d9c7bbe23d58deff223b73f37a132f7830ecc0ba51054a47e05d63"
+}

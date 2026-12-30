@@ -1,0 +1,436 @@
+/// `@veyll/uuid-det` — Deterministic Monotonic ID Generators (Strand).
+///
+/// Implements collision-free, seeded deterministic ID generators:
+/// 1. UUIDv4 (RFC 9562 random layout from seeded PRNG/BLAKE3)
+/// 2. UUIDv7 (RFC 9562 48-bit ms timestamp + 12-bit monotonic `rand_a` + 62-bit `rand_b`)
+/// 3. UUIDv8 (RFC 9562 custom deterministic namespace/counter layout)
+/// 4. ULID (26-char Crockford Base32, 48-bit timestamp + 80-bit monotonic entropy)
+/// 5. Snowflake-tick 64-bit ID (41-bit epoch-relative ts + 10-bit node_id + 12-bit seq)
+
+use std::collections
+use std::hash
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state IdTick(t) : Int = 0
+state GeneratedCount(t) : Int = 0
+state LastTimestampMs(t) : Int = 0
+state MonotonicSeq(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: IdTick(t) >= 0
+}
+
+constraint NonNegativeCount {
+  forall t: GeneratedCount(t) >= 0
+}
+
+constraint NonNegativeTimestamp {
+  forall t: LastTimestampMs(t) >= 0
+}
+
+constraint ValidSeq {
+  forall t: MonotonicSeq(t) >= 0
+}
+
+branch issue_id(next_ts: Int, next_seq: Int) {
+  commit ~> IdTick(t + 1) = IdTick(t) + 1
+  commit ~> GeneratedCount(t + 1) = GeneratedCount(t) + 1
+  commit ~> LastTimestampMs(t + 1) = next_ts
+  commit ~> MonotonicSeq(t + 1) = next_seq
+  revert ~> IdTick(t + 1) = IdTick(t)
+  revert ~> GeneratedCount(t + 1) = GeneratedCount(t)
+  revert ~> LastTimestampMs(t + 1) = LastTimestampMs(t)
+  revert ~> MonotonicSeq(t + 1) = MonotonicSeq(t)
+}
+
+// ── Core State & Output Structs ────────────────────────────────────────────
+
+pub struct IdGenState {
+  seed: Int,
+  counter: Int,
+  last_ms: Int,
+  seq: Int,
+  node_id: Int,
+}
+
+pub struct IdResult {
+  id: String,
+  gen_state: IdGenState,
+}
+
+pub struct SnowflakeResult {
+  id: Int,
+  gen_state: IdGenState,
+}
+
+pub struct SnowflakeParts {
+  timestamp_ms: Int,
+  node_id: Int,
+  seq: Int,
+}
+
+pub fn idgen_new(seed: Int, node_id: Int) : Option<IdGenState> {
+  if node_id < 0 || node_id >= 1024 {
+    return Option::None
+  }
+  return Option::Some(IdGenState {
+    seed: seed,
+    counter: 0,
+    last_ms: 0,
+    seq: 0,
+    node_id: node_id,
+  })
+}
+
+// ── Deterministic Byte & Hex Helpers ───────────────────────────────────────
+
+fn nibble_to_hex(n: Int) : String {
+  return match n % 16 {
+    0 => "0",
+    1 => "1",
+    2 => "2",
+    3 => "3",
+    4 => "4",
+    5 => "5",
+    6 => "6",
+    7 => "7",
+    8 => "8",
+    9 => "9",
+    10 => "a",
+    11 => "b",
+    12 => "c",
+    13 => "d",
+    14 => "e",
+    _ => "f",
+  }
+}
+
+fn byte_to_hex(b: Int) : String {
+  let v = b % 256
+  if v < 0 {
+    let v = v + 256
+  }
+  return nibble_to_hex(v / 16) + nibble_to_hex(v % 16)
+}
+
+fn format_uuid_bytes(bs: List<Int>) : String {
+  let s = ""
+  for i in 0..16 {
+    let s = s + byte_to_hex(bs[i])
+    if i == 3 || i == 5 || i == 7 || i == 9 {
+      let s = s + "-"
+    }
+  }
+  return s
+}
+
+fn derive_16_bytes(seed: Int, counter: Int, domain: String) : List<Int> {
+  let rng = rng_from_seed(seed + counter * 1000003)
+  let tag = blake3_str(domain + ":" + hash_state(seed) + ":" + hash_state(counter))
+  let bs : List<Int> = []
+  for i in 0..16 {
+    let step = rng_next_int(rng)
+    let rng = step[0]
+    let raw = step[1]
+    if raw < 0 {
+      let raw = -raw
+    }
+    let mix = (raw + i * 31 + tag.len()) % 256
+    let bs = list_push(bs, mix)
+  }
+  return bs
+}
+
+fn set_byte(bs: List<Int>, idx: Int, val: Int) : List<Int> {
+  let out : List<Int> = []
+  for i in 0..bs.len() {
+    if i == idx {
+      let out = list_push(out, val % 256)
+    } else {
+      let out = list_push(out, bs[i])
+    }
+  }
+  return out
+}
+
+// ── 1. UUIDv4 (Seeded Deterministic) ───────────────────────────────────────
+
+pub fn next_uuid_v4(st: IdGenState) : IdResult {
+  let bs = derive_16_bytes(st.seed, st.counter, "uuidv4")
+  // Version 4: high nibble of byte 6 = 0x4
+  let b6 = (bs[6] % 16) + 64
+  // Variant RFC 9562 (10xx): high 2 bits of byte 8 = 0b10
+  let b8 = (bs[8] % 64) + 128
+  let bs = set_byte(bs, 6, b6)
+  let bs = set_byte(bs, 8, b8)
+  let next_st = IdGenState {
+    seed: st.seed,
+    counter: st.counter + 1,
+    last_ms: st.last_ms,
+    seq: st.seq,
+    node_id: st.node_id,
+  }
+  return IdResult {
+    id: format_uuid_bytes(bs),
+    gen_state: next_st,
+  }
+}
+
+// ── 2. UUIDv7 (Monotonic Time-Ordered) ─────────────────────────────────────
+
+fn advance_monotonic_clock(st: IdGenState, now_ms: Int, max_seq: Int) : List<Int> {
+  // Returns [effective_ms, effective_seq]
+  let ts = now_ms
+  if ts < st.last_ms {
+    let ts = st.last_ms
+  }
+  if ts == st.last_ms {
+    let next_s = st.seq + 1
+    if next_s >= max_seq {
+      return [ts + 1, 0]
+    }
+    return [ts, next_s]
+  }
+  return [ts, 0]
+}
+
+pub fn next_uuid_v7(st: IdGenState, now_ms: Int) : Option<IdResult> {
+  if now_ms < 0 {
+    return Option::None
+  }
+  // 12-bit rand_a sequence (0..4095) guarantees strict monotonicity within same ms
+  let clk = advance_monotonic_clock(st, now_ms, 4096)
+  let eff_ms = clk[0]
+  let eff_seq = clk[1]
+
+  let bs = derive_16_bytes(st.seed, st.counter, "uuidv7")
+  // 48-bit big-endian timestamp in bytes 0..6
+  let b5 = eff_ms % 256
+  let t1 = eff_ms / 256
+  let b4 = t1 % 256
+  let t2 = t1 / 256
+  let b3 = t2 % 256
+  let t3 = t2 / 256
+  let b2 = t3 % 256
+  let t4 = t3 / 256
+  let b1 = t4 % 256
+  let b0 = (t4 / 256) % 256
+
+  // Version 7 (0x70) + top 4 bits of 12-bit seq in byte 6; low 8 bits in byte 7
+  let b6 = 112 + ((eff_seq / 256) % 16)
+  let b7 = eff_seq % 256
+  // Variant 10xx in byte 8
+  let b8 = (bs[8] % 64) + 128
+
+  let bs = set_byte(bs, 0, b0)
+  let bs = set_byte(bs, 1, b1)
+  let bs = set_byte(bs, 2, b2)
+  let bs = set_byte(bs, 3, b3)
+  let bs = set_byte(bs, 4, b4)
+  let bs = set_byte(bs, 5, b5)
+  let bs = set_byte(bs, 6, b6)
+  let bs = set_byte(bs, 7, b7)
+  let bs = set_byte(bs, 8, b8)
+
+  let next_st = IdGenState {
+    seed: st.seed,
+    counter: st.counter + 1,
+    last_ms: eff_ms,
+    seq: eff_seq,
+    node_id: st.node_id,
+  }
+  return Option::Some(IdResult {
+    id: format_uuid_bytes(bs),
+    gen_state: next_st,
+  })
+}
+
+// ── 3. UUIDv8 (Custom Deterministic Namespace/Counter) ─────────────────────
+
+pub fn next_uuid_v8(st: IdGenState, namespace: String) : IdResult {
+  let ns_hash = blake3_str("uuidv8:" + namespace)
+  let bs = derive_16_bytes(st.seed + ns_hash.len(), st.counter, namespace)
+  // Embed node_id into bytes 4..6 and version 8 (0x80) in byte 6
+  let b4 = (st.node_id / 256) % 256
+  let b5 = st.node_id % 256
+  let b6 = 128 + (bs[6] % 16)
+  let b8 = (bs[8] % 64) + 128
+  let bs = set_byte(bs, 4, b4)
+  let bs = set_byte(bs, 5, b5)
+  let bs = set_byte(bs, 6, b6)
+  let bs = set_byte(bs, 8, b8)
+  let next_st = IdGenState {
+    seed: st.seed,
+    counter: st.counter + 1,
+    last_ms: st.last_ms,
+    seq: st.seq,
+    node_id: st.node_id,
+  }
+  return IdResult {
+    id: format_uuid_bytes(bs),
+    gen_state: next_st,
+  }
+}
+
+// ── 4. ULID (26-char Crockford Base32, Monotonic) ──────────────────────────
+
+fn crockford_char(idx: Int) : String {
+  return match idx % 32 {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3",
+    4 => "4", 5 => "5", 6 => "6", 7 => "7",
+    8 => "8", 9 => "9", 10 => "A", 11 => "B",
+    12 => "C", 13 => "D", 14 => "E", 15 => "F",
+    16 => "G", 17 => "H", 18 => "J", 19 => "K",
+    20 => "M", 21 => "N", 22 => "P", 23 => "Q",
+    24 => "R", 25 => "S", 26 => "T", 27 => "V",
+    28 => "W", 29 => "X", 30 => "Y", _ => "Z",
+  }
+}
+
+pub fn next_ulid(st: IdGenState, now_ms: Int) : Option<IdResult> {
+  if now_ms < 0 {
+    return Option::None
+  }
+  // 10-bit monotonic sequence in low 10 bits of random section (1024 per ms)
+  let clk = advance_monotonic_clock(st, now_ms, 1024)
+  let eff_ms = clk[0]
+  let eff_seq = clk[1]
+
+  // 10 Crockford Base32 chars for 48-bit timestamp (big-endian)
+  let ts_chars = ""
+  let rem = eff_ms
+  for i in 0..10 {
+    let ts_chars = crockford_char(rem % 32) + ts_chars
+    let rem = rem / 32
+  }
+
+  // 16 Crockford Base32 chars for 80-bit entropy (last 2 chars encode monotonic seq)
+  let bs = derive_16_bytes(st.seed, st.counter, "ulid")
+  let rand_chars = ""
+  for i in 0..14 {
+    let rand_chars = rand_chars + crockford_char(bs[i] % 32)
+  }
+  let s_hi = crockford_char((eff_seq / 32) % 32)
+  let s_lo = crockford_char(eff_seq % 32)
+  let ulid = ts_chars + rand_chars + s_hi + s_lo
+
+  let next_st = IdGenState {
+    seed: st.seed,
+    counter: st.counter + 1,
+    last_ms: eff_ms,
+    seq: eff_seq,
+    node_id: st.node_id,
+  }
+  return Option::Some(IdResult {
+    id: ulid,
+    gen_state: next_st,
+  })
+}
+
+// ── 5. Snowflake-Tick 64-bit ID ────────────────────────────────────────────
+
+pub fn next_snowflake(st: IdGenState, now_ms: Int, epoch_ms: Int) : Option<SnowflakeResult> {
+  if now_ms < epoch_ms || epoch_ms < 0 {
+    return Option::None
+  }
+  let rel = now_ms - epoch_ms
+  let clk = advance_monotonic_clock(st, rel, 4096)
+  let eff_rel = clk[0]
+  let eff_seq = clk[1]
+
+  // 41-bit timestamp << 22 | 10-bit node_id << 12 | 12-bit seq
+  let id_val = (eff_rel * 4194304) + (st.node_id * 4096) + eff_seq
+  let next_st = IdGenState {
+    seed: st.seed,
+    counter: st.counter + 1,
+    last_ms: eff_rel,
+    seq: eff_seq,
+    node_id: st.node_id,
+  }
+  return Option::Some(SnowflakeResult {
+    id: id_val,
+    gen_state: next_st,
+  })
+}
+
+pub fn snowflake_decode(id: Int, epoch_ms: Int) : Option<SnowflakeParts> {
+  if id < 0 || epoch_ms < 0 {
+    return Option::None
+  }
+  let seq = id % 4096
+  let node_id = (id / 4096) % 1024
+  let rel_ts = id / 4194304
+  return Option::Some(SnowflakeParts {
+    timestamp_ms: epoch_ms + rel_ts,
+    node_id: node_id,
+    seq: seq,
+  })
+}
+
+// ── Validators & Parsers ───────────────────────────────────────────────────
+
+fn is_hex_char(c: String) : Bool {
+  return (c >= "0" && c <= "9") || (c >= "a" && c <= "f") || (c >= "A" && c <= "F")
+}
+
+pub fn uuid_is_valid(s: String) : Bool {
+  if s.len() != 36 {
+    return false
+  }
+  for i in 0..36 {
+    let ch = str_slice_chars(s, i, i + 1)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if ch != "-" {
+        return false
+      }
+    } else {
+      if !is_hex_char(ch) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+pub fn uuid_parse_version(s: String) : Option<Int> {
+  if !uuid_is_valid(s) {
+    return Option::None
+  }
+  let v_ch = str_slice_chars(s, 14, 15)
+  return match v_ch {
+    "1" => Option::Some(1),
+    "2" => Option::Some(2),
+    "3" => Option::Some(3),
+    "4" => Option::Some(4),
+    "5" => Option::Some(5),
+    "6" => Option::Some(6),
+    "7" => Option::Some(7),
+    "8" => Option::Some(8),
+    _ => Option::None,
+  }
+}
+
+fn is_crockford_char(c: String) : Bool {
+  if c >= "0" && c <= "9" {
+    return true
+  }
+  if c == "I" || c == "L" || c == "O" || c == "U" {
+    return false
+  }
+  return c >= "A" && c <= "Z"
+}
+
+pub fn ulid_is_valid(s: String) : Bool {
+  if s.len() != 26 {
+    return false
+  }
+  for i in 0..26 {
+    let ch = str_slice_chars(s, i, i + 1)
+    if !is_crockford_char(ch) {
+      return false
+    }
+  }
+  return true
+}

@@ -1,0 +1,46 @@
+/// Integration tests for `@veyll/multisig-policy`.
+
+use src::lib
+
+fn default_engine() : MultisigEngine {
+  let tiers = [
+    SpendingTier { name: "standard", max_amount: 1000, required_m: 2, timelock_ticks: 20 },
+    SpendingTier { name: "whale", max_amount: 50000, required_m: 3, timelock_ticks: 100 },
+  ]
+  return ms_new(["alice", "bob", "carol", "dave"], tiers)
+}
+
+test m_of_n_delegation_and_timelock_execution {
+  let e0 = default_engine()
+  let e1 = match ms_delegate(e0, "carol", "erin", 500) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e0,
+  }
+  let e2 = match ms_submit_proposal(e1, "p-100", 25000, 100, 300) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e1,
+  }
+  let e3 = match ms_approve(e2, "p-100", "alice", 105) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e2,
+  }
+  let e4 = match ms_approve(e3, "p-100", "bob", 106) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e3,
+  }
+  // erin signs on behalf of carol via active delegation.
+  let e5 = match ms_approve(e4, "p-100", "erin", 107) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e4,
+  }
+  let ep = match ms_execute(e5, "p-100", 200) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e5, ProofReceipt { prop_id: "", amount: 0, tier_name: "", executed_at: 0, signer_count: 0, receipt_hash: "" }),
+  }
+  let e6 = ep[0]
+  let rcpt = ep[1]
+  assert rcpt.tier_name == "whale"
+  assert rcpt.signer_count == 3
+  assert e6.receipts.len() == 1
+  assert ms_invariants_hold(e6)
+}

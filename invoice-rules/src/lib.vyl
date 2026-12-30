@@ -1,0 +1,243 @@
+/// `@veyll/invoice-rules` — Formal Invoicing, Credit Note & Payment Allocation Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::collections`.
+
+use std::decimal
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum InvoiceStatus {
+  Draft,
+  Issued,
+  PartiallyPaid,
+  Paid,
+  Voided,
+}
+
+pub struct LineItem {
+  line_id: Int,
+  quantity: Int,
+  unit_price: Decimal,
+  discount: Decimal,
+  tax_amount: Decimal,
+  line_total: Decimal,
+  currency_code: Int,
+}
+
+pub struct Invoice {
+  invoice_id: Int,
+  invoice_number: String,
+  currency_code: Int,
+  status: InvoiceStatus,
+  subtotal: Decimal,
+  discount_total: Decimal,
+  tax_total: Decimal,
+  grand_total: Decimal,
+  lines: List<LineItem>,
+}
+
+pub struct CreditNote {
+  credit_note_id: Int,
+  linked_invoice_id: Int,
+  currency_code: Int,
+  amount: Decimal,
+}
+
+pub struct PaymentAllocation {
+  payment_id: Int,
+  invoice_id: Int,
+  currency_code: Int,
+  amount: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state InvoiceSubtotal(t) : Int = 10000
+state InvoiceDiscount(t) : Int = 1000
+state InvoiceTax(t) : Int = 900
+state InvoiceTotal(t) : Int = 9900
+state PaidAmount(t) : Int = 0
+state CreditApplied(t) : Int = 0
+state CurrencyMismatchCount(t) : Int = 0
+state DuplicateInvoiceCount(t) : Int = 0
+state IsIssued(t) : Int = 0
+state LineEditDelta(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Invoice grand total must exactly equal subtotal minus discount plus tax.
+constraint InvoiceTotalExact {
+  forall t: InvoiceSubtotal(t) - InvoiceDiscount(t) + InvoiceTax(t) == InvoiceTotal(t)
+}
+
+/// All invoice monetary aggregates must be non-negative.
+constraint NonNegativeInvoiceAmounts {
+  forall t: InvoiceSubtotal(t) >= 0 && InvoiceDiscount(t) >= 0 && InvoiceTax(t) >= 0 && InvoiceTotal(t) >= 0
+}
+
+/// Cumulative payments and credit notes cannot exceed the invoice total.
+constraint PaymentAllocationBounded {
+  forall t: PaidAmount(t) + CreditApplied(t) <= InvoiceTotal(t)
+}
+
+/// Applied credit notes cannot exceed the invoice total.
+constraint CreditNoteBounded {
+  forall t: CreditApplied(t) <= InvoiceTotal(t)
+}
+
+/// All lines, payments, and credit notes must match the locked invoice currency.
+constraint CurrencyLocked {
+  forall t: CurrencyMismatchCount(t) == 0
+}
+
+/// Invoice numbers must be globally unique without duplicates.
+constraint NoDuplicateInvoices {
+  forall t: DuplicateInvoiceCount(t) == 0
+}
+
+/// Once an invoice is issued, line items and totals cannot be mutated.
+constraint IssuedInvoiceImmutable {
+  forall t: IsIssued(t) == 0 || LineEditDelta(t) == 0
+}
+
+/// Total discount cannot exceed invoice subtotal.
+constraint DiscountBoundedBySubtotal {
+  forall t: InvoiceDiscount(t) <= InvoiceSubtotal(t)
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Verify a single invoice line item's quantity, non-negative amounts, and exact line total.
+pub fn line_item_valid(item: LineItem) : Bool {
+  if item.quantity <= 0 {
+    return false
+  }
+  if dec_is_negative(item.unit_price) || dec_is_negative(item.discount) || dec_is_negative(item.tax_amount) {
+    return false
+  }
+  let gross = dec_mul(decimal_from_int(item.quantity), item.unit_price)
+  if dec_gt(item.discount, gross) {
+    return false
+  }
+  let expected = dec_add(dec_sub(gross, item.discount), item.tax_amount)
+  return dec_eq(item.line_total, expected)
+}
+
+/// Verify invoice line-item summation, tax/discount reconciliation, and currency lock.
+pub fn invoice_totals_reconciled(inv: Invoice) : Bool {
+  let n = inv.lines.len()
+  if n == 0 || inv.currency_code <= 0 {
+    return false
+  }
+  let sum_sub = decimal_zero()
+  let sum_disc = decimal_zero()
+  let sum_tax = decimal_zero()
+  let sum_total = decimal_zero()
+  for i in 0..n {
+    let ln = inv.lines[i]
+    if ln.currency_code != inv.currency_code {
+      return false
+    }
+    if !line_item_valid(ln) {
+      return false
+    }
+    let gross = dec_mul(decimal_from_int(ln.quantity), ln.unit_price)
+    let sum_sub = dec_add(sum_sub, gross)
+    let sum_disc = dec_add(sum_disc, ln.discount)
+    let sum_tax = dec_add(sum_tax, ln.tax_amount)
+    let sum_total = dec_add(sum_total, ln.line_total)
+  }
+  if !dec_eq(inv.subtotal, sum_sub) || !dec_eq(inv.discount_total, sum_disc) {
+    return false
+  }
+  if !dec_eq(inv.tax_total, sum_tax) || !dec_eq(inv.grand_total, sum_total) {
+    return false
+  }
+  return dec_eq(inv.grand_total, dec_add(dec_sub(inv.subtotal, inv.discount_total), inv.tax_total))
+}
+
+/// Verify a credit note links to an issued/active invoice with matching currency and bounded amount.
+pub fn credit_note_valid(cn: CreditNote, inv: Invoice) : Bool {
+  if cn.linked_invoice_id != inv.invoice_id || cn.currency_code != inv.currency_code {
+    return false
+  }
+  if !dec_is_positive(cn.amount) || dec_gt(cn.amount, inv.grand_total) {
+    return false
+  }
+  return match inv.status {
+    InvoiceStatus::Draft => false,
+    InvoiceStatus::Voided => false,
+    InvoiceStatus::Issued => true,
+    InvoiceStatus::PartiallyPaid => true,
+    InvoiceStatus::Paid => true,
+  }
+}
+
+/// Verify partial payments and credit notes match invoice currency and do not overpay `inv.grand_total`.
+pub fn payment_allocations_valid(
+inv: Invoice,
+payments: List<PaymentAllocation>,
+credits: List<CreditNote>
+) : Bool {
+  let paid = decimal_zero()
+  let np = payments.len()
+  for i in 0..np {
+    let p = payments[i]
+    if p.invoice_id != inv.invoice_id || p.currency_code != inv.currency_code {
+      return false
+    }
+    if !dec_is_positive(p.amount) {
+      return false
+    }
+    let paid = dec_add(paid, p.amount)
+  }
+  let credited = decimal_zero()
+  let nc = credits.len()
+  for j in 0..nc {
+    let c = credits[j]
+    if !credit_note_valid(c, inv) {
+      return false
+    }
+    let credited = dec_add(credited, c.amount)
+  }
+  return dec_le(dec_add(paid, credited), inv.grand_total)
+}
+
+/// Verify no duplicate invoice numbers exist in a ledger batch.
+pub fn invoice_numbers_unique(numbers: List<String>) : Bool {
+  let seen = strset_new()
+  let n = numbers.len()
+  for i in 0..n {
+    let num = numbers[i]
+    if strset_contains(seen, num) {
+      return false
+    }
+    let seen = strset_insert(seen, num)
+  }
+  return true
+}
+
+/// Verify an issued invoice's financial fields and currency cannot be altered.
+pub fn issued_invoice_immutable(before: Invoice, after: Invoice) : Bool {
+  let is_draft = match before.status {
+    InvoiceStatus::Draft => true,
+    InvoiceStatus::Issued => false,
+    InvoiceStatus::PartiallyPaid => false,
+    InvoiceStatus::Paid => false,
+    InvoiceStatus::Voided => false,
+  }
+  if is_draft {
+    return true
+  }
+  if before.invoice_id != after.invoice_id || before.currency_code != after.currency_code {
+    return false
+  }
+  if before.lines.len() != after.lines.len() {
+    return false
+  }
+  return dec_eq(before.subtotal, after.subtotal)
+  && dec_eq(before.discount_total, after.discount_total)
+  && dec_eq(before.tax_total, after.tax_total)
+  && dec_eq(before.grand_total, after.grand_total)
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/treasury-ops"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Cash-pooling, automated sweep trees, FX hedging schedules, liquidity forecasting, and payment-rail routing."
+license = "MIT OR Apache-2.0"
+keywords = ["treasury", "cash-pooling", "sweeps", "fx-hedging", "liquidity", "payment-rails"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/budget-caps" = { version = "1.0.0", path = "../budget-caps" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+"@veyll/max-flow" = { version = "1.0.0", path = "../max-flow" }
+
+[constraints]
+PoolConservation = "forall t: PoolEndBalance(t) == PoolStartBalance(t) + NetInflows(t) - NetOutflows(t)"
+SweepTargetMaintained = "forall t: TargetAccountBalance(t) >= MinOperatingBuffer(t)"
+HedgeCoverageBounded = "forall t: HedgedExposure(t) <= GrossFxExposure(t)"
+RailCapacityRespected = "forall t: RailRoutedAmount(t) <= RailDailyCap(t)"
+ForecastLiquidityPositive = "forall t: ForecastClosingCash(t) >= 0"

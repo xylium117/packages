@@ -1,0 +1,38 @@
+/// Integration & Replay Verification Suite for `@veyll/secrets-vault`.
+
+use src::lib
+
+fn unwrap_v_int(opt: Option<VaultState>, fb: VaultState) : VaultState {
+  return match opt {
+    Option::Some(v) => v,
+    Option::None => fb,
+  }
+}
+
+fn is_revoked_lease(st: LeaseStatus) : Bool {
+  return match st {
+    LeaseStatus::Revoked => true,
+    LeaseStatus::Active => false,
+    LeaseStatus::Expired => false,
+  }
+}
+
+fn check_lease_revocation_cascade() : Bool {
+  let v0 = vault_new(2, ["s1", "s2", "s3"])
+  let v1 = unwrap_v_int(submit_unseal_share(v0, "s1", "op1", 10), v0)
+  let v2 = unwrap_v_int(submit_unseal_share(v1, "s2", "op2", 20), v1)
+  let v3 = unwrap_v_int(issue_dynamic_lease(v2, "L-ROOT", "db-admin", "", 5000, "svc", 30), v2)
+  let v4 = unwrap_v_int(issue_dynamic_lease(v3, "L-CHILD-1", "ro-worker", "L-ROOT", 2000, "svc", 40), v3)
+  let v5 = unwrap_v_int(issue_dynamic_lease(v4, "L-CHILD-2", "sub-worker", "L-CHILD-1", 1000, "svc", 50), v4)
+  let v6 = unwrap_v_int(revoke_lease_cascade(v5, "L-ROOT", "sec-ops", 60), v5)
+
+  let c2_revoked = match map_get(v6.leases, "L-CHILD-2") {
+    Option::Some(l) => is_revoked_lease(l.status),
+    Option::None => false,
+  }
+  return c2_revoked && verify_vault_audit(v6)
+}
+
+test integration_lease_revocation_cascade {
+  assert check_lease_revocation_cascade()
+}

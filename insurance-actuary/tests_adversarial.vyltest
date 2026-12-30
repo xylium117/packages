@@ -1,0 +1,37 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/insurance-actuary`.
+
+use src::lib
+
+test pruned_solvency_and_reserve_violations {
+  // Negative reserve violates NonNegativeReserves -> pruned
+  adjust_ibnr_reserve(-100)
+  assert ActuaryTotalReserves(1) == 0
+
+  // Reserve exceeding Surplus + WrittenPremium (5000000) violates SolvencyCapitalHolds -> pruned
+  adjust_ibnr_reserve(6000000)
+  assert ActuaryTotalReserves(2) == 0
+
+  // Ceded > Incurred violates ReinsuranceCessionBounded -> pruned
+  adjudicate_claim_step(1000, 1000, 1500)
+  assert ActuaryCededClaims(3) == 0
+}
+
+test adversarial_invalid_policies_and_out_of_period_claims {
+  let b0 = book_new()
+  // Deductible >= coverage limit rejected
+  assert underwrite_policy(b0, 1, 10, LineOfBusiness::Cyber, 50000, 50000, 8000, 10000, 202601, 202612).is_none()
+  // Invalid coinsurance > 10000 bps rejected
+  assert underwrite_policy(b0, 1, 10, LineOfBusiness::Cyber, 50000, 1000, 12000, 10000, 202601, 202612).is_none()
+
+  let b1 = match underwrite_policy(b0, 1, 10, LineOfBusiness::Cyber, 50000, 1000, 8000, 10000, 202601, 202612) {
+    Option::Some(b) => b,
+    Option::None => b0
+  }
+  // Out-of-period claim is denied with 0 payout
+  let b2 = match adjudicate_claim(b1, 99, 1, 202701, 0, 25000) {
+    Option::Some(b) => b,
+    Option::None => b1
+  }
+  assert b2.total_paid_claims == 0
+  assert len(b2.claims) == 1
+}

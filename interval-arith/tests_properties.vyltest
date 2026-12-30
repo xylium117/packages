@@ -1,0 +1,58 @@
+use src::lib
+
+fn count_verified(roots: List<RootEnclosure>) : Int {
+  let c = 0
+  for i in 0..roots.len() {
+    if roots[i].unique_verified {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+test property_interval_outward_rounding {
+  let a = iv_new(1.0, 2.0)
+  let b = iv_new(-3.0, -1.0)
+  let sum = iv_add(a, b)
+  assert sum.lo <= -2.0
+  assert sum.hi >= 1.0
+
+  let prod = iv_mul(a, b)
+  assert prod.lo <= -6.0
+  assert prod.hi >= -1.0
+
+  let sq = iv_sqr(iv_new(-2.0, 3.0))
+  assert sq.lo == 0.0
+  assert sq.hi >= 9.0
+}
+
+test property_affine_cancels_dependency {
+  let x_iv = iv_new(2.0, 5.0)
+  let x_af = af_from_interval(x_iv, 1)
+  let diff = af_sub(x_af, x_af)
+  let diff_iv = af_to_interval(diff)
+  assert iv_contains(diff_iv, 0.0)
+  assert iv_width(diff_iv) < 0.0000000000010
+}
+
+test property_taylor_model_product_enclosure {
+  let x_tm = tm_var(3, 0.0, 2.0)
+  let one_tm = tm_const(1.0, 3, 0.0, 2.0)
+  let prod = tm_mul(x_tm, tm_sub(x_tm, one_tm))
+  let bound = tm_to_interval(prod)
+  assert bound.lo <= -0.25
+  assert bound.hi >= 2.0
+}
+
+test property_verified_root_enclosure_x2_minus_2 {
+  let coeffs = [-2.0, 0.0, 1.0]
+  let roots = verify_all_roots_poly(coeffs, iv_new(-3.0, 3.0), 0.00000000010, 40)
+  assert roots.len() == 2
+  assert count_verified(roots) == 2
+}
+
+test witness_reversible_subdivision_branch {
+  subdivide_step(2)
+  assert SubdivisionSteps(1) == 1
+  assert VerifiedEnclosures(1) == 2
+}

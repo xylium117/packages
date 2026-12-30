@@ -1,0 +1,72 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/backpressure-laws`.
+
+use std::temporal
+use src::lib
+
+branch fill_to_high_watermark() {
+  commit ~> PrevBackpressureActive(t + 1) = BackpressureActive(t)
+  commit ~> BufferOccupancy(t + 1) = 85
+  commit ~> BackpressureActive(t + 1) = 1
+  commit ~> InFlightItems(t + 1) = 85
+  commit ~> FlowCredits(t + 1) = 15
+  revert ~> PrevBackpressureActive(t + 1) = PrevBackpressureActive(t)
+  revert ~> BufferOccupancy(t + 1) = BufferOccupancy(t)
+  revert ~> BackpressureActive(t + 1) = BackpressureActive(t)
+  revert ~> InFlightItems(t + 1) = InFlightItems(t)
+  revert ~> FlowCredits(t + 1) = FlowCredits(t)
+}
+
+branch hysteresis_hold_in_band() {
+  commit ~> PrevBackpressureActive(t + 1) = BackpressureActive(t)
+  commit ~> BufferOccupancy(t + 1) = 60
+  commit ~> BackpressureActive(t + 1) = 1
+  commit ~> InFlightItems(t + 1) = 60
+  commit ~> FlowCredits(t + 1) = 40
+  revert ~> PrevBackpressureActive(t + 1) = PrevBackpressureActive(t)
+  revert ~> BufferOccupancy(t + 1) = BufferOccupancy(t)
+  revert ~> BackpressureActive(t + 1) = BackpressureActive(t)
+  revert ~> InFlightItems(t + 1) = InFlightItems(t)
+  revert ~> FlowCredits(t + 1) = FlowCredits(t)
+}
+
+branch drain_below_low_watermark() {
+  commit ~> PrevBackpressureActive(t + 1) = BackpressureActive(t)
+  commit ~> BufferOccupancy(t + 1) = 30
+  commit ~> BackpressureActive(t + 1) = 0
+  commit ~> InFlightItems(t + 1) = 30
+  commit ~> FlowCredits(t + 1) = 70
+  revert ~> PrevBackpressureActive(t + 1) = PrevBackpressureActive(t)
+  revert ~> BufferOccupancy(t + 1) = BufferOccupancy(t)
+  revert ~> BackpressureActive(t + 1) = BackpressureActive(t)
+  revert ~> InFlightItems(t + 1) = InFlightItems(t)
+  revert ~> FlowCredits(t + 1) = FlowCredits(t)
+}
+
+test witness_temporal_hysteresis_cycle {
+  fill_to_high_watermark()
+  assert BackpressureActive(1) == 1
+  hysteresis_hold_in_band()
+  assert BackpressureActive(2) == 1
+  drain_below_low_watermark()
+  assert BackpressureActive(3) == 0
+}
+
+test witness_backpressure_predicates {
+  let cfg = WatermarkConfig { capacity: 100, high_watermark: 80, low_watermark: 40 }
+  assert watermark_config_valid(cfg)
+  assert next_backpressure_state(80, false, cfg)
+  assert next_backpressure_state(60, true, cfg)
+  assert !next_backpressure_state(60, false, cfg)
+  assert !next_backpressure_state(40, true, cfg)
+
+  assert priority_drop_legal(Priority::BestEffort, Priority::Normal)
+  assert priority_drop_legal(Priority::Low, Priority::Low)
+
+  let w = QueueWeights { class_a_weight: 3, class_b_weight: 1, class_a_served: 30, class_b_served: 10 }
+  assert fair_queue_within_bound(w, 1)
+
+  let fs = FlowState { occupancy: 50, capacity: 100, credits_remaining: 40, in_flight: 60, backpressure_active: false }
+  assert flow_credits_valid(fs)
+  assert trace_non_overflow([0, 40, 80, 60, 30], 100)
+  assert trace_smooth_drain([80, 60, 40, 20], 20)
+}

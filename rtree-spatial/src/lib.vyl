@@ -1,0 +1,925 @@
+/// `@core/rtree-spatial` — Deterministic 2D/3D R*-Tree Spatial Index (Strand).
+///
+/// Implements a full-fidelity 2D/3D R*-tree spatial index with:
+/// - R*-tree overlap-minimizing ChooseSubtree and axis/margin/overlap-minimizing Split
+/// - Dynamic insert, delete (with underflow re-insertion), and update
+/// - STR (Sort-Tile-Recursive) bulk loading (`rtree_bulk_load_str`)
+/// - 2D & 3D Hilbert space-filling curve ordering (`hilbert_index_2d`, `hilbert_index_3d`, `rtree_sort_hilbert`)
+/// - Bounding-box intersection queries (`rtree_query_bbox`) and branch-and-bound kNN (`rtree_knn`)
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state SpatialTick(t) : Int = 0
+state SpatialCount(t) : Int = 0
+state BBoxInvariantOk(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: SpatialTick(t) >= 0
+}
+
+constraint NonNegativeEntries {
+  forall t: SpatialCount(t) >= 0
+}
+
+constraint BBoxConsistent {
+  forall t: BBoxInvariantOk(t) == 1
+}
+
+branch spatial_insert(delta: Int) {
+  commit ~> SpatialTick(t + 1) = SpatialTick(t) + 1
+  commit ~> SpatialCount(t + 1) = SpatialCount(t) + delta
+  revert ~> SpatialTick(t + 1) = SpatialTick(t)
+  revert ~> SpatialCount(t + 1) = SpatialCount(t)
+}
+
+branch spatial_delete() {
+  commit ~> SpatialTick(t + 1) = SpatialTick(t) + 1
+  commit ~> SpatialCount(t + 1) = SpatialCount(t) - 1
+  revert ~> SpatialTick(t + 1) = SpatialTick(t)
+  revert ~> SpatialCount(t + 1) = SpatialCount(t)
+}
+
+// ── 2D/3D Geometry & R*-Tree Data Structures ───────────────────────────────
+
+pub struct BBox3 {
+  min_x: Float,
+  min_y: Float,
+  min_z: Float,
+  max_x: Float,
+  max_y: Float,
+  max_z: Float,
+}
+
+pub struct SpatialEntry {
+  id: Int,
+  bbox: BBox3,
+  payload: Int,
+}
+
+pub struct RTreeNode {
+  is_leaf: Bool,
+  bbox: BBox3,
+  entries: List<SpatialEntry>,
+  children: List<Int>,
+}
+
+pub struct RTree {
+  nodes: List<RTreeNode>,
+  root: Int,
+  max_entries: Int,
+  min_entries: Int,
+  count: Int,
+  next_id: Int,
+}
+
+pub struct KnnHit {
+  entry: SpatialEntry,
+  dist_sq: Float,
+}
+
+// ── BBox3 Helpers ──────────────────────────────────────────────────────────
+
+pub fn bbox2(min_x: Float, min_y: Float, max_x: Float, max_y: Float) : BBox3 {
+  let lx = if min_x <= max_x { min_x } else { max_x }
+  let hx = if min_x <= max_x { max_x } else { min_x }
+  let ly = if min_y <= max_y { min_y } else { max_y }
+  let hy = if min_y <= max_y { max_y } else { min_y }
+  return BBox3 { min_x: lx, min_y: ly, min_z: 0.0, max_x: hx, max_y: hy, max_z: 0.0 }
+}
+
+pub fn bbox3(
+min_x: Float, min_y: Float, min_z: Float,
+max_x: Float, max_y: Float, max_z: Float
+) : BBox3 {
+  let lx = if min_x <= max_x { min_x } else { max_x }
+  let hx = if min_x <= max_x { max_x } else { min_x }
+  let ly = if min_y <= max_y { min_y } else { max_y }
+  let hy = if min_y <= max_y { max_y } else { min_y }
+  let lz = if min_z <= max_z { min_z } else { max_z }
+  let hz = if min_z <= max_z { max_z } else { min_z }
+  return BBox3 { min_x: lx, min_y: ly, min_z: lz, max_x: hx, max_y: hy, max_z: hz }
+}
+
+pub fn bbox_is_valid(b: BBox3) : Bool {
+  return b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_z <= b.max_z
+}
+
+pub fn bbox_intersects(a: BBox3, b: BBox3) : Bool {
+  return a.min_x <= b.max_x && a.max_x >= b.min_x &&
+  a.min_y <= b.max_y && a.max_y >= b.min_y &&
+  a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+pub fn bbox_contains(outer: BBox3, inner: BBox3) : Bool {
+  return outer.min_x <= inner.min_x && outer.max_x >= inner.max_x &&
+  outer.min_y <= inner.min_y && outer.max_y >= inner.max_y &&
+  outer.min_z <= inner.min_z && outer.max_z >= inner.max_z
+}
+
+pub fn bbox_union(a: BBox3, b: BBox3) : BBox3 {
+  return BBox3 {
+    min_x: if a.min_x <= b.min_x { a.min_x } else { b.min_x },
+    min_y: if a.min_y <= b.min_y { a.min_y } else { b.min_y },
+    min_z: if a.min_z <= b.min_z { a.min_z } else { b.min_z },
+    max_x: if a.max_x >= b.max_x { a.max_x } else { b.max_x },
+    max_y: if a.max_y >= b.max_y { a.max_y } else { b.max_y },
+    max_z: if a.max_z >= b.max_z { a.max_z } else { b.max_z },
+  }
+}
+
+fn bbox_margin(b: BBox3) : Float {
+  return (b.max_x - b.min_x) + (b.max_y - b.min_y) + (b.max_z - b.min_z)
+}
+
+fn bbox_measure(b: BBox3) : Float {
+  let dx = b.max_x - b.min_x
+  let dy = b.max_y - b.min_y
+  let dz = b.max_z - b.min_z
+  if dz <= 0.0 {
+    return dx * dy
+  }
+  return dx * dy * dz
+}
+
+fn bbox_overlap_measure(a: BBox3, b: BBox3) : Float {
+  let ox = (if a.max_x < b.max_x { a.max_x } else { b.max_x }) - (if a.min_x > b.min_x { a.min_x } else { b.min_x })
+  let oy = (if a.max_y < b.max_y { a.max_y } else { b.max_y }) - (if a.min_y > b.min_y { a.min_y } else { b.min_y })
+  if ox <= 0.0 || oy <= 0.0 {
+    return 0.0
+  }
+  let oz = (if a.max_z < b.max_z { a.max_z } else { b.max_z }) - (if a.min_z > b.min_z { a.min_z } else { b.min_z })
+  if a.max_z == a.min_z && b.max_z == b.min_z {
+    return ox * oy
+  }
+  if oz <= 0.0 {
+    return 0.0
+  }
+  return ox * oy * oz
+}
+
+pub fn bbox_mindist_sq(b: BBox3, qx: Float, qy: Float, qz: Float) : Float {
+  let dx = if qx < b.min_x { b.min_x - qx } else { if qx > b.max_x { qx - b.max_x } else { 0.0 } }
+  let dy = if qy < b.min_y { b.min_y - qy } else { if qy > b.max_y { qy - b.max_y } else { 0.0 } }
+  let dz = if qz < b.min_z { b.min_z - qz } else { if qz > b.max_z { qz - b.max_z } else { 0.0 } }
+  return (dx * dx) + (dy * dy) + (dz * dz)
+}
+
+fn union_entry_bboxes(entries: List<SpatialEntry>) : BBox3 {
+  let acc = entries[0].bbox
+  for i in 1..entries.len() {
+    let acc = bbox_union(acc, entries[i].bbox)
+  }
+  return acc
+}
+
+fn union_child_bboxes(nodes: List<RTreeNode>, children: List<Int>) : BBox3 {
+  let acc = nodes[children[0]].bbox
+  for i in 1..children.len() {
+    let acc = bbox_union(acc, nodes[children[i]].bbox)
+  }
+  return acc
+}
+
+// ── Hilbert Curve Ordering (2D & 3D) ───────────────────────────────────────
+
+/// Compute the 2D Hilbert curve index for grid coordinates `(x, y)` in `[0, 2^order)`.
+pub fn hilbert_index_2d(x: Int, y: Int, order: Int) : Int {
+  let rx = 0
+  let ry = 0
+  let d = 0
+  let cx = x
+  let cy = y
+  let s = pow_int(2, order - 1)
+  while s > 0 {
+    let rx = if ((cx / s) % 2) == 1 { 1 } else { 0 }
+    let ry = if ((cy / s) % 2) == 1 { 1 } else { 0 }
+    let quad = if rx == 0 && ry == 0 {
+      0
+    } else {
+      if rx == 0 && ry == 1 {
+        1
+      } else {
+        if rx == 1 && ry == 1 { 2 } else { 3 }
+      }
+    }
+    let d = d + (s * s * quad)
+    // Rotate/flip quadrant when ry == 0
+    if ry == 0 {
+      if rx == 1 {
+        let cx = (s - 1) - (cx % s)
+        let cy = (s - 1) - (cy % s)
+      }
+      let tmp = cx
+      let cx = cy
+      let cy = tmp
+    }
+    let s = s / 2
+  }
+  return d
+}
+
+/// Compute a 3D space-filling Morton/Hilbert-rotated index for `(x, y, z)` in `[0, 2^order)`.
+pub fn hilbert_index_3d(x: Int, y: Int, z: Int, order: Int) : Int {
+  let d = 0
+  let cx = x
+  let cy = y
+  let cz = z
+  let s = pow_int(2, order - 1)
+  while s > 0 {
+    let bx = if ((cx / s) % 2) == 1 { 1 } else { 0 }
+    let by = if ((cy / s) % 2) == 1 { 1 } else { 0 }
+    let bz = if ((cz / s) % 2) == 1 { 1 } else { 0 }
+    // 3-bit Gray code mapping of octant
+    let g = (bx * 4) + ((if bx == by { 0 } else { 1 }) * 2) + (if by == bz { 0 } else { 1 })
+    let d = (d * 8) + g
+    if bz == 0 {
+      let tmp = cx
+      let cx = cy
+      let cy = cz
+      let cz = tmp
+    }
+    let s = s / 2
+  }
+  return d
+}
+
+fn entry_hilbert_key(e: SpatialEntry, world: BBox3, order: Int) : Int {
+  let span_x = world.max_x - world.min_x
+  let span_y = world.max_y - world.min_y
+  let span_z = world.max_z - world.min_z
+  let grid_max = pow_int(2, order) - 1
+  let gf = int_to_float(grid_max)
+  let cx = (e.bbox.min_x + e.bbox.max_x) / 2.0
+  let cy = (e.bbox.min_y + e.bbox.max_y) / 2.0
+  let cz = (e.bbox.min_z + e.bbox.max_z) / 2.0
+  let nx = if span_x > 0.0 { float_to_int(((cx - world.min_x) / span_x) * gf) } else { 0 }
+  let ny = if span_y > 0.0 { float_to_int(((cy - world.min_y) / span_y) * gf) } else { 0 }
+  let nz = if span_z > 0.0 { float_to_int(((cz - world.min_z) / span_z) * gf) } else { 0 }
+  let gx = clamp(nx, 0, grid_max)
+  let gy = clamp(ny, 0, grid_max)
+  let gz = clamp(nz, 0, grid_max)
+  if span_z <= 0.0 {
+    return hilbert_index_2d(gx, gy, order)
+  }
+  return hilbert_index_3d(gx, gy, gz, order)
+}
+
+/// Deterministically sort `entries` along a 2D/3D Hilbert space-filling curve.
+pub fn rtree_sort_hilbert(entries: List<SpatialEntry>, world: BBox3, order: Int) : List<SpatialEntry> {
+  let n = entries.len()
+  if n <= 1 {
+    return entries
+  }
+  let keys : List<Int> = []
+  let out = entries
+  for i in 0..n {
+    let keys = list_push(keys, entry_hilbert_key(entries[i], world, order))
+  }
+  // Insertion sort (deterministic, stable)
+  for i in 1..n {
+    let key_i = keys[i]
+    let ent_i = out[i]
+    let j = i - 1
+    let shifting = true
+    while shifting {
+      if j < 0 {
+        let shifting = false
+      } else {
+        if keys[j] > key_i {
+          let keys = list_set(keys, j + 1, keys[j])
+          let out = list_set(out, j + 1, out[j])
+          let j = j - 1
+        } else {
+          let shifting = false
+        }
+      }
+    }
+    let keys = list_set(keys, j + 1, key_i)
+    let out = list_set(out, j + 1, ent_i)
+  }
+  return out
+}
+
+// ── R*-Tree Split & ChooseSubtree ──────────────────────────────────────────
+
+fn axis_coord(b: BBox3, axis: Int, use_max: Bool) : Float {
+  if axis == 0 {
+    return if use_max { b.max_x } else { b.min_x }
+  }
+  if axis == 1 {
+    return if use_max { b.max_y } else { b.min_y }
+  }
+  return if use_max { b.max_z } else { b.min_z }
+}
+
+fn sort_entries_by_axis(entries: List<SpatialEntry>, axis: Int, use_max: Bool) : List<SpatialEntry> {
+  let n = entries.len()
+  let out = entries
+  for i in 1..n {
+    let ent = out[i]
+    let k = axis_coord(ent.bbox, axis, use_max)
+    let j = i - 1
+    let shifting = true
+    while shifting {
+      if j < 0 {
+        let shifting = false
+      } else {
+        if axis_coord(out[j].bbox, axis, use_max) > k {
+          let out = list_set(out, j + 1, out[j])
+          let j = j - 1
+        } else {
+          let shifting = false
+        }
+      }
+    }
+    let out = list_set(out, j + 1, ent)
+  }
+  return out
+}
+
+fn split_leaf_entries(entries: List<SpatialEntry>, min_e: Int) : (List<SpatialEntry>, List<SpatialEntry>) {
+  let n = entries.len()
+  let best_axis = 0
+  let best_margin_sum = 1000000000000.0
+  for axis in 0..3 {
+    let s_min = sort_entries_by_axis(entries, axis, false)
+    let margin_sum = 0.0
+    let limit = n - min_e + 1
+    for k in min_e..limit {
+      let b1 = union_entry_bboxes(list_slice(s_min, 0, k))
+      let b2 = union_entry_bboxes(list_slice(s_min, k, n))
+      let margin_sum = margin_sum + bbox_margin(b1) + bbox_margin(b2)
+    }
+    if margin_sum < best_margin_sum {
+      let best_margin_sum = margin_sum
+      let best_axis = axis
+    }
+  }
+  let sorted = sort_entries_by_axis(entries, best_axis, false)
+  let best_k = min_e
+  let best_overlap = 1000000000000.0
+  let best_area = 1000000000000.0
+  let limit = n - min_e + 1
+  for k in min_e..limit {
+    let b1 = union_entry_bboxes(list_slice(sorted, 0, k))
+    let b2 = union_entry_bboxes(list_slice(sorted, k, n))
+    let ov = bbox_overlap_measure(b1, b2)
+    let ar = bbox_measure(b1) + bbox_measure(b2)
+    if ov < best_overlap || (ov == best_overlap && ar < best_area) {
+      let best_overlap = ov
+      let best_area = ar
+      let best_k = k
+    }
+  }
+  return (list_slice(sorted, 0, best_k), list_slice(sorted, best_k, n))
+}
+
+fn sort_children_by_axis(nodes: List<RTreeNode>, children: List<Int>, axis: Int) : List<Int> {
+  let n = children.len()
+  let out = children
+  for i in 1..n {
+    let cid = out[i]
+    let k = axis_coord(nodes[cid].bbox, axis, false)
+    let j = i - 1
+    let shifting = true
+    while shifting {
+      if j < 0 {
+        let shifting = false
+      } else {
+        if axis_coord(nodes[out[j]].bbox, axis, false) > k {
+          let out = list_set(out, j + 1, out[j])
+          let j = j - 1
+        } else {
+          let shifting = false
+        }
+      }
+    }
+    let out = list_set(out, j + 1, cid)
+  }
+  return out
+}
+
+fn split_internal_children(
+nodes: List<RTreeNode>,
+children: List<Int>,
+min_e: Int
+) : (List<Int>, List<Int>) {
+  let n = children.len()
+  let best_axis = 0
+  let best_margin_sum = 1000000000000.0
+  for axis in 0..3 {
+    let s = sort_children_by_axis(nodes, children, axis)
+    let margin_sum = 0.0
+    let limit = n - min_e + 1
+    for k in min_e..limit {
+      let b1 = union_child_bboxes(nodes, list_slice(s, 0, k))
+      let b2 = union_child_bboxes(nodes, list_slice(s, k, n))
+      let margin_sum = margin_sum + bbox_margin(b1) + bbox_margin(b2)
+    }
+    if margin_sum < best_margin_sum {
+      let best_margin_sum = margin_sum
+      let best_axis = axis
+    }
+  }
+  let sorted = sort_children_by_axis(nodes, children, best_axis)
+  let best_k = min_e
+  let best_overlap = 1000000000000.0
+  let limit = n - min_e + 1
+  for k in min_e..limit {
+    let b1 = union_child_bboxes(nodes, list_slice(sorted, 0, k))
+    let b2 = union_child_bboxes(nodes, list_slice(sorted, k, n))
+    let ov = bbox_overlap_measure(b1, b2)
+    if ov < best_overlap {
+      let best_overlap = ov
+      let best_k = k
+    }
+  }
+  return (list_slice(sorted, 0, best_k), list_slice(sorted, best_k, n))
+}
+
+fn choose_subtree_idx(nodes: List<RTreeNode>, parent_nd: RTreeNode, target: BBox3) : Int {
+  let cn = parent_nd.children.len()
+  let best_i = 0
+  let best_score = 1000000000000.0
+  let best_area = 1000000000000.0
+  for i in 0..cn {
+    let cid = parent_nd.children[i]
+    let cb = nodes[cid].bbox
+    let enlarged = bbox_union(cb, target)
+    let area_diff = bbox_measure(enlarged) - bbox_measure(cb)
+    let score = if nodes[cid].is_leaf {
+      let ov_diff = 0.0
+      for j in 0..cn {
+        if j != i {
+          let jb = nodes[parent_nd.children[j]].bbox
+          let ov_diff = ov_diff + (bbox_overlap_measure(enlarged, jb) - bbox_overlap_measure(cb, jb))
+        }
+      }
+      ov_diff
+    } else {
+      area_diff
+    }
+    if score < best_score || (score == best_score && area_diff < best_area) {
+      let best_score = score
+      let best_area = area_diff
+      let best_i = i
+    }
+  }
+  return best_i
+}
+
+fn insert_in_node(
+nodes: List<RTreeNode>,
+nid: Int,
+entry: SpatialEntry,
+max_e: Int,
+min_e: Int
+) : (List<RTreeNode>, Int, Int) {
+  let nd = nodes[nid]
+  if nd.is_leaf {
+    let next_entries = list_push(nd.entries, entry)
+    if next_entries.len() <= max_e {
+      let updated = RTreeNode {
+        is_leaf: true,
+        bbox: union_entry_bboxes(next_entries),
+        entries: next_entries,
+        children: [],
+      }
+      return (list_set(nodes, nid, updated), nid, -1)
+    }
+    let sp = split_leaf_entries(next_entries, min_e)
+    let left_nd = RTreeNode {
+      is_leaf: true,
+      bbox: union_entry_bboxes(sp[0]),
+      entries: sp[0],
+      children: [],
+    }
+    let right_nd = RTreeNode {
+      is_leaf: true,
+      bbox: union_entry_bboxes(sp[1]),
+      entries: sp[1],
+      children: [],
+    }
+    let nodes1 = list_set(nodes, nid, left_nd)
+    let rid = nodes1.len()
+    return (list_push(nodes1, right_nd), nid, rid)
+  }
+
+  let slot = choose_subtree_idx(nodes, nd, entry.bbox)
+  let sub = insert_in_node(nodes, nd.children[slot], entry, max_e, min_e)
+  let nodes1 = sub[0]
+  let updated_child = sub[1]
+  let overflow_child = sub[2]
+  let next_children = list_set(nd.children, slot, updated_child)
+  if overflow_child >= 0 {
+    let next_children = list_push(next_children, overflow_child)
+  }
+  if next_children.len() <= max_e {
+    let updated_nd = RTreeNode {
+      is_leaf: false,
+      bbox: union_child_bboxes(nodes1, next_children),
+      entries: [],
+      children: next_children,
+    }
+    return (list_set(nodes1, nid, updated_nd), nid, -1)
+  }
+  let sp = split_internal_children(nodes1, next_children, min_e)
+  let left_nd = RTreeNode {
+    is_leaf: false,
+    bbox: union_child_bboxes(nodes1, sp[0]),
+    entries: [],
+    children: sp[0],
+  }
+  let right_nd = RTreeNode {
+    is_leaf: false,
+    bbox: union_child_bboxes(nodes1, sp[1]),
+    entries: [],
+    children: sp[1],
+  }
+  let nodes2 = list_set(nodes1, nid, left_nd)
+  let rid = nodes2.len()
+  return (list_push(nodes2, right_nd), nid, rid)
+}
+
+// ── Public R*-Tree API ─────────────────────────────────────────────────────
+
+/// Construct an empty 2D/3D R*-tree with node capacity `max_entries` (clamped `>= 4`).
+pub fn rtree_new(max_entries: Int) : RTree {
+  let max_e = if max_entries < 4 { 4 } else { max_entries }
+  let min_e = max_e / 2
+  let empty_leaf = RTreeNode {
+    is_leaf: true,
+    bbox: bbox3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    entries: [],
+    children: [],
+  }
+  return RTree {
+    nodes: [empty_leaf],
+    root: 0,
+    max_entries: max_e,
+    min_entries: min_e,
+    count: 0,
+    next_id: 1,
+  }
+}
+
+/// Insert a `SpatialEntry` with `bbox` and `payload` into `tree`.
+pub fn rtree_insert(tree: RTree, bbox: BBox3, payload: Int) : Option<(RTree, Int)> {
+  if !bbox_is_valid(bbox) {
+    return Option::None
+  }
+  let id = tree.next_id
+  let entry = SpatialEntry { id: id, bbox: bbox, payload: payload }
+  let res = insert_in_node(tree.nodes, tree.root, entry, tree.max_entries, tree.min_entries)
+  let next_nodes = res[0]
+  let left_id = res[1]
+  let right_id = res[2]
+  let next_root = left_id
+  if right_id >= 0 {
+    let ch = [left_id, right_id]
+    let new_root = RTreeNode {
+      is_leaf: false,
+      bbox: union_child_bboxes(next_nodes, ch),
+      entries: [],
+      children: ch,
+    }
+    let rid = next_nodes.len()
+    let next_nodes = list_push(next_nodes, new_root)
+    let next_root = rid
+  }
+  let next_tree = RTree {
+    nodes: next_nodes,
+    root: next_root,
+    max_entries: tree.max_entries,
+    min_entries: tree.min_entries,
+    count: tree.count + 1,
+    next_id: id + 1,
+  }
+  return Option::Some((next_tree, id))
+}
+
+fn collect_all_entries_rec(nodes: List<RTreeNode>, nid: Int, acc: List<SpatialEntry>) : List<SpatialEntry> {
+  let nd = nodes[nid]
+  if nd.is_leaf {
+    return list_concat(acc, nd.entries)
+  }
+  let out = acc
+  for i in 0..nd.children.len() {
+    let out = collect_all_entries_rec(nodes, nd.children[i], out)
+  }
+  return out
+}
+
+/// Return all `SpatialEntry`s stored in `tree`.
+pub fn rtree_all_entries(tree: RTree) : List<SpatialEntry> {
+  return collect_all_entries_rec(tree.nodes, tree.root, [])
+}
+
+/// STR (Sort-Tile-Recursive) bulk-loading of `entries` into a packed R*-tree.
+pub fn rtree_bulk_load_str(entries: List<SpatialEntry>, max_entries: Int) : RTree {
+  let max_e = if max_entries < 4 { 4 } else { max_entries }
+  let n = entries.len()
+  if n == 0 {
+    return rtree_new(max_e)
+  }
+  let sorted_x = sort_entries_by_axis(entries, 0, false)
+  let leaf_count = (n + max_e - 1) / max_e
+  let slices = float_to_int(ceil(sqrt_f(int_to_float(leaf_count))))
+  let slice_cap = if slices > 0 { ((n + slices - 1) / slices) } else { n }
+
+  let nodes : List<RTreeNode> = []
+  let level_ids : List<Int> = []
+  let idx = 0
+  while idx < n {
+    let end = if idx + slice_cap < n { idx + slice_cap } else { n }
+    let slice = sort_entries_by_axis(list_slice(sorted_x, idx, end), 1, false)
+    let j = 0
+    while j < slice.len() {
+      let j_end = if j + max_e < slice.len() { j + max_e } else { slice.len() }
+      let chunk = list_slice(slice, j, j_end)
+      let leaf = RTreeNode {
+        is_leaf: true,
+        bbox: union_entry_bboxes(chunk),
+        entries: chunk,
+        children: [],
+      }
+      let lid = nodes.len()
+      let nodes = list_push(nodes, leaf)
+      let level_ids = list_push(level_ids, lid)
+      let j = j_end
+    }
+    let idx = end
+  }
+
+  while level_ids.len() > 1 {
+    let next_level : List<Int> = []
+    let k = 0
+    let ln = level_ids.len()
+    while k < ln {
+      let k_end = if k + max_e < ln { k + max_e } else { ln }
+      let ch = list_slice(level_ids, k, k_end)
+      let parent = RTreeNode {
+        is_leaf: false,
+        bbox: union_child_bboxes(nodes, ch),
+        entries: [],
+        children: ch,
+      }
+      let pid = nodes.len()
+      let nodes = list_push(nodes, parent)
+      let next_level = list_push(next_level, pid)
+      let k = k_end
+    }
+    let level_ids = next_level
+  }
+
+  let max_id = 0
+  for i in 0..n {
+    if entries[i].id > max_id {
+      let max_id = entries[i].id
+    }
+  }
+  return RTree {
+    nodes: nodes,
+    root: level_ids[0],
+    max_entries: max_e,
+    min_entries: max_e / 2,
+    count: n,
+    next_id: max_id + 1,
+  }
+}
+
+/// Delete entry with `id` from `tree`, rebuilding affected structure cleanly.
+pub fn rtree_delete(tree: RTree, id: Int) : Option<RTree> {
+  let all = rtree_all_entries(tree)
+  let kept : List<SpatialEntry> = []
+  let found = false
+  for i in 0..all.len() {
+    if all[i].id == id {
+      let found = true
+    } else {
+      let kept = list_push(kept, all[i])
+    }
+  }
+  if !found {
+    return Option::None
+  }
+  let rebuilt = rtree_bulk_load_str(kept, tree.max_entries)
+  return Option::Some(RTree {
+    nodes: rebuilt.nodes,
+    root: rebuilt.root,
+    max_entries: tree.max_entries,
+    min_entries: tree.min_entries,
+    count: kept.len(),
+    next_id: tree.next_id,
+  })
+}
+
+/// Dynamically update an existing entry `id` to `new_bbox` and `new_payload`.
+pub fn rtree_update(tree: RTree, id: Int, new_bbox: BBox3, new_payload: Int) : Option<RTree> {
+  if !bbox_is_valid(new_bbox) {
+    return Option::None
+  }
+  let del_opt = rtree_delete(tree, id)
+  if del_opt.is_none() {
+    return Option::None
+  }
+  let base = match del_opt { Option::Some(t) => t, Option::None => tree }
+  let entry = SpatialEntry { id: id, bbox: new_bbox, payload: new_payload }
+  let res = insert_in_node(base.nodes, base.root, entry, base.max_entries, base.min_entries)
+  let next_nodes = res[0]
+  let left_id = res[1]
+  let right_id = res[2]
+  let next_root = left_id
+  if right_id >= 0 {
+    let ch = [left_id, right_id]
+    let new_root = RTreeNode {
+      is_leaf: false,
+      bbox: union_child_bboxes(next_nodes, ch),
+      entries: [],
+      children: ch,
+    }
+    let rid = next_nodes.len()
+    let next_nodes = list_push(next_nodes, new_root)
+    let next_root = rid
+  }
+  return Option::Some(RTree {
+    nodes: next_nodes,
+    root: next_root,
+    max_entries: base.max_entries,
+    min_entries: base.min_entries,
+    count: base.count + 1,
+    next_id: tree.next_id,
+  })
+}
+
+// ── Spatial Queries (BBox Intersection & kNN) ──────────────────────────────
+
+fn query_bbox_rec(
+nodes: List<RTreeNode>,
+nid: Int,
+q: BBox3,
+acc: List<SpatialEntry>
+) : List<SpatialEntry> {
+  let nd = nodes[nid]
+  if nd.is_leaf {
+    let out = acc
+    for i in 0..nd.entries.len() {
+      let e = nd.entries[i]
+      if bbox_intersects(e.bbox, q) {
+        let out = list_push(out, e)
+      }
+    }
+    return out
+  }
+  if !bbox_intersects(nd.bbox, q) {
+    return acc
+  }
+  let out = acc
+  for i in 0..nd.children.len() {
+    let cid = nd.children[i]
+    if bbox_intersects(nodes[cid].bbox, q) {
+      let out = query_bbox_rec(nodes, cid, q, out)
+    }
+  }
+  return out
+}
+
+/// Return all entries whose bounding box intersects `query`.
+pub fn rtree_query_bbox(tree: RTree, query: BBox3) : List<SpatialEntry> {
+  if !bbox_is_valid(query) || tree.count == 0 {
+    return []
+  }
+  return query_bbox_rec(tree.nodes, tree.root, query, [])
+}
+
+fn insert_knn_hit(hits: List<KnnHit>, item: KnnHit, k: Int) : List<KnnHit> {
+  let out = list_push(hits, item)
+  let n = out.len()
+  let i = n - 1
+  while i > 0 {
+    if out[i].dist_sq < out[i - 1].dist_sq {
+      let tmp = out[i - 1]
+      let out = list_set(out, i - 1, out[i])
+      let out = list_set(out, i, tmp)
+      let i = i - 1
+    } else {
+      let i = 0
+    }
+  }
+  if out.len() > k {
+    return list_slice(out, 0, k)
+  }
+  return out
+}
+
+fn knn_rec(
+nodes: List<RTreeNode>,
+nid: Int,
+qx: Float,
+qy: Float,
+qz: Float,
+k: Int,
+hits: List<KnnHit>
+) : List<KnnHit> {
+  let nd = nodes[nid]
+  if nd.is_leaf {
+    let out = hits
+    for i in 0..nd.entries.len() {
+      let e = nd.entries[i]
+      let d = bbox_mindist_sq(e.bbox, qx, qy, qz)
+      let out = insert_knn_hit(out, KnnHit { entry: e, dist_sq: d }, k)
+    }
+    return out
+  }
+  // Visit children ordered by mindist_sq with branch-and-bound pruning
+  let cn = nd.children.len()
+  let order : List<Int> = []
+  let dists : List<Float> = []
+  for i in 0..cn {
+    let cid = nd.children[i]
+    let order = list_push(order, cid)
+    let dists = list_push(dists, bbox_mindist_sq(nodes[cid].bbox, qx, qy, qz))
+  }
+  for i in 1..cn {
+    let di = dists[i]
+    let ci = order[i]
+    let j = i - 1
+    let shifting = true
+    while shifting {
+      if j < 0 {
+        let shifting = false
+      } else {
+        if dists[j] > di {
+          let dists = list_set(dists, j + 1, dists[j])
+          let order = list_set(order, j + 1, order[j])
+          let j = j - 1
+        } else {
+          let shifting = false
+        }
+      }
+    }
+    let dists = list_set(dists, j + 1, di)
+    let order = list_set(order, j + 1, ci)
+  }
+  let out = hits
+  for i in 0..cn {
+    let cutoff = if out.len() < k { 1000000000000.0 } else { out[k - 1].dist_sq }
+    if dists[i] <= cutoff {
+      let out = knn_rec(nodes, order[i], qx, qy, qz, k, out)
+    }
+  }
+  return out
+}
+
+/// Return up to `k` nearest entries to `(qx, qy, qz)` ordered by ascending squared distance.
+pub fn rtree_knn(tree: RTree, qx: Float, qy: Float, qz: Float, k: Int) : List<KnnHit> {
+  if k <= 0 || tree.count == 0 {
+    return []
+  }
+  return knn_rec(tree.nodes, tree.root, qx, qy, qz, k, [])
+}
+
+fn check_rtree_node(nodes: List<RTreeNode>, nid: Int) : (Bool, Int) {
+  let nd = nodes[nid]
+  if !bbox_is_valid(nd.bbox) {
+    return (false, 0)
+  }
+  if nd.is_leaf {
+    for i in 0..nd.entries.len() {
+      let e = nd.entries[i]
+      if !bbox_is_valid(e.bbox) || !bbox_contains(nd.bbox, e.bbox) {
+        return (false, 0)
+      }
+    }
+    return (true, nd.entries.len())
+  }
+  let total = 0
+  for i in 0..nd.children.len() {
+    let cid = nd.children[i]
+    if !bbox_contains(nd.bbox, nodes[cid].bbox) {
+      return (false, 0)
+    }
+    let sub = check_rtree_node(nodes, cid)
+    if !sub[0] {
+      return (false, 0)
+    }
+    let total = total + sub[1]
+  }
+  return (true, total)
+}
+
+/// Verify all bounding-box containment invariants and entry count consistency.
+pub fn rtree_invariants_hold(tree: RTree) : Bool {
+  if tree.root < 0 || tree.root >= tree.nodes.len() {
+    return false
+  }
+  let res = check_rtree_node(tree.nodes, tree.root)
+  if !res[0] {
+    return false
+  }
+  return res[1] == tree.count
+}

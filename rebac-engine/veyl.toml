@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/rebac-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Zanzibar-style relationship-based authorization (ReBAC) graph engine with check, expand, list-objects, zookie consistency tokens, and deterministic LRU caching."
+license = "MIT OR Apache-2.0"
+keywords = ["rebac", "zanzibar", "authorization", "graph", "zookie", "lru", "weave"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/access-policy" = { version = "1.0.0", path = "../access-policy" }
+"@core/lru-deterministic" = { version = "1.0.0", path = "../lru-deterministic" }
+
+[constraints]
+RebacPathRequired = "forall t: UnverifiedRebacGrant(t) == 0"
+ZookieMonotonic = "forall t: CurrentZookie(t) >= 0"
+BoundedTraversalDepth = "forall t: TraversalDepth(t) <= MaxTraversalDepth(t)"
+CacheBoundedCapacity = "forall t: CacheEntries(t) <= MaxCacheCapacity(t)"

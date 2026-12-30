@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/iac-planner"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Infrastructure-as-code dependency graph planner with drift detection, distributed state locking, blast-radius analysis, and safe rollbacks."
+license = "MIT OR Apache-2.0"
+keywords = ["iac", "terraform", "planner", "dag", "drift", "locking", "rollback", "weave"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/diff-myers" = { version = "1.0.0", path = "../diff-myers" }
+"@veyll/distributed-lock" = { version = "1.0.0", path = "../distributed-lock" }
+
+[constraints]
+AcyclicDependencyGraph = "forall t: CycleCount(t) == 0"
+SingleActiveStateLock = "forall t: ActiveLockOwners(t) <= 1"
+BlastRadiusBounded = "forall t: BlastRadiusCount(t) <= MaxBlastRadius(t)"
+RollbackRestoresSnapshot = "forall t: UnrestoredRollbacks(t) == 0"
+ZeroUnplannedApply = "forall t: UnplannedApplies(t) == 0"

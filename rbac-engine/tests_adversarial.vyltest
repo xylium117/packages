@@ -1,0 +1,45 @@
+use src::lib
+
+test adversarial_role_cycle_rejected {
+  let p = new_rbac_policy()
+  let p = add_role(p, "a", [], []).policy
+  let p = add_role(p, "b", [], ["a"]).policy
+  let p = add_role(p, "c", [], ["b"]).policy
+
+  let self_cyc = add_role(p, "x", [], ["x"])
+  assert !self_cyc.ok
+  assert self_cyc.reason == "self_inheritance_cycle"
+
+  let cyc = add_role(p, "a", [], ["c"])
+  assert !cyc.ok
+  assert cyc.reason == "role_hierarchy_cycle"
+}
+
+test adversarial_static_sod_via_inheritance {
+  let p = new_rbac_policy()
+  let p = add_role(p, "payments_init", [perm_key("pay", "init")], []).policy
+  let p = add_role(p, "payments_audit", [perm_key("pay", "audit")], []).policy
+  let p = add_role(p, "senior_auditor", [], ["payments_audit"]).policy
+  let p = add_sod_rule(p, "payments_init", "payments_audit", false)
+
+  let g1 = grant_role(p, "eve", "payments_init", 0, -1)
+  assert g1.ok
+  let p = g1.policy
+
+  let g2 = grant_role(p, "eve", "senior_auditor", 0, -1)
+  assert !g2.ok
+  assert g2.reason == "static_sod_violation:payments_init<->payments_audit"
+}
+
+test adversarial_invalid_temporal_window_and_ungranted_session_role {
+  let p = new_rbac_policy()
+  let p = add_role(p, "admin", [perm_key("sys", "*")], []).policy
+  let bad_win = grant_role(p, "mallory", "admin", 5000, 1000)
+  assert !bad_win.ok
+  assert bad_win.reason == "invalid_temporal_window"
+
+  let p = grant_role(p, "bob", "admin", 1000, 2000).policy
+  let before = evaluate_access(p, "bob", ["admin"], "sys", "drop", 500)
+  assert !before.allowed
+  assert before.reason == "no_active_grants"
+}

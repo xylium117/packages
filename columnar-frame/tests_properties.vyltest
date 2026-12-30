@@ -1,0 +1,93 @@
+/// Property-based, encoding roundtrip & pushdown tests (● VERIFIED) for `@veyll/columnar-frame`.
+
+use src::lib
+
+fn ints_eq(a: List<Int>, b: List<Int>) : Bool {
+  if a.len() != b.len() { return false }
+  for i in 0..a.len() {
+    if a[i] != b[i] { return false }
+  }
+  return true
+}
+
+fn strs_eq(a: List<String>, b: List<String>) : Bool {
+  if a.len() != b.len() { return false }
+  for i in 0..a.len() {
+    if a[i] != b[i] { return false }
+  }
+  return true
+}
+
+test property_all_four_encodings_lossless_roundtrip {
+  let services = ["api", "auth", "api", "worker", "auth", "api"]
+  let dict_c = encode_dict_str(services)
+  assert dict_c.dict.len() == 3
+  let dec_s = match decode_dict_str(dict_c) { Option::Some(xs) => xs, Option::None => [] }
+  assert strs_eq(dec_s, services)
+
+  let statuses = [200, 200, 200, 404, 404, 500]
+  let rle_c = encode_rle_int(statuses)
+  assert rle_c.values.len() == 3
+  let dec_rle = match decode_rle_int(rle_c) { Option::Some(xs) => xs, Option::None => [] }
+  assert ints_eq(dec_rle, statuses)
+
+  let ticks = [1000, 1010, 1020, 1035, 1050, 1065]
+  let dod_c = encode_dod_int(ticks)
+  let dec_dod = match decode_dod_int(dod_c) { Option::Some(xs) => xs, Option::None => [] }
+  assert ints_eq(dec_dod, ticks)
+
+  let latencies = [12, 15, 12, 19, 14, 17]
+  let bp_c = match encode_bitpack_int(latencies) {
+    Option::Some(b) => b,
+    Option::None => BitpackColumn { count: 0, min_val: 0, bit_width: 1, words: [] },
+  }
+  assert bp_c.bit_width == 3
+  let dec_bp = match decode_bitpack_int(bp_c) { Option::Some(xs) => xs, Option::None => [] }
+  assert ints_eq(dec_bp, latencies)
+}
+
+test property_zone_map_pruning_and_late_materialization {
+  let c_svc = make_dict_column("service", ["api", "auth", "api", "worker", "api", "auth"])
+  let c_stat = make_rle_column("status", [200, 200, 500, 500, 200, 404])
+  let c_tick = make_dod_column("tick", [100, 110, 120, 130, 140, 150])
+  let c_lat = match make_bitpack_column("latency", [10, 12, 25, 30, 11, 18]) {
+    Option::Some(c) => c,
+    Option::None => make_rle_column("latency", []),
+  }
+
+  let batch = match batch_build([c_svc, c_stat, c_tick, c_lat]) {
+    Option::Some(b) => b,
+    Option::None => ColumnarBatch { row_count: 0, columns: [], checksum: "" },
+  }
+  assert batch.row_count == 6
+  assert batch.checksum == batch_checksum(6, [c_svc, c_stat, c_tick, c_lat])
+
+  // Predicate pushdown on 2 columns (late materialization: only decodes 2 of 4 columns)
+  let preds = [
+    ColumnPredicate { col_name: "service", op: "EQ", int_val: 0, hi_val: 0, str_val: "api" },
+    ColumnPredicate { col_name: "tick", op: "BETWEEN", int_val: 115, hi_val: 145, str_val: "" },
+  ]
+  let res = match eval_pushdown(batch, preds) {
+    Option::Some(r) => r,
+    Option::None => PushdownResult { pruned: false, row_indices: [], decoded_cols: 0 },
+  }
+  assert !res.pruned
+  assert res.decoded_cols == 2
+  assert ints_eq(res.row_indices, [2, 4])
+
+  // Zone-map pruning: tick > 200 skips entire batch with 0 decoded columns
+  let prune_preds = [
+    ColumnPredicate { col_name: "tick", op: "GT", int_val: 200, hi_val: 0, str_val: "" },
+  ]
+  let pruned = match eval_pushdown(batch, prune_preds) {
+    Option::Some(r) => r,
+    Option::None => PushdownResult { pruned: false, row_indices: [], decoded_cols: 99 },
+  }
+  assert pruned.pruned
+  assert pruned.decoded_cols == 0
+  assert pruned.row_indices.len() == 0
+
+  append_batch(6, 4)
+  assert RowCount(1) == 6
+  assert ColumnCount(1) == 4
+}

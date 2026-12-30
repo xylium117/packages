@@ -1,0 +1,31 @@
+/// End-to-end demonstration of `@veyll/anomaly-guard`.
+
+use src::lib
+
+fn run_anomaly_guard_demo() : Bool {
+  let cfg = GuardConfig {
+    window_size: 12,
+    alpha: 0.3,
+    ewma_threshold: 5.0,
+    cusum_k: 1.0,
+    cusum_h: 8.0,
+    mad_z_threshold: 3.5,
+    seasonal_period: 4,
+    seasonal_threshold: 5.0,
+    cooldown_ms: 500,
+  }
+  let st = guard_new(cfg)
+  let st = ingest_sample(st, 10.0, 100)
+  let st = ingest_sample(st, 10.2, 200)
+  let st = ingest_sample(st, 9.9, 300)
+  let st = ingest_sample(st, 10.1, 400)
+  let st = ingest_sample(st, 10.0, 500)
+  let st = ingest_sample(st, 28.0, 600)
+  let st = ingest_sample(st, 29.0, 700)
+
+  return st.sample_count == 7 && len(st.alerts) >= 1 && st.suppressed_count >= 1
+}
+
+test demo_streaming_anomaly_guard {
+  assert run_anomaly_guard_demo()
+}

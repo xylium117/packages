@@ -1,0 +1,78 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/priority-timeline`.
+
+use std::hash
+use src::lib
+
+fn run_workload_on_backend(backend: QueueBackend, seed: Int, n_events: Int) : List<EventItem> {
+  let rng = rng_from_seed(seed)
+  let s = scheduler_new(backend, 4, 8)
+  let seqs : List<Int> = []
+  for i in 0..n_events {
+    let ts = rng_next_range(rng, 1, 30)
+    let rng = ts[0]
+    let ps = rng_next_range(rng, 0, 5)
+    let rng = ps[0]
+    let res = scheduler_schedule(s, ts[1], ps[1], i * 10)
+    let pair = match res {
+      Option::Some(p) => p,
+      Option::None => (0, s),
+    }
+    let seqs = list_push(seqs, pair[0])
+    let s = pair[1]
+  }
+  // Cancel seq 1 and reschedule seq 2
+  let s = match scheduler_cancel(s, seqs[1]) {
+    Option::Some(next) => next,
+    Option::None => s,
+  }
+  let s = match scheduler_reschedule(s, seqs[2], 2, 0) {
+    Option::Some(next) => next,
+    Option::None => s,
+  }
+  let drained = scheduler_drain_all(s)
+  return drained[0]
+}
+
+test property_cross_backend_equivalence_and_tie_breaking {
+  let out_bin = run_workload_on_backend(QueueBackend::BinaryHeap, 777, 15)
+  let out_pair = run_workload_on_backend(QueueBackend::PairingHeap, 777, 15)
+  let out_cal = run_workload_on_backend(QueueBackend::CalendarQueue, 777, 15)
+
+  assert out_bin.len() == 14
+  assert out_pair.len() == 14
+  assert out_cal.len() == 14
+
+  assert hash_state(out_bin) == hash_state(out_pair)
+  assert hash_state(out_bin) == hash_state(out_cal)
+}
+
+test property_tie_breaking_tick_priority_seq_id {
+  let s = scheduler_new(QueueBackend::BinaryHeap, 4, 8)
+  let s = match scheduler_schedule(s, 10, 2, 100) { Option::Some(p) => p[1], Option::None => s }
+  let s = match scheduler_schedule(s, 10, 1, 200) { Option::Some(p) => p[1], Option::None => s }
+  let s = match scheduler_schedule(s, 10, 1, 300) { Option::Some(p) => p[1], Option::None => s }
+  let s = match scheduler_schedule(s, 5, 9, 400) { Option::Some(p) => p[1], Option::None => s }
+
+  assert scheduler_invariants_hold(s)
+  let d = scheduler_drain_all(s)
+  let evs = d[0]
+  assert scheduler_invariants_hold(d[1])
+  assert evs.len() == 4
+  // Order: (5,9,3)->400, (10,1,1)->200, (10,1,2)->300, (10,2,0)->100
+  assert evs[0].payload == 400
+  assert evs[1].payload == 200
+  assert evs[2].payload == 300
+  assert evs[3].payload == 100
+}
+
+test witness_reversible_scheduler_branches {
+  schedule_event()
+  schedule_event()
+  cancel_event()
+  dispatch_event(10)
+  assert SimTick(4) == 10
+  assert PendingEvents(4) == 0
+  assert CancelledEvents(4) == 1
+  assert DispatchedEvents(4) == 1
+  assert NextSeqId(4) == 3
+}

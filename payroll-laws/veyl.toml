@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/payroll-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Gross-to-net reconciliation, statutory floor/ceiling caps, overtime multiplier rules, garnishment priority ordering, retro-pay diffs, and pay-period uniqueness."
+license = "MIT OR Apache-2.0"
+keywords = ["payroll", "gross-to-net", "overtime", "garnishment", "retro-pay", "compliance"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+GrossToNetReconciled = "forall t: GrossPay(t) - TaxesWithheld(t) - Deductions(t) - Garnishments(t) == NetPay(t)"
+NonNegativeNetPay = "forall t: NetPay(t) >= 0"
+MinimumWageFloor = "forall t: EffectiveHourlyCents(t) >= StatutoryMinWageCents(t)"
+TaxableWageCeiling = "forall t: CappedTaxableWages(t) <= StatutoryWageCap(t)"
+OvertimeMultiplierFloor = "forall t: OvertimeRateBps(t) >= 15000"
+GarnishmentDisposableCap = "forall t: Garnishments(t) <= MaxGarnishable(t)"
+PayPeriodUnique = "forall t: DuplicatePeriodCount(t) == 0"
+RetroPayDiffConserved = "forall t: RetroPayPaid(t) == NewGross(t) - OldGross(t)"

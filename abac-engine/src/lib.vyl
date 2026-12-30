@@ -1,0 +1,533 @@
+/// `@veyll/abac-engine` — Attribute-Based Policy Evaluation Engine.
+///
+/// XACML/Cedar-style ABAC engine supporting rich attribute predicates,
+/// deny-overrides-permit resolution, partial evaluation with residual predicates,
+/// static policy conflict analysis, schema validation, and append-only audit logs.
+
+use std::collections
+
+// ── Temporal Signals & Formal Constraints ─────────────────────────────────
+
+state ExplicitDenyMatched(t) : Int = 0
+state PermitDecision(t) : Int = 0
+state MatchedRules(t) : Int = 0
+state InvalidAttributeTypes(t) : Int = 0
+state AuditEntryCount(t) : Int = 0
+
+constraint DenyOverridesPermit {
+  forall t: ExplicitDenyMatched(t) * PermitDecision(t) == 0
+}
+
+constraint DefaultDenyFallback {
+  forall t: MatchedRules(t) > 0 || PermitDecision(t) == 0
+}
+
+constraint SchemaValidatedAttributes {
+  forall t: InvalidAttributeTypes(t) == 0
+}
+
+constraint AuditLogMonotonic {
+  forall t: AuditEntryCount(t) >= 0
+}
+
+branch abac_deny_override_branch(t: Int) {
+  commit ~> ExplicitDenyMatched(t + 1) = 1
+  commit ~> PermitDecision(t + 1) = 0
+  commit ~> MatchedRules(t + 1) = MatchedRules(t) + 1
+  revert ~> ExplicitDenyMatched(t + 1) = 0
+  revert ~> PermitDecision(t + 1) = PermitDecision(t)
+  revert ~> MatchedRules(t + 1) = MatchedRules(t)
+}
+
+branch abac_audit_append_branch(t: Int) {
+  commit ~> AuditEntryCount(t + 1) = AuditEntryCount(t) + 1
+  revert ~> AuditEntryCount(t + 1) = AuditEntryCount(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct AttrPredicate {
+  scope: String,
+  key: String,
+  op: String,
+  expected_str: String,
+  expected_int: Int,
+  expected_list: List<String>,
+}
+
+pub struct AbacRule {
+  rule_id: String,
+  effect: String,
+  priority: Int,
+  actions: List<String>,
+  resource_types: List<String>,
+  predicates: List<AttrPredicate>,
+}
+
+pub struct AbacRequest {
+  subject_id: String,
+  action: String,
+  resource_id: String,
+  resource_type: String,
+  subject_str: Map<String, String>,
+  subject_int: Map<String, Int>,
+  resource_str: Map<String, String>,
+  resource_int: Map<String, Int>,
+  env_str: Map<String, String>,
+  env_int: Map<String, Int>,
+}
+
+pub struct AuditEntry {
+  entry_id: Int,
+  timestamp_ms: Int,
+  subject_id: String,
+  action: String,
+  resource_id: String,
+  decision: String,
+  matched_rules: List<String>,
+  reason: String,
+}
+
+pub struct AbacEngine {
+  rules: List<AbacRule>,
+  required_subject_keys: List<String>,
+  audit_log: List<AuditEntry>,
+}
+
+pub struct EvalResponse {
+  engine: AbacEngine,
+  decision: String,
+  allowed: Bool,
+  matched_rules: List<String>,
+  reason: String,
+}
+
+pub struct PartialEvalResult {
+  decision: String,
+  remaining_predicates: List<AttrPredicate>,
+  satisfied_rules: List<String>,
+  denied_by: String,
+}
+
+pub struct ConflictPair {
+  permit_rule_id: String,
+  deny_rule_id: String,
+  overlap_action: String,
+  overlap_resource_type: String,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  if n < 0 {
+    return "-" + fmt_pos_int(0 - n)
+  }
+  return fmt_pos_int(n)
+}
+
+fn fmt_pos_int(n: Int) : String {
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = n
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  return out
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let i = 0
+  while i < xs.len() {
+    if xs[i] == target {
+      return true
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+fn list_matches_or_star(xs: List<String>, val: String) : Bool {
+  if str_in_list(xs, "*") {
+    return true
+  }
+  return str_in_list(xs, val)
+}
+
+pub fn pred_str(scope: String, key: String, op: String, expected: String) : AttrPredicate {
+  return AttrPredicate {
+    scope: scope,
+    key: key,
+    op: op,
+    expected_str: expected,
+    expected_int: 0,
+    expected_list: [],
+  }
+}
+
+pub fn pred_int(scope: String, key: String, op: String, expected: Int) : AttrPredicate {
+  return AttrPredicate {
+    scope: scope,
+    key: key,
+    op: op,
+    expected_str: "",
+    expected_int: expected,
+    expected_list: [],
+  }
+}
+
+pub fn pred_in(scope: String, key: String, values: List<String>) : AttrPredicate {
+  return AttrPredicate {
+    scope: scope,
+    key: key,
+    op: "in",
+    expected_str: "",
+    expected_int: 0,
+    expected_list: values,
+  }
+}
+
+pub fn new_abac_engine(required_subject_keys: List<String>) : AbacEngine {
+  return AbacEngine {
+    rules: [],
+    required_subject_keys: required_subject_keys,
+    audit_log: [],
+  }
+}
+
+pub fn add_rule(eng: AbacEngine, rule: AbacRule) : AbacEngine {
+  return AbacEngine {
+    rules: push(eng.rules, rule),
+    required_subject_keys: eng.required_subject_keys,
+    audit_log: eng.audit_log,
+  }
+}
+
+// ── Predicate & Schema Evaluation ─────────────────────────────────────────
+
+fn lookup_str_attr(req: AbacRequest, scope: String, key: String) : Option<String> {
+  if scope == "subject" {
+    return map_get(req.subject_str, key)
+  }
+  if scope == "resource" {
+    return map_get(req.resource_str, key)
+  }
+  if scope == "env" {
+    return map_get(req.env_str, key)
+  }
+  return Option::None
+}
+
+fn lookup_int_attr(req: AbacRequest, scope: String, key: String) : Option<Int> {
+  if scope == "subject" {
+    return map_get(req.subject_int, key)
+  }
+  if scope == "resource" {
+    return map_get(req.resource_int, key)
+  }
+  if scope == "env" {
+    return map_get(req.env_int, key)
+  }
+  return Option::None
+}
+
+fn eval_predicate_tristate(req: AbacRequest, p: AttrPredicate) : Int {
+  // Returns: 1 = true, 0 = false, -1 = unknown (for partial eval)
+  if p.op == "gte_int" || p.op == "lte_int" || p.op == "eq_int" {
+    if !lookup_int_attr(req, p.scope, p.key).is_some() {
+      return -1
+    }
+    let v = match lookup_int_attr(req, p.scope, p.key) {
+      Option::Some(val) => val,
+      Option::None => 0,
+    }
+    if p.op == "gte_int" {
+      if v >= p.expected_int { return 1 }
+      return 0
+    }
+    if p.op == "lte_int" {
+      if v <= p.expected_int { return 1 }
+      return 0
+    }
+    if v == p.expected_int { return 1 }
+    return 0
+  }
+  if !lookup_str_attr(req, p.scope, p.key).is_some() {
+    return -1
+  }
+  let sv = match lookup_str_attr(req, p.scope, p.key) {
+    Option::Some(val) => val,
+    Option::None => "",
+  }
+  if p.op == "eq" {
+    if sv == p.expected_str { return 1 }
+    return 0
+  }
+  if p.op == "neq" {
+    if sv != p.expected_str { return 1 }
+    return 0
+  }
+  if p.op == "in" {
+    if str_in_list(p.expected_list, sv) { return 1 }
+    return 0
+  }
+  return 0
+}
+
+pub fn validate_request_schema(eng: AbacEngine, req: AbacRequest) : Bool {
+  let i = 0
+  while i < eng.required_subject_keys.len() {
+    let k = eng.required_subject_keys[i]
+    let has_s = map_get(req.subject_str, k).is_some()
+    let has_i = map_get(req.subject_int, k).is_some()
+    if !has_s && !has_i {
+      return false
+    }
+    let i = i + 1
+  }
+  return true
+}
+
+// ── Full Evaluation & Audit Logging ───────────────────────────────────────
+
+fn rule_matches_all(rule: AbacRule, req: AbacRequest) : Bool {
+  if !list_matches_or_star(rule.actions, req.action) || !list_matches_or_star(rule.resource_types, req.resource_type) {
+    return false
+  }
+  let j = 0
+  while j < rule.predicates.len() {
+    if eval_predicate_tristate(req, rule.predicates[j]) != 1 {
+      return false
+    }
+    let j = j + 1
+  }
+  return true
+}
+
+pub fn evaluate(eng: AbacEngine, req: AbacRequest, now_ms: Int) : EvalResponse {
+  if !validate_request_schema(eng, req) {
+    let entry = AuditEntry {
+      entry_id: eng.audit_log.len() + 1,
+      timestamp_ms: now_ms,
+      subject_id: req.subject_id,
+      action: req.action,
+      resource_id: req.resource_id,
+      decision: "DENY",
+      matched_rules: [],
+      reason: "schema_validation_failed",
+    }
+    let next_eng = AbacEngine {
+      rules: eng.rules,
+      required_subject_keys: eng.required_subject_keys,
+      audit_log: push(eng.audit_log, entry),
+    }
+    return EvalResponse {
+      engine: next_eng,
+      decision: "DENY",
+      allowed: false,
+      matched_rules: [],
+      reason: "schema_validation_failed",
+    }
+  }
+
+  let matched_permits: List<String> = []
+  let matched_denies: List<String> = []
+  let i = 0
+  while i < eng.rules.len() {
+    let rule = eng.rules[i]
+    if rule_matches_all(rule, req) {
+      if rule.effect == "DENY" {
+        let matched_denies = push(matched_denies, rule.rule_id)
+      } else {
+        let matched_permits = push(matched_permits, rule.rule_id)
+      }
+    }
+    let i = i + 1
+  }
+
+  let has_deny = matched_denies.len() > 0
+  let has_permit = matched_permits.len() > 0
+
+  let decision = if has_deny {
+    "DENY"
+  } else {
+    if has_permit { "PERMIT" } else { "DENY" }
+  }
+  let allowed = !has_deny && has_permit
+  let reason = if has_deny {
+    "explicit_deny_rule:" + matched_denies[0]
+  } else {
+    if has_permit {
+      "permitted_by_rule:" + matched_permits[0]
+    } else {
+      "default_deny_no_matching_rule"
+    }
+  }
+  let matched_all = if has_deny {
+    matched_denies
+  } else {
+    if has_permit { matched_permits } else { [] }
+  }
+
+  let entry = AuditEntry {
+    entry_id: eng.audit_log.len() + 1,
+    timestamp_ms: now_ms,
+    subject_id: req.subject_id,
+    action: req.action,
+    resource_id: req.resource_id,
+    decision: decision,
+    matched_rules: matched_all,
+    reason: reason,
+  }
+  let next_eng = AbacEngine {
+    rules: eng.rules,
+    required_subject_keys: eng.required_subject_keys,
+    audit_log: push(eng.audit_log, entry),
+  }
+  return EvalResponse {
+    engine: next_eng,
+    decision: decision,
+    allowed: allowed,
+    matched_rules: matched_all,
+    reason: reason,
+  }
+}
+
+// ── Partial Evaluation ────────────────────────────────────────────────────
+
+fn rule_has_false_pred(rule: AbacRule, req: AbacRequest) : Bool {
+  let j = 0
+  while j < rule.predicates.len() {
+    if eval_predicate_tristate(req, rule.predicates[j]) == 0 {
+      return true
+    }
+    let j = j + 1
+  }
+  return false
+}
+
+fn rule_unknown_preds(rule: AbacRule, req: AbacRequest) : List<AttrPredicate> {
+  let out: List<AttrPredicate> = []
+  let j = 0
+  while j < rule.predicates.len() {
+    let pred = rule.predicates[j]
+    if eval_predicate_tristate(req, pred) == -1 {
+      let out = push(out, pred)
+    }
+    let j = j + 1
+  }
+  return out
+}
+
+fn append_preds(dst: List<AttrPredicate>, src: List<AttrPredicate>) : List<AttrPredicate> {
+  let out = dst
+  let k = 0
+  while k < src.len() {
+    let out = push(out, src[k])
+    let k = k + 1
+  }
+  return out
+}
+
+pub fn partial_evaluate(eng: AbacEngine, req: AbacRequest) : PartialEvalResult {
+  let residuals: List<AttrPredicate> = []
+  let satisfied_permits: List<String> = []
+  let indeterminate_permits = 0
+
+  let i = 0
+  while i < eng.rules.len() {
+    let rule = eng.rules[i]
+    let applies = list_matches_or_star(rule.actions, req.action) && list_matches_or_star(rule.resource_types, req.resource_type)
+    if applies && !rule_has_false_pred(rule, req) {
+      let r_res = rule_unknown_preds(rule, req)
+      if r_res.len() == 0 && rule.effect == "DENY" {
+        return PartialEvalResult {
+          decision: "DENY",
+          remaining_predicates: [],
+          satisfied_rules: [rule.rule_id],
+          denied_by: rule.rule_id,
+        }
+      }
+      if r_res.len() == 0 && rule.effect == "PERMIT" {
+        let satisfied_permits = push(satisfied_permits, rule.rule_id)
+      }
+      if r_res.len() > 0 && rule.effect == "PERMIT" {
+        let indeterminate_permits = indeterminate_permits + 1
+      }
+      if r_res.len() > 0 {
+        let residuals = append_preds(residuals, r_res)
+      }
+    }
+    let i = i + 1
+  }
+
+  if satisfied_permits.len() > 0 && residuals.len() == 0 {
+    return PartialEvalResult {
+      decision: "PERMIT",
+      remaining_predicates: [],
+      satisfied_rules: satisfied_permits,
+      denied_by: "",
+    }
+  }
+  if residuals.len() > 0 || indeterminate_permits > 0 {
+    return PartialEvalResult {
+      decision: "INDETERMINATE",
+      remaining_predicates: residuals,
+      satisfied_rules: satisfied_permits,
+      denied_by: "",
+    }
+  }
+  return PartialEvalResult {
+    decision: "DENY",
+    remaining_predicates: [],
+    satisfied_rules: [],
+    denied_by: "default_deny",
+  }
+}
+
+// ── Static Policy Conflict Analysis ───────────────────────────────────────
+
+fn find_overlap_str(xs: List<String>, ys: List<String>) : String {
+  let i = 0
+  while i < xs.len() {
+    let a = xs[i]
+    if list_matches_or_star(ys, a) || a == "*" {
+      return a
+    }
+    let i = i + 1
+  }
+  return ""
+}
+
+pub fn detect_policy_conflicts(eng: AbacEngine) : List<ConflictPair> {
+  let conflicts: List<ConflictPair> = []
+  let i = 0
+  while i < eng.rules.len() {
+    let ra = eng.rules[i]
+    if ra.effect == "PERMIT" {
+      let j = 0
+      while j < eng.rules.len() {
+        let rb = eng.rules[j]
+        if rb.effect == "DENY" {
+          let act_overlap = find_overlap_str(ra.actions, rb.actions)
+          let res_overlap = find_overlap_str(ra.resource_types, rb.resource_types)
+          if act_overlap != "" && res_overlap != "" {
+            let conflicts = push(conflicts, ConflictPair {
+              permit_rule_id: ra.rule_id,
+              deny_rule_id: rb.rule_id,
+              overlap_action: act_overlap,
+              overlap_resource_type: res_overlap,
+            })
+          }
+        }
+        let j = j + 1
+      }
+    }
+    let i = i + 1
+  }
+  return conflicts
+}

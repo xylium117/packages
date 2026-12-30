@@ -1,0 +1,28 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/ab-experiment`.
+
+use src::lib
+
+test pruned_srm_or_underpowered_arm {
+  // SRM flag == 1 violates SrmHealthy -> pruned
+  record_experiment_eval(100, 1, 500, 50)
+  assert TotalAssignments(1) == 0
+
+  // Min arm < RequiredArmCount (10) violates MinGroupSampleSizeMet -> pruned
+  record_experiment_eval(10, 0, 500, 5)
+  assert TotalAssignments(2) == 0
+
+  // Alpha bps > 5000 violates FdrLevelValid -> pruned
+  record_experiment_eval(100, 0, 6000, 50)
+  assert TotalAssignments(3) == 0
+}
+
+test adversarial_invalid_experiment_inputs {
+  assert detect_srm(-1, 100, 0.5, 0.01).is_none()
+  assert detect_srm(100, 100, 1.0, 0.01).is_none()
+  assert compute_cuped([1.0], [1.0], [2.0, 3.0], [2.0, 3.0]).is_none()
+  assert sprt_evaluate(1.0, 2.0, 0.0, 10, 10, 0.5, 0.05, 0.2).is_none()
+  assert bonferroni_adjust([], 0.05).is_none()
+  assert benjamini_hochberg_fdr([0.05], 0.0).is_none()
+  assert required_sample_size_per_arm(0.0, 1.0, 0.05, 0.80).is_none()
+  assert required_sample_size_per_arm(0.5, 1.0, 0.05, 0.40).is_none()
+}

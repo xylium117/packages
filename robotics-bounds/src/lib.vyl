@@ -1,0 +1,189 @@
+/// `@veyll/robotics-bounds` — Robot Kinematics, Dynamics & ISO-10218 Safety Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::linalg` and `std::physics`.
+/// Covers:
+/// - Joint position, velocity, acceleration, and jerk limits
+/// - Torque & mechanical power envelopes
+/// - 3D workspace obstacle clearance margins
+/// - Jacobian determinant singularity avoidance
+/// - Emergency-stop (E-stop) zero-motion/zero-torque & braking-distance laws
+
+use std::linalg
+use std::math
+use std::physics
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct JointLimits {
+  pos_min_rad: Float,
+  pos_max_rad: Float,
+  vel_max_rad_s: Float,
+  accel_max_rad_s2: Float,
+  jerk_max_rad_s3: Float,
+  torque_max_nm: Float,
+  power_max_w: Float,
+}
+
+pub struct JointCommand {
+  pos_rad: Float,
+  vel_rad_s: Float,
+  accel_rad_s2: Float,
+  jerk_rad_s3: Float,
+  torque_nm: Float,
+  e_stop_active: Bool,
+}
+
+pub struct ObstacleSphere {
+  center: Vec3,
+  radius_m: Float,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state JointPosMrad(t) : Int = 0
+state JointMinMrad(t) : Int = -3141
+state JointMaxMrad(t) : Int = 3141
+state JointSpeedMradS(t) : Int = 500
+state JointMaxSpeedMradS(t) : Int = 2000
+state JointAccelMradS2(t) : Int = 1000
+state JointMaxAccelMradS2(t) : Int = 5000
+state JointJerkMradS3(t) : Int = 2000
+state JointMaxJerkMradS3(t) : Int = 20000
+state JointTorqueMnm(t) : Int = 15000
+state JointMaxTorqueMnm(t) : Int = 50000
+state ObstacleClearanceMm(t) : Int = 250
+state MinClearanceMm(t) : Int = 50
+state ManipulabilityDetScaled(t) : Int = 500
+state MinManipulabilityScaled(t) : Int = 100
+state EStopEngaged(t) : Int = 0
+state BrakingDistanceMm(t) : Int = 40
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// Joint angle must remain within mechanical hard/soft stops.
+constraint JointPosWithinLimits {
+  forall t: JointPosMrad(t) >= JointMinMrad(t) && JointPosMrad(t) <= JointMaxMrad(t)
+}
+
+/// Joint angular speed must not exceed rated velocity limit.
+constraint JointVelBounded {
+  forall t: JointSpeedMradS(t) <= JointMaxSpeedMradS(t)
+}
+
+/// Joint angular acceleration must stay within dynamic limit.
+constraint JointAccelBounded {
+  forall t: JointAccelMradS2(t) <= JointMaxAccelMradS2(t)
+}
+
+/// Joint jerk must stay within vibration/smoothness limit.
+constraint JointJerkBounded {
+  forall t: JointJerkMradS3(t) <= JointMaxJerkMradS3(t)
+}
+
+/// Joint torque magnitude must remain within actuator envelope.
+constraint TorqueEnvelopeRespected {
+  forall t: JointTorqueMnm(t) <= JointMaxTorqueMnm(t)
+}
+
+/// End-effector / link clearance to nearest obstacle must meet safety margin.
+constraint WorkspaceClearanceSafe {
+  forall t: ObstacleClearanceMm(t) >= MinClearanceMm(t)
+}
+
+/// Jacobian determinant margin must stay above singularity threshold.
+constraint SingularityMarginSafe {
+  forall t: ManipulabilityDetScaled(t) >= MinManipulabilityScaled(t)
+}
+
+/// When E-stop is engaged, commanded joint speed must be zero.
+constraint EStopZeroVelocity {
+  forall t: EStopEngaged(t) == 0 || JointSpeedMradS(t) == 0
+}
+
+/// When E-stop is engaged, actuator torque must be zeroed (STO).
+constraint EStopZeroTorque {
+  forall t: EStopEngaged(t) == 0 || JointTorqueMnm(t) == 0
+}
+
+/// Kinematic braking distance must not exceed available obstacle clearance.
+constraint StoppingDistanceSafe {
+  forall t: BrakingDistanceMm(t) <= ObstacleClearanceMm(t)
+}
+
+// ── Pure Robotics Safety Validators ───────────────────────────────────────
+
+/// Validate a joint command against position, velocity, accel, jerk, torque, power, and E-stop laws.
+pub fn joint_command_valid(cmd: JointCommand, lim: JointLimits) : Bool {
+  if cmd.pos_rad < lim.pos_min_rad || cmd.pos_rad > lim.pos_max_rad {
+    return false
+  }
+  if abs_float(cmd.vel_rad_s) > lim.vel_max_rad_s {
+    return false
+  }
+  if abs_float(cmd.accel_rad_s2) > lim.accel_max_rad_s2 {
+    return false
+  }
+  if abs_float(cmd.jerk_rad_s3) > lim.jerk_max_rad_s3 {
+    return false
+  }
+  if abs_float(cmd.torque_nm) > lim.torque_max_nm {
+    return false
+  }
+  if abs_float(cmd.torque_nm * cmd.vel_rad_s) > lim.power_max_w {
+    return false
+  }
+  if cmd.e_stop_active {
+    if abs_float(cmd.vel_rad_s) > 0.0 || abs_float(cmd.torque_nm) > 0.0 {
+      return false
+    }
+  }
+  return true
+}
+
+/// Check 3D workspace clearance between a link/EE point and all spherical obstacles.
+pub fn workspace_clearance_safe(ee_pos: Vec3, ee_radius_m: Float, safety_margin_m: Float, obstacles: List<ObstacleSphere>) : Bool {
+  if ee_radius_m < 0.0 || safety_margin_m < 0.0 {
+    return false
+  }
+  let n = obstacles.len()
+  for i in 0..n {
+    let obs = obstacles[i]
+    let dist = ee_pos.sub(obs.center).norm()
+    if dist < obs.radius_m + ee_radius_m + safety_margin_m {
+      return false
+    }
+  }
+  return true
+}
+
+/// Check 2-DOF planar Jacobian non-singularity (`|det(J)| >= min_det`) and invertibility.
+pub fn jacobian_2x2_nonsingular(j: Mat2, min_det: Float) : Bool {
+  if min_det <= 0.0 {
+    return false
+  }
+  let det = mat2_det(j)
+  if abs_float(det) < min_det {
+    return false
+  }
+  return match mat2_inv(j) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+/// Check 3-DOF spatial Jacobian non-singularity (`|det(J)| >= min_det`).
+pub fn jacobian_3x3_nonsingular(j: Mat3, min_det: Float) : Bool {
+  if min_det <= 0.0 {
+    return false
+  }
+  return abs_float(mat3_det(j)) >= min_det
+}
+
+/// Check kinematic stopping distance `v^2 / (2 * decel_max) <= clearance_m`.
+pub fn stopping_distance_safe(speed_mps: Float, decel_max_mps2: Float, clearance_m: Float) : Bool {
+  if speed_mps < 0.0 || decel_max_mps2 <= 0.0 || clearance_m < 0.0 {
+    return false
+  }
+  let d_stop = (speed_mps * speed_mps) / (2.0 * decel_max_mps2)
+  return d_stop <= clearance_m
+}

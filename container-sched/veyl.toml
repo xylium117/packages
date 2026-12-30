@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/container-sched"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Bin-packing cluster scheduler supporting affinity/anti-affinity, taints, preemption, gang scheduling, and quotas."
+license = "MIT OR Apache-2.0"
+keywords = ["scheduler", "bin-packing", "kubernetes", "affinity", "preemption", "gang-scheduling", "quotas"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/bipartite-match" = { version = "1.0.0", path = "../bipartite-match" }
+"@veyll/fairness-laws" = { version = "1.0.0", path = "../fairness-laws" }
+"@veyll/schedule-laws" = { version = "1.0.0", path = "../schedule-laws" }
+
+[constraints]
+NonNegativeScheduled = "forall t: ScheduledPods(t) >= 0"
+NonNegativePreemptions = "forall t: PreemptedPods(t) >= 0"
+NonNegativeAllocatedCpu = "forall t: AllocatedCpuMillicores(t) >= 0"
+ZeroQuotaViolations = "forall t: QuotaViolations(t) == 0"

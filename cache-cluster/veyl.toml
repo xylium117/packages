@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/cache-cluster"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Sharded distributed cache with consistent hashing, read-through/write-behind, stampede coalescing, and hot-key replication."
+license = "MIT OR Apache-2.0"
+keywords = ["cache", "distributed-cache", "consistent-hashing", "write-behind", "singleflight", "hot-key"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/consistent-hash" = { version = "1.0.0", path = "../consistent-hash" }
+"@core/lru-deterministic" = { version = "1.0.0", path = "../lru-deterministic" }
+"@core/bloom-deterministic" = { version = "1.0.0", path = "../bloom-deterministic" }
+
+[constraints]
+NonNegativeCachedKeys = "forall t: TotalCachedKeys(t) >= 0"
+NonNegativeDirtyKeys = "forall t: DirtyWriteBehindKeys(t) >= 0"
+NonNegativeCoalesced = "forall t: CoalescedRequests(t) >= 0"
+NonNegativeHotReplicas = "forall t: HotKeyReplicas(t) >= 0"

@@ -1,0 +1,540 @@
+/// `@veyll/kalman-filter` — Linear KF, EKF, UKF & RTS Smoother with PSD Enforcement (Strand).
+
+use std::linalg
+use std::collections
+use std::math
+
+state FilterSteps(t) : Int = 0
+state CovJitterCount(t) : Int = 0
+state CovPsdValid(t) : Int = 1
+
+constraint FilterStepsNonNeg {
+  forall t: FilterSteps(t) >= 0
+}
+
+constraint JitterCountNonNeg {
+  forall t: CovJitterCount(t) >= 0
+}
+
+constraint PsdValidFlag {
+  forall t: CovPsdValid(t) >= 0
+}
+
+branch record_filter_step(next_steps: Int, next_jitters: Int, psd_ok: Int) {
+  commit ~> FilterSteps(t + 1) = FilterSteps(t) + next_steps
+  commit ~> CovJitterCount(t + 1) = CovJitterCount(t) + next_jitters
+  commit ~> CovPsdValid(t + 1) = psd_ok
+  revert ~> FilterSteps(t + 1) = FilterSteps(t)
+  revert ~> CovJitterCount(t + 1) = CovJitterCount(t)
+  revert ~> CovPsdValid(t + 1) = CovPsdValid(t)
+}
+
+pub struct KalmanEstimate {
+  x: List<Float>,
+  cov: List<Float>,
+  dim: Int,
+}
+
+pub struct LinearStepResult {
+  est: KalmanEstimate,
+  x_pred: List<Float>,
+  p_pred: List<Float>,
+  innovation: List<Float>,
+  nis: Float,
+}
+
+pub struct UkfSigmaPoints {
+  points: List<List<Float>>,
+  wm: List<Float>,
+  wc: List<Float>,
+  dim: Int,
+}
+
+pub struct RtsResult {
+  smoothed: List<KalmanEstimate>,
+}
+
+fn itof(n: Int) : Float {
+  let sign = 1.0
+  let k = n
+  if k < 0 {
+    let sign = -1.0
+    let k = -k
+  }
+  let acc = 0.0
+  let base = 1.0
+  while k > 0 {
+    if k % 2 == 1 {
+      let acc = acc + base
+    }
+    let base = base * 2.0
+    let k = k / 2
+  }
+  return sign * acc
+}
+
+pub fn vec_zeros(n: Int) : List<Float> {
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, 0.0)
+  }
+  return out
+}
+
+pub fn vec_add(a: List<Float>, b: List<Float>) : List<Float> {
+  let n = min(a.len(), b.len())
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, a[i] + b[i])
+  }
+  return out
+}
+
+pub fn vec_sub(a: List<Float>, b: List<Float>) : List<Float> {
+  let n = min(a.len(), b.len())
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, a[i] - b[i])
+  }
+  return out
+}
+
+pub fn mat_zeros(r: Int, c: Int) : List<Float> {
+  return vec_zeros(r * c)
+}
+
+pub fn mat_eye(n: Int) : List<Float> {
+  let m = mat_zeros(n, n)
+  for i in 0..n {
+    let m = list_set(m, i * n + i, 1.0)
+  }
+  return m
+}
+
+pub fn mat_add(a: List<Float>, b: List<Float>) : List<Float> {
+  return vec_add(a, b)
+}
+
+pub fn mat_sub(a: List<Float>, b: List<Float>) : List<Float> {
+  return vec_sub(a, b)
+}
+
+pub fn mat_transpose(a: List<Float>, r: Int, c: Int) : List<Float> {
+  let out = mat_zeros(c, r)
+  for i in 0..r {
+    for j in 0..c {
+      let out = list_set(out, j * r + i, a[i * c + j])
+    }
+  }
+  return out
+}
+
+pub fn mat_mul(a: List<Float>, ar: Int, ac: Int, b: List<Float>, bc: Int) : List<Float> {
+  let out = mat_zeros(ar, bc)
+  for i in 0..ar {
+    for j in 0..bc {
+      let s = 0.0
+      for k in 0..ac {
+        let s = s + a[i * ac + k] * b[k * bc + j]
+      }
+      let out = list_set(out, i * bc + j, s)
+    }
+  }
+  return out
+}
+
+pub fn mat_vec_mul(a: List<Float>, r: Int, c: Int, v: List<Float>) : List<Float> {
+  let out = vec_zeros(r)
+  for i in 0..r {
+    let s = 0.0
+    for j in 0..c {
+      let s = s + a[i * c + j] * v[j]
+    }
+    let out = list_set(out, i, s)
+  }
+  return out
+}
+
+pub fn mat_symmetrize(a: List<Float>, n: Int) : List<Float> {
+  let out = mat_zeros(n, n)
+  for i in 0..n {
+    for j in 0..n {
+      let out = list_set(out, i * n + j, 0.5 * (a[i * n + j] + a[j * n + i]))
+    }
+  }
+  return out
+}
+
+pub fn mat_cholesky(a: List<Float>, n: Int) : List<Float> {
+  let l = mat_zeros(n, n)
+  for i in 0..n {
+    for j in 0..(i + 1) {
+      let s = a[i * n + j]
+      for k in 0..j {
+        let s = s - l[i * n + k] * l[j * n + k]
+      }
+      if i == j {
+        if s > 0.000000000000000001 {
+          let l = list_set(l, i * n + j, sqrt(s))
+        } else {
+          let l = list_set(l, i * n + j, 0.000000001)
+        }
+      } else {
+        let diag = l[j * n + j]
+        if abs(diag) > 0.000000000000001 {
+          let l = list_set(l, i * n + j, s / diag)
+        }
+      }
+    }
+  }
+  return l
+}
+
+fn is_cholesky_valid(a: List<Float>, n: Int) : Bool {
+  let l = mat_zeros(n, n)
+  for i in 0..n {
+    for j in 0..(i + 1) {
+      let s = a[i * n + j]
+      for k in 0..j {
+        let s = s - l[i * n + k] * l[j * n + k]
+      }
+      if i == j {
+        if s <= 0.000000000000001 {
+          return false
+        }
+        let l = list_set(l, i * n + j, sqrt(s))
+      } else {
+        let l = list_set(l, i * n + j, s / l[j * n + j])
+      }
+    }
+  }
+  return true
+}
+
+pub fn enforce_psd(p_in: List<Float>, n: Int, min_diag: Float) : List<Float> {
+  let p = mat_symmetrize(p_in, n)
+  for i in 0..n {
+    if p[i * n + i] < min_diag {
+      let p = list_set(p, i * n + i, min_diag)
+    }
+  }
+  if is_cholesky_valid(p, n) {
+    return p
+  }
+  let jitter = max(min_diag, 0.000000001)
+  let attempt = 0
+  while attempt < 8 {
+    for j_idx in 0..n {
+      let p = list_set(p, j_idx * n + j_idx, p[j_idx * n + j_idx] + jitter)
+    }
+    if is_cholesky_valid(p, n) {
+      return p
+    }
+    let jitter = jitter * 10.0
+    let attempt = attempt + 1
+  }
+  return p
+}
+
+pub fn mat_inv_general(a_in: List<Float>, n: Int) : List<Float> {
+  let w = 2 * n
+  let aug = mat_zeros(n, w)
+  for i in 0..n {
+    for j in 0..n {
+      let aug = list_set(aug, i * w + j, a_in[i * n + j])
+    }
+    let aug = list_set(aug, i * w + (n + i), 1.0)
+  }
+
+  for col in 0..n {
+    let pivot_row = col
+    let max_val = abs(aug[col * w + col])
+    for r in (col + 1)..n {
+      let v = abs(aug[r * w + col])
+      if v > max_val {
+        let max_val = v
+        let pivot_row = r
+      }
+    }
+    if pivot_row != col {
+      for k in 0..w {
+        let tmp = aug[col * w + k]
+        let aug = list_set(aug, col * w + k, aug[pivot_row * w + k])
+        let aug = list_set(aug, pivot_row * w + k, tmp)
+      }
+    }
+    let pivot = aug[col * w + col]
+    if abs(pivot) < 0.000000000000001 {
+      let pivot = 0.000000000000001
+    }
+    for k in 0..w {
+      let aug = list_set(aug, col * w + k, aug[col * w + k] / pivot)
+    }
+    for r in 0..n {
+      if r != col {
+        let factor = aug[r * w + col]
+        for c2 in 0..w {
+          let aug = list_set(aug, r * w + c2, aug[r * w + c2] - factor * aug[col * w + c2])
+        }
+      }
+    }
+  }
+
+  let inv = mat_zeros(n, n)
+  for i in 0..n {
+    for j in 0..n {
+      let inv = list_set(inv, i * n + j, aug[i * w + (n + j)])
+    }
+  }
+  return inv
+}
+
+pub fn kf_predict(est: KalmanEstimate, f_mat: List<Float>, b_mat: List<Float>, u: List<Float>, q_mat: List<Float>) : KalmanEstimate {
+  let n = est.dim
+  let x_pred = mat_vec_mul(f_mat, n, n, est.x)
+  if u.len() > 0 {
+    let x_pred = vec_add(x_pred, mat_vec_mul(b_mat, n, u.len(), u))
+  }
+  let fp = mat_mul(f_mat, n, n, est.cov, n)
+  let f_t = mat_transpose(f_mat, n, n)
+  let p_pred = enforce_psd(mat_add(mat_mul(fp, n, n, f_t, n), q_mat), n, 0.000000000001)
+  return KalmanEstimate { x: x_pred, cov: p_pred, dim: n }
+}
+
+pub fn kf_update(pred: KalmanEstimate, z: List<Float>, h_mat: List<Float>, r_mat: List<Float>) : LinearStepResult {
+  let n = pred.dim
+  let m = z.len()
+  let y = vec_sub(z, mat_vec_mul(h_mat, m, n, pred.x))
+
+  let h_t = mat_transpose(h_mat, m, n)
+  let ph_t = mat_mul(pred.cov, n, n, h_t, m)
+  let s_mat = enforce_psd(mat_add(mat_mul(h_mat, m, n, ph_t, m), r_mat), m, 0.000000000001)
+  let s_inv = mat_inv_general(s_mat, m)
+
+  let k_gain = mat_mul(ph_t, n, m, s_inv, m)
+  let x_upd = vec_add(pred.x, mat_vec_mul(k_gain, n, m, y))
+
+  let i_kh = mat_sub(mat_eye(n), mat_mul(k_gain, n, m, h_mat, n))
+  let i_kh_t = mat_transpose(i_kh, n, n)
+  let term1 = mat_mul(mat_mul(i_kh, n, n, pred.cov, n), n, n, i_kh_t, n)
+  let k_t = mat_transpose(k_gain, n, m)
+  let term2 = mat_mul(mat_mul(k_gain, n, m, r_mat, m), n, m, k_t, n)
+  let p_upd = enforce_psd(mat_add(term1, term2), n, 0.000000000001)
+
+  let s_inv_y = mat_vec_mul(s_inv, m, m, y)
+  let nis = 0.0
+  for i in 0..m {
+    let nis = nis + y[i] * s_inv_y[i]
+  }
+  if nis < 0.0 {
+    let nis = 0.0
+  }
+
+  return LinearStepResult {
+    est: KalmanEstimate { x: x_upd, cov: p_upd, dim: n },
+    x_pred: pred.x,
+    p_pred: pred.cov,
+    innovation: y,
+    nis: nis,
+  }
+}
+
+pub fn ekf_predict(est: KalmanEstimate, x_next: List<Float>, f_jac: List<Float>, q_mat: List<Float>) : KalmanEstimate {
+  let n = est.dim
+  let fp = mat_mul(f_jac, n, n, est.cov, n)
+  let f_t = mat_transpose(f_jac, n, n)
+  let p_pred = enforce_psd(mat_add(mat_mul(fp, n, n, f_t, n), q_mat), n, 0.000000000001)
+  return KalmanEstimate { x: x_next, cov: p_pred, dim: n }
+}
+
+pub fn ekf_update(pred: KalmanEstimate, z: List<Float>, z_pred: List<Float>, h_jac: List<Float>, r_mat: List<Float>) : LinearStepResult {
+  let n = pred.dim
+  let m = z.len()
+  let y = vec_sub(z, z_pred)
+
+  let h_t = mat_transpose(h_jac, m, n)
+  let ph_t = mat_mul(pred.cov, n, n, h_t, m)
+  let s_mat = enforce_psd(mat_add(mat_mul(h_jac, m, n, ph_t, m), r_mat), m, 0.000000000001)
+  let s_inv = mat_inv_general(s_mat, m)
+
+  let k_gain = mat_mul(ph_t, n, m, s_inv, m)
+  let x_upd = vec_add(pred.x, mat_vec_mul(k_gain, n, m, y))
+
+  let i_kh = mat_sub(mat_eye(n), mat_mul(k_gain, n, m, h_jac, n))
+  let i_kh_t = mat_transpose(i_kh, n, n)
+  let term1 = mat_mul(mat_mul(i_kh, n, n, pred.cov, n), n, n, i_kh_t, n)
+  let k_t = mat_transpose(k_gain, n, m)
+  let term2 = mat_mul(mat_mul(k_gain, n, m, r_mat, m), n, m, k_t, n)
+  let p_upd = enforce_psd(mat_add(term1, term2), n, 0.000000000001)
+
+  let s_inv_y = mat_vec_mul(s_inv, m, m, y)
+  let nis = 0.0
+  for i in 0..m {
+    let nis = nis + y[i] * s_inv_y[i]
+  }
+  if nis < 0.0 {
+    let nis = 0.0
+  }
+
+  return LinearStepResult {
+    est: KalmanEstimate { x: x_upd, cov: p_upd, dim: n },
+    x_pred: pred.x,
+    p_pred: pred.cov,
+    innovation: y,
+    nis: nis,
+  }
+}
+
+pub fn ukf_sigma_points(est: KalmanEstimate, alpha: Float, beta: Float, kappa: Float) : UkfSigmaPoints {
+  let n = est.dim
+  let nf = itof(n)
+  let lambda = alpha * alpha * (nf + kappa) - nf
+  let scale = sqrt(max(0.000000000001, nf + lambda))
+
+  let p_psd = enforce_psd(est.cov, n, 0.000000000001)
+  let l_mat = mat_cholesky(p_psd, n)
+
+  let points : List<List<Float>> = []
+  let points = list_push(points, est.x)
+
+  for j in 0..n {
+    let p_plus = vec_zeros(n)
+    for i in 0..n {
+      let p_plus = list_set(p_plus, i, est.x[i] + scale * l_mat[i * n + j])
+    }
+    let points = list_push(points, p_plus)
+  }
+  for j in 0..n {
+    let p_minus = vec_zeros(n)
+    for i in 0..n {
+      let p_minus = list_set(p_minus, i, est.x[i] - scale * l_mat[i * n + j])
+    }
+    let points = list_push(points, p_minus)
+  }
+
+  let denom = nf + lambda
+  let wm : List<Float> = [lambda / denom]
+  let wc : List<Float> = [lambda / denom + (1.0 - alpha * alpha + beta)]
+  let w_other = 0.5 / denom
+  for k in 1..(2 * n + 1) {
+    let wm = list_push(wm, w_other)
+    let wc = list_push(wc, w_other)
+  }
+
+  return UkfSigmaPoints { points: points, wm: wm, wc: wc, dim: n }
+}
+
+pub fn ukf_predict_from_propagated(sigma_prop: List<List<Float>>, wm: List<Float>, wc: List<Float>, n: Int, q_mat: List<Float>) : KalmanEstimate {
+  let num_sig = sigma_prop.len()
+  let x_mean = vec_zeros(n)
+  for s in 0..num_sig {
+    for i in 0..n {
+      let x_mean = list_set(x_mean, i, x_mean[i] + wm[s] * sigma_prop[s][i])
+    }
+  }
+
+  let p_pred = mat_zeros(n, n)
+  for s in 0..num_sig {
+    let d = vec_sub(sigma_prop[s], x_mean)
+    for i in 0..n {
+      for j in 0..n {
+        let p_pred = list_set(p_pred, i * n + j, p_pred[i * n + j] + wc[s] * d[i] * d[j])
+      }
+    }
+  }
+  let p_pred = enforce_psd(mat_add(p_pred, q_mat), n, 0.000000000001)
+  return KalmanEstimate { x: x_mean, cov: p_pred, dim: n }
+}
+
+pub fn ukf_update_from_meas_sigmas(pred: KalmanEstimate, sigma_x: List<List<Float>>, sigma_z: List<List<Float>>, wm: List<Float>, wc: List<Float>, z: List<Float>, r_mat: List<Float>) : LinearStepResult {
+  let n = pred.dim
+  let m = z.len()
+  let num_sig = sigma_z.len()
+
+  let z_mean = vec_zeros(m)
+  for s in 0..num_sig {
+    for i in 0..m {
+      let z_mean = list_set(z_mean, i, z_mean[i] + wm[s] * sigma_z[s][i])
+    }
+  }
+
+  let s_mat = mat_zeros(m, m)
+  let p_xz = mat_zeros(n, m)
+  for s in 0..num_sig {
+    let dx = vec_sub(sigma_x[s], pred.x)
+    let dz = vec_sub(sigma_z[s], z_mean)
+    for i in 0..m {
+      for j in 0..m {
+        let s_mat = list_set(s_mat, i * m + j, s_mat[i * m + j] + wc[s] * dz[i] * dz[j])
+      }
+    }
+    for i in 0..n {
+      for j in 0..m {
+        let p_xz = list_set(p_xz, i * m + j, p_xz[i * m + j] + wc[s] * dx[i] * dz[j])
+      }
+    }
+  }
+
+  let s_mat = enforce_psd(mat_add(s_mat, r_mat), m, 0.000000000001)
+  let s_inv = mat_inv_general(s_mat, m)
+  let k_gain = mat_mul(p_xz, n, m, s_inv, m)
+
+  let y = vec_sub(z, z_mean)
+  let x_upd = vec_add(pred.x, mat_vec_mul(k_gain, n, m, y))
+  let ks = mat_mul(k_gain, n, m, s_mat, m)
+  let k_t = mat_transpose(k_gain, n, m)
+  let p_upd = enforce_psd(mat_sub(pred.cov, mat_mul(ks, n, m, k_t, n)), n, 0.000000000001)
+
+  let s_inv_y = mat_vec_mul(s_inv, m, m, y)
+  let nis = 0.0
+  for i in 0..m {
+    let nis = nis + y[i] * s_inv_y[i]
+  }
+  if nis < 0.0 {
+    let nis = 0.0
+  }
+
+  return LinearStepResult {
+    est: KalmanEstimate { x: x_upd, cov: p_upd, dim: n },
+    x_pred: pred.x,
+    p_pred: pred.cov,
+    innovation: y,
+    nis: nis,
+  }
+}
+
+pub fn rts_smooth(filtered: List<KalmanEstimate>, f_mats: List<List<Float>>, q_mats: List<List<Float>>) : RtsResult {
+  let k_len = filtered.len()
+  if k_len == 0 {
+    return RtsResult { smoothed: [] }
+  }
+  let smoothed = filtered
+  let k = k_len - 2
+  while k >= 0 {
+    let f = f_mats[k]
+    let q = q_mats[k]
+    let cur = filtered[k]
+    let n = cur.dim
+
+    let x_pred = mat_vec_mul(f, n, n, cur.x)
+    let fp = mat_mul(f, n, n, cur.cov, n)
+    let f_t = mat_transpose(f, n, n)
+    let p_pred = enforce_psd(mat_add(mat_mul(fp, n, n, f_t, n), q), n, 0.000000000001)
+    let p_pred_inv = mat_inv_general(p_pred, n)
+
+    let g_gain = mat_mul(mat_mul(cur.cov, n, n, f_t, n), n, n, p_pred_inv, n)
+    let next_s = smoothed[k + 1]
+    let dx = vec_sub(next_s.x, x_pred)
+    let x_smooth = vec_add(cur.x, mat_vec_mul(g_gain, n, n, dx))
+
+    let dp = mat_sub(next_s.cov, p_pred)
+    let g_t = mat_transpose(g_gain, n, n)
+    let g_dp_gt = mat_mul(mat_mul(g_gain, n, n, dp, n), n, n, g_t, n)
+    let p_smooth = enforce_psd(mat_add(cur.cov, g_dp_gt), n, 0.000000000001)
+
+    let smoothed = list_set(smoothed, k, KalmanEstimate { x: x_smooth, cov: p_smooth, dim: n })
+    let k = k - 1
+  }
+
+  return RtsResult { smoothed: smoothed }
+}

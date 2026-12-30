@@ -1,0 +1,60 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/energy-laws`.
+
+use std::decimal
+use std::physics
+use src::lib
+
+branch adversarial_perpetual_motion(free_energy: Int) {
+  commit ~> KineticEnergy(t + 1) = KineticEnergy(t) + free_energy
+  revert ~> KineticEnergy(t + 1) = KineticEnergy(t)
+}
+
+branch adversarial_entropy_decrease() {
+  commit ~> EntropyDelta(t + 1) = -5
+  revert ~> EntropyDelta(t + 1) = EntropyDelta(t)
+}
+
+branch adversarial_charge_creation() {
+  commit ~> NetCharge(t + 1) = NetCharge(t) + 1
+  revert ~> NetCharge(t + 1) = NetCharge(t)
+}
+
+test pruned_unphysical_conservation_violations {
+  adversarial_perpetual_motion(500)
+  assert KineticEnergy(1) == 0
+  adversarial_entropy_decrease()
+  assert EntropyDelta(2) == 0
+  adversarial_charge_creation()
+  assert NetCharge(3) == 0
+}
+
+test counterexamples_momentum_and_quantum_violations {
+  let p0 = [ParticleState { mass: 2.0, pos: vec3(0.0, 1.0, 0.0), vel: vec3(5.0, 0.0, 0.0) }]
+  let p_bad = [ParticleState { mass: 2.0, pos: vec3(0.0, 1.0, 0.0), vel: vec3(6.0, 0.0, 0.0) }]
+  assert !linear_momentum_conserved(p0, p_bad, 0.001)
+  assert !angular_momentum_conserved(p0, p_bad, 0.001)
+
+  // Missing anti-neutrino violates lepton number
+  let neutron = QuantumNumbers { charge_thirds: 0, baryon_thirds: 3, lepton_number: 0 }
+  let proton = QuantumNumbers { charge_thirds: 3, baryon_thirds: 3, lepton_number: 0 }
+  let electron = QuantumNumbers { charge_thirds: -3, baryon_thirds: 0, lepton_number: 1 }
+  assert !quantum_numbers_conserved([neutron], [proton, electron])
+}
+
+test counterexamples_entropy_and_symplectic_instability {
+  let t0 = ThermoState {
+    entropy: decimal_new(1050, 2),
+    internal_energy: decimal_new(5000, 2),
+    temperature_k: decimal_new(30000, 2),
+  }
+  let t_bad = ThermoState {
+    entropy: decimal_new(1000, 2),
+    internal_energy: decimal_new(5000, 2),
+    temperature_k: decimal_new(30000, 2),
+  }
+  assert !entropy_non_decreasing(t0, t_bad)
+
+  // Overly large dt = 1.5 with k = 4.0 destabilizes or violates tight tol
+  let b0 = body1d(1.0, 0.0, 1.0)
+  assert !harmonic_symplectic_bounded(b0, 4.0, 1.5, 50, 0.0001)
+}

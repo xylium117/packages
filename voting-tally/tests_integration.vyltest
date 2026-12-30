@@ -1,0 +1,60 @@
+/// Integration & Replay Verification Suite for `@veyll/voting-tally`.
+
+use src::lib
+
+fn unwrap_el(opt: Option<ElectionLedger>, fb: ElectionLedger) : ElectionLedger {
+  return match opt {
+    Option::Some(l) => l,
+    Option::None => fb,
+  }
+}
+
+fn check_irv_and_condorcet() : Bool {
+  let e0 = election_new("city-mayor", ["A", "B", "C"], 100)
+  let e1 = unwrap_el(cast_ballot(e0, "b1", "u1", ["A", "C", "B"], [], 1), e0)
+  let e2 = unwrap_el(cast_ballot(e1, "b2", "u2", ["A", "C", "B"], [], 2), e1)
+  let e3 = unwrap_el(cast_ballot(e2, "b3", "u3", ["B", "C", "A"], [], 3), e2)
+  let e4 = unwrap_el(cast_ballot(e3, "b4", "u4", ["C", "B", "A"], [], 4), e3)
+  let e5 = unwrap_el(cast_ballot(e4, "b5", "u5", ["C", "A", "B"], [], 5), e4)
+
+  let irv = tally_irv(e5)
+  let cond = tally_condorcet(e5)
+  return irv.audit_verified &&
+    len(irv.winners) == 1 &&
+    irv.winners[0] == "C" &&
+    len(cond.winners) == 1 &&
+    cond.winners[0] == "C"
+}
+
+fn check_stv_multi_seat() : Bool {
+  let e0 = election_new("council-2seat", ["X", "Y", "Z", "W"], 100)
+  let e1 = unwrap_el(cast_ballot(e0, "b1", "u1", ["X", "Y"], [], 1), e0)
+  let e2 = unwrap_el(cast_ballot(e1, "b2", "u2", ["X", "Y"], [], 2), e1)
+  let e3 = unwrap_el(cast_ballot(e2, "b3", "u3", ["X", "Z"], [], 3), e2)
+  let e4 = unwrap_el(cast_ballot(e3, "b4", "u4", ["X", "Y"], [], 4), e3)
+  let e5 = unwrap_el(cast_ballot(e4, "b5", "u5", ["Z", "W"], [], 5), e4)
+  let e6 = unwrap_el(cast_ballot(e5, "b6", "u6", ["W", "Z"], [], 6), e5)
+
+  let stv = tally_stv(e6, 2)
+  return stv.audit_verified && len(stv.winners) == 2 && stv.winners[0] == "X"
+}
+
+fn check_quadratic_voting() : Bool {
+  let e0 = election_new("grants-qf", ["Infra", "Docs", "SDK"], 25)
+  let e1 = unwrap_el(cast_ballot(e0, "b1", "u1", ["Infra", "Docs"], [4, 3], 10), e0)
+  let e2 = unwrap_el(cast_ballot(e1, "b2", "u2", ["Docs", "SDK"], [5, 0], 20), e1)
+  let qf = tally_quadratic(e2)
+  return qf.audit_verified && len(qf.winners) == 1 && qf.winners[0] == "Docs"
+}
+
+test integration_irv_and_condorcet_agreement {
+  assert check_irv_and_condorcet()
+}
+
+test integration_stv_droop_quota_multi_seat {
+  assert check_stv_multi_seat()
+}
+
+test integration_quadratic_budget_tally {
+  assert check_quadratic_voting()
+}

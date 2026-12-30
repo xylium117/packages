@@ -1,0 +1,31 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/temporal-map`.
+
+use src::lib
+
+test pruned_negative_tick_and_entry_branches {
+  // put_entry(-1, 0) violates NonNegativeEntries (0 + (-1) < 0) -> commit pruned, revert survives
+  put_entry(-1, 0)
+  assert EntryCount(1) == 0
+
+  // rollback_tick(-5) violates MonotonicTick (MapTick >= 0) -> commit pruned, revert survives
+  rollback_tick(-5)
+  assert MapTick(2) == 0
+}
+
+test adversarial_out_of_order_and_pre_compaction_bounds {
+  let m0 = tmap_new()
+  let m5 = match tmap_put_at(m0, "x", 42, 5) { Option::Some(v) => v, Option::None => m0 }
+
+  // Writing backward in time (tick 3 < current_tick 5) must be rejected
+  assert tmap_put_at(m5, "x", 99, 3).is_none()
+  assert tmap_delete_at(m5, "x", 4).is_none()
+
+  // Compaction beyond current_tick or rollback before compacted_before must be rejected
+  assert tmap_compact_before(m5, 6).is_none()
+  let comp = match tmap_compact_before(m5, 5) { Option::Some(v) => v, Option::None => m5 }
+  assert tmap_get_at(comp, "x", 4).is_none()
+  assert tmap_rollback_to(comp, 4).is_none()
+
+  // Inverted range scan returns empty
+  assert tmap_range_scan_at(m5, "z", "a", 5).len() == 0
+}

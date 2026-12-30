@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/schedule-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Scheduling and workforce laws: RCPSP resource-constrained scheduling, no-double-booking, precedence DAG legality, crew shift regulations, rest-period laws, and capacity envelopes."
+license = "MIT OR Apache-2.0"
+keywords = ["scheduling", "rcpsp", "dag", "workforce", "shift", "capacity"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+CapacityEnvelope = "forall t: ResourceDemand(t) >= 0 && ResourceDemand(t) <= ResourceSupply(t)"
+WorkerHeadcountBounded = "forall t: ActiveWorkers(t) >= 0 && ActiveWorkers(t) <= WorkerCapacity(t)"
+NoDoubleBooking = "forall t: DoubleBookedSlots(t) == 0"
+PrecedenceDagLegal = "forall t: PrecedenceViolations(t) == 0"
+CrewShiftRegulation = "forall t: ShiftDurationTicks(t) > 0 && ShiftDurationTicks(t) <= MaxShiftTicks(t)"
+RestPeriodLaw = "forall t: RestPeriodTicks(t) >= MinRestTicks(t)"

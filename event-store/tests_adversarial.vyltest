@@ -1,0 +1,51 @@
+/// Adversarial tests for `@veyll/event-store`.
+
+use src::lib
+
+test optimistic_concurrency_conflict_rejected {
+  let es0 = es_new()
+  let ap = match es_append(es0, "s1", 0, "Init", 1, "x=1", "u1") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es0, 0),
+  }
+  let es1 = ap[0]
+  let conflict = match es_append(es1, "s1", 0, "Stale", 1, "x=2", "u1") {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      EventStoreError::ConcurrencyConflict => true,
+      _ => false,
+    },
+  }
+  assert conflict
+}
+
+test append_after_shred_and_downgrade_upcast_rejected {
+  let es0 = es_new()
+  let ap = match es_append(es0, "s1", 0, "Init", 2, "x=1", "u1") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es0, 0),
+  }
+  let es1 = ap[0]
+  let es2 = match es_crypto_shred(es1, "u1") {
+    Result::Ok(s) => s,
+    Result::Err(_) => es1,
+  }
+  let blocked = match es_append(es2, "s1", 1, "Update", 2, "x=2", "u1") {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      EventStoreError::SubjectAlreadyShredded => true,
+      _ => false,
+    },
+  }
+  assert blocked
+
+  let stream = es_read_stream(es2, "s1", 1)
+  let bad_upcast = match es_upcast_event(stream[0], 1) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      EventStoreError::InvalidUpcastTarget => true,
+      _ => false,
+    },
+  }
+  assert bad_upcast
+}

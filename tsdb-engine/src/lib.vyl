@@ -1,0 +1,418 @@
+/// `@veyll/tsdb-engine` — Deterministic Time-Series Database (Weave).
+///
+/// Implements Gorilla-style delta-of-delta timestamp compression,
+/// value delta encoding, tumbling-window downsampling, retention sweeps,
+/// and deterministic range queries.
+
+use std::collections
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state TotalSamples(t) : Int = 0
+state CompressedBlocks(t) : Int = 0
+state RetentionCutoff(t) : Int = 0
+state EvictedSamples(t) : Int = 0
+
+constraint NonNegativeSamples {
+  forall t: TotalSamples(t) >= 0
+}
+
+constraint NonNegativeBlocks {
+  forall t: CompressedBlocks(t) >= 0
+}
+
+constraint NonNegativeCutoff {
+  forall t: RetentionCutoff(t) >= 0
+}
+
+constraint NonNegativeEvicted {
+  forall t: EvictedSamples(t) >= 0
+}
+
+branch ingest_samples(n: Int) {
+  commit ~> TotalSamples(t + 1) = TotalSamples(t) + max(0, n)
+  revert ~> TotalSamples(t + 1) = TotalSamples(t)
+}
+
+branch seal_block() {
+  commit ~> CompressedBlocks(t + 1) = CompressedBlocks(t) + 1
+  revert ~> CompressedBlocks(t + 1) = CompressedBlocks(t)
+}
+
+branch sweep_retention(new_cutoff: Int, evicted: Int) {
+  commit ~> RetentionCutoff(t + 1) = max(RetentionCutoff(t), new_cutoff)
+  commit ~> EvictedSamples(t + 1) = EvictedSamples(t) + max(0, evicted)
+  revert ~> RetentionCutoff(t + 1) = RetentionCutoff(t)
+  revert ~> EvictedSamples(t + 1) = EvictedSamples(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum TsdbError {
+  NegativeTimestamp,
+  NonMonotonicTimestamp,
+  EmptyActiveBuffer,
+  InvalidQueryRange,
+  InvalidWindowSize,
+}
+
+pub struct TsPoint {
+  ts: Int,
+  val: Float,
+}
+
+pub struct GorillaDelta {
+  dod_ts: Int,
+  val_delta: Float,
+  bit_cost: Int,
+}
+
+pub struct TsBlock {
+  series: String,
+  base_ts: Int,
+  base_val: Float,
+  end_ts: Int,
+  count: Int,
+  deltas: List<GorillaDelta>,
+  min_val: Float,
+  max_val: Float,
+  sum_val: Float,
+}
+
+pub struct RetentionPolicy {
+  max_age_ticks: Int,
+  downsample_window: Int,
+}
+
+pub struct DownsampledBucket {
+  bucket_start: Int,
+  bucket_end: Int,
+  count: Int,
+  avg_val: Float,
+  min_val: Float,
+  max_val: Float,
+}
+
+pub struct TsdbEngine {
+  series: String,
+  blocks: List<TsBlock>,
+  active_points: List<TsPoint>,
+  policy: RetentionPolicy,
+  total_ingested: Int,
+  total_evicted: Int,
+  last_ts: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn estimate_dod_bits(dod: Int, val_delta: Float) : Int {
+  let ts_bits = if dod == 0 {
+    1
+  } else {
+    if dod >= -63 && dod <= 64 {
+      9
+    } else {
+      if dod >= -255 && dod <= 256 {
+        12
+      } else {
+        36
+      }
+    }
+  }
+  let v_bits = if val_delta == 0.0 { 1 } else { 32 }
+  return ts_bits + v_bits
+}
+
+// ── Core TSDB Operations ───────────────────────────────────────────────────
+
+/// Create a new deterministic TSDB engine for `series`.
+pub fn tsdb_new(series: String, max_age_ticks: Int, downsample_window: Int) : TsdbEngine {
+  return TsdbEngine {
+    series: series,
+    blocks: [],
+    active_points: [],
+    policy: RetentionPolicy {
+      max_age_ticks: max(1, max_age_ticks),
+      downsample_window: max(1, downsample_window),
+    },
+    total_ingested: 0,
+    total_evicted: 0,
+    last_ts: -1,
+  }
+}
+
+/// Ingest a monotonic `(ts, val)` sample into the active buffer.
+pub fn tsdb_ingest(db: TsdbEngine, ts: Int, val: Float) : Result<TsdbEngine, TsdbError> {
+  if ts < 0 {
+    return Result::Err(TsdbError::NegativeTimestamp)
+  }
+  if db.last_ts >= 0 {
+    if ts <= db.last_ts {
+      return Result::Err(TsdbError::NonMonotonicTimestamp)
+    }
+  }
+  let pt = TsPoint { ts: ts, val: val }
+  return Result::Ok(TsdbEngine {
+    series: db.series,
+    blocks: db.blocks,
+    active_points: push(db.active_points, pt),
+    policy: db.policy,
+    total_ingested: db.total_ingested + 1,
+    total_evicted: db.total_evicted,
+    last_ts: ts,
+  })
+}
+
+/// Seal active points into a Gorilla delta-of-delta compressed `TsBlock`.
+pub fn tsdb_seal_block(db: TsdbEngine) : Result<TsdbEngine, TsdbError> {
+  let n = db.active_points.len()
+  if n == 0 {
+    return Result::Err(TsdbError::EmptyActiveBuffer)
+  }
+  let base = db.active_points[0]
+  let deltas : List<GorillaDelta> = []
+  let prev_ts = base.ts
+  let prev_delta = 0
+  let prev_val = base.val
+  let min_v = base.val
+  let max_v = base.val
+  let sum_v = base.val
+
+  for i in 1..n {
+    let pt = db.active_points[i]
+    let cur_delta = pt.ts - prev_ts
+    let dod = if i == 1 { cur_delta } else { cur_delta - prev_delta }
+    let vd = pt.val - prev_val
+    let bits = estimate_dod_bits(dod, vd)
+    let gd = GorillaDelta {
+      dod_ts: dod,
+      val_delta: vd,
+      bit_cost: bits,
+    }
+    let deltas = push(deltas, gd)
+    let prev_ts = pt.ts
+    let prev_delta = cur_delta
+    let prev_val = pt.val
+    if pt.val < min_v {
+      let min_v = pt.val
+    }
+    if pt.val > max_v {
+      let max_v = pt.val
+    }
+    let sum_v = sum_v + pt.val
+  }
+
+  let block = TsBlock {
+    series: db.series,
+    base_ts: base.ts,
+    base_val: base.val,
+    end_ts: prev_ts,
+    count: n,
+    deltas: deltas,
+    min_val: min_v,
+    max_val: max_v,
+    sum_val: sum_v,
+  }
+  return Result::Ok(TsdbEngine {
+    series: db.series,
+    blocks: push(db.blocks, block),
+    active_points: [],
+    policy: db.policy,
+    total_ingested: db.total_ingested,
+    total_evicted: db.total_evicted,
+    last_ts: db.last_ts,
+  })
+}
+
+/// Losslessly decompress a `TsBlock` back into `List<TsPoint>`.
+pub fn tsdb_decompress_block(block: TsBlock) : List<TsPoint> {
+  if block.count <= 0 {
+    return []
+  }
+  let out : List<TsPoint> = [TsPoint { ts: block.base_ts, val: block.base_val }]
+  let cur_ts = block.base_ts
+  let prev_delta = 0
+  let cur_val = block.base_val
+  let d_len = block.deltas.len()
+  for i in 0..d_len {
+    let gd = block.deltas[i]
+    let cur_delta = if i == 0 { gd.dod_ts } else { prev_delta + gd.dod_ts }
+    let cur_ts = cur_ts + cur_delta
+    let cur_val = cur_val + gd.val_delta
+    let out = push(out, TsPoint { ts: cur_ts, val: cur_val })
+    let prev_delta = cur_delta
+  }
+  return out
+}
+
+/// Query all points across sealed blocks and active buffer within `[start_ts, end_ts]`.
+pub fn tsdb_query_range(
+db: TsdbEngine,
+start_ts: Int,
+end_ts: Int
+) : Result<List<TsPoint>, TsdbError> {
+  if start_ts > end_ts {
+    return Result::Err(TsdbError::InvalidQueryRange)
+  }
+  let out : List<TsPoint> = []
+  let b_len = db.blocks.len()
+  for b in 0..b_len {
+    let blk = db.blocks[b]
+    if blk.end_ts >= start_ts {
+      if blk.base_ts <= end_ts {
+        let pts = tsdb_decompress_block(blk)
+        let p_len = pts.len()
+        for p in 0..p_len {
+          let pt = pts[p]
+          if pt.ts >= start_ts {
+            if pt.ts <= end_ts {
+              let out = push(out, pt)
+            }
+          }
+        }
+      }
+    }
+  }
+  let a_len = db.active_points.len()
+  for i in 0..a_len {
+    let pt = db.active_points[i]
+    if pt.ts >= start_ts {
+      if pt.ts <= end_ts {
+        let out = push(out, pt)
+      }
+    }
+  }
+  return Result::Ok(out)
+}
+
+/// Downsample points in `[start_ts, end_ts]` into tumbling windows of `window_size`.
+pub fn tsdb_downsample_tumbling(
+db: TsdbEngine,
+start_ts: Int,
+end_ts: Int,
+window_size: Int
+) : Result<List<DownsampledBucket>, TsdbError> {
+  if window_size <= 0 {
+    return Result::Err(TsdbError::InvalidWindowSize)
+  }
+  let pts_res = tsdb_query_range(db, start_ts, end_ts)
+  let has_err = match pts_res {
+    Result::Ok(_) => false,
+    Result::Err(_) => true,
+  }
+  if has_err {
+    return Result::Err(TsdbError::InvalidQueryRange)
+  }
+  let pts = match pts_res {
+    Result::Ok(list) => list,
+    Result::Err(_) => [],
+  }
+  let buckets : List<DownsampledBucket> = []
+  let cur_start = start_ts
+  while cur_start <= end_ts {
+    let cur_end = cur_start + window_size - 1
+    let cnt = 0
+    let sum_v = 0.0
+    let min_v = 0.0
+    let max_v = 0.0
+    let n = pts.len()
+    for i in 0..n {
+      let pt = pts[i]
+      if pt.ts >= cur_start {
+        if pt.ts <= cur_end {
+          if cnt == 0 {
+            let min_v = pt.val
+            let max_v = pt.val
+          } else {
+            if pt.val < min_v {
+              let min_v = pt.val
+            }
+            if pt.val > max_v {
+              let max_v = pt.val
+            }
+          }
+          let sum_v = sum_v + pt.val
+          let cnt = cnt + 1
+        }
+      }
+    }
+    if cnt > 0 {
+      let avg_v = sum_v / int_to_float(cnt)
+      let b = DownsampledBucket {
+        bucket_start: cur_start,
+        bucket_end: cur_end,
+        count: cnt,
+        avg_val: avg_v,
+        min_val: min_v,
+        max_val: max_v,
+      }
+      let buckets = push(buckets, b)
+    }
+    let cur_start = cur_start + window_size
+  }
+  return Result::Ok(buckets)
+}
+
+/// Evict sealed blocks whose `end_ts < now_ts - policy.max_age_ticks`.
+pub fn tsdb_apply_retention(db: TsdbEngine, now_ts: Int) : TsdbEngine {
+  let cutoff = now_ts - db.policy.max_age_ticks
+  if cutoff <= 0 {
+    return db
+  }
+  let kept : List<TsBlock> = []
+  let evicted = 0
+  let b_len = db.blocks.len()
+  for i in 0..b_len {
+    let blk = db.blocks[i]
+    if blk.end_ts < cutoff {
+      let evicted = evicted + blk.count
+    } else {
+      let kept = push(kept, blk)
+    }
+  }
+  return TsdbEngine {
+    series: db.series,
+    blocks: kept,
+    active_points: db.active_points,
+    policy: db.policy,
+    total_ingested: db.total_ingested,
+    total_evicted: db.total_evicted + evicted,
+    last_ts: db.last_ts,
+  }
+}
+
+/// Verify structural invariants of the TSDB engine.
+pub fn tsdb_invariants_hold(db: TsdbEngine) : Bool {
+  if db.total_ingested < 0 || db.total_evicted < 0 {
+    return false
+  }
+  if db.total_evicted > db.total_ingested {
+    return false
+  }
+  if db.policy.max_age_ticks < 1 || db.policy.downsample_window < 1 {
+    return false
+  }
+  return true
+}

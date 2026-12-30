@@ -1,0 +1,10 @@
+use src::lib
+
+fn main() {
+  let pool = amm_new("USDC-ETH", CurveType::ConstantProduct, 1000000, 1000000, 100, 30)
+  let pool = amm_mint_tick_position(pool, "POS-1", "LP_ALICE", -5000, 5000, 10000)
+  let pool = amm_place_limit_position(pool, "LIM-1", "BOB", true, -500, 5000)
+
+  let pool = amm_swap_x_for_y(pool, 50000, 40000)
+  let _pool = amm_fill_crossed_limit_orders(pool)
+}

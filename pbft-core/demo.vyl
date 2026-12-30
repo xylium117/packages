@@ -1,0 +1,32 @@
+/// Runnable example for `@veyll/pbft-core`.
+
+use src::lib
+
+test demo_pbft {
+  let empty = PbftCluster {
+    cluster_size: 4,
+    fault_bound: 1,
+    view: 0,
+    commit_seq: 0,
+    checkpoint_seq: 0,
+    high_qc: Option::None,
+    qcs: [],
+    votes: [],
+    checkpoints: [],
+    slashed_validators: []
+  }
+  let c0 = match pbft_new(4) { Option::Some(c) => c, Option::None => empty }
+  let r0 = submit_vote(c0, 0, 0, 1, 9001)
+  let r1 = submit_vote(r0[0], 1, 0, 1, 9001)
+  let r2 = submit_vote(r1[0], 2, 0, 1, 9001)
+  let c1 = match form_qc(r2[0], 0, 1, 9001, Phase::Commit) {
+    Option::Some(c) => c,
+    Option::None => r2[0]
+  }
+  let c2 = match record_checkpoint(c1, 1, 7777, [0, 1, 2]) {
+    Option::Some(c) => c,
+    Option::None => c1
+  }
+  assert c2.commit_seq == 1
+  assert c2.checkpoint_seq == 1
+}

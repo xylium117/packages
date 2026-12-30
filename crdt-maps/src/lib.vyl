@@ -1,0 +1,725 @@
+/// `@veyll/crdt-maps` — Nested AWORMap & LWWMap CRDTs (Strand).
+///
+/// Implements:
+/// - `LWWMap`: Last-Writer-Wins nested-path map with deterministic `(ts, replica)` tie-breaking,
+///   tombstoning, garbage collection, and RFC 6902 JSON-Patch diff export.
+/// - `AWORMap`: Arena-backed arbitrarily nested Add-Wins Observed-Remove Map with
+///   recursive dot-kernel convergence, causal-context compression, tombstone GC,
+///   and RFC 6902 JSON-Patch export via `std::json`.
+
+use std::collections
+use std::json
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LiveEntries(t) : Int = 0
+state TombstoneCount(t) : Int = 0
+state GcEpoch(t) : Int = 1
+state MapKernelValid(t) : Int = 1
+
+constraint NonNegativeMapEntries {
+  forall t: LiveEntries(t) >= 0
+}
+
+constraint NonNegativeTombstones {
+  forall t: TombstoneCount(t) >= 0
+}
+
+constraint PositiveGcEpoch {
+  forall t: GcEpoch(t) >= 1
+}
+
+constraint MapIntegrity {
+  forall t: MapKernelValid(t) == 1
+}
+
+branch apply_map_mutation(entry_delta: Int, tomb_delta: Int) {
+  commit ~> LiveEntries(t + 1) = LiveEntries(t) + entry_delta
+  commit ~> TombstoneCount(t + 1) = TombstoneCount(t) + tomb_delta
+  revert ~> LiveEntries(t + 1) = LiveEntries(t)
+  revert ~> TombstoneCount(t + 1) = TombstoneCount(t)
+}
+
+branch run_gc_cycle(reclaimed_tombs: Int) {
+  commit ~> TombstoneCount(t + 1) = TombstoneCount(t) - reclaimed_tombs
+  commit ~> GcEpoch(t + 1) = GcEpoch(t) + 1
+  revert ~> TombstoneCount(t + 1) = TombstoneCount(t)
+  revert ~> GcEpoch(t + 1) = GcEpoch(t)
+}
+
+// ── Shared Dot & Causal Context ────────────────────────────────────────────
+
+pub struct MapDot {
+  replica: String,
+  seq: Int,
+}
+
+pub struct MapCausalContext {
+  vv: Map<String, Int>,
+  cloud: List<MapDot>,
+}
+
+fn mdot_eq(a: MapDot, b: MapDot) : Bool {
+  if a.replica != b.replica {
+    return false
+  }
+  return a.seq == b.seq
+}
+
+fn mdot_in_list(xs: List<MapDot>, d: MapDot) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if mdot_eq(xs[i], d) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn mcc_new() : MapCausalContext {
+  return MapCausalContext { vv: map_empty(), cloud: [] }
+}
+
+pub fn mcc_contains(cc: MapCausalContext, d: MapDot) : Bool {
+  let base = map_get_or_int(cc.vv, d.replica, 0)
+  if d.seq <= base {
+    return d.seq >= 1
+  }
+  return mdot_in_list(cc.cloud, d)
+}
+
+pub fn mcc_compress(cc: MapCausalContext) : MapCausalContext {
+  let vv = cc.vv
+  let cloud = cc.cloud
+  let changed = true
+  for iter in 0..1000 {
+    if changed {
+      let changed = false
+      let next_cloud : List<MapDot> = []
+      let n = cloud.len()
+      for i in 0..n {
+        let d = cloud[i]
+        let cur = map_get_or_int(vv, d.replica, 0)
+        if d.seq == cur + 1 {
+          let vv = map_insert(vv, d.replica, cur + 1)
+          let changed = true
+        } else {
+          if d.seq > cur + 1 {
+            if !mdot_in_list(next_cloud, d) {
+              let next_cloud = list_push(next_cloud, d)
+            }
+          }
+        }
+      }
+      let cloud = next_cloud
+    }
+  }
+  return MapCausalContext { vv: vv, cloud: cloud }
+}
+
+pub fn mcc_insert(cc: MapCausalContext, d: MapDot) : MapCausalContext {
+  if d.seq < 1 || mcc_contains(cc, d) {
+    return cc
+  }
+  return mcc_compress(MapCausalContext {
+    vv: cc.vv,
+    cloud: list_push(cc.cloud, d),
+  })
+}
+
+pub fn mcc_max_seq(cc: MapCausalContext, replica: String) : Int {
+  let m = map_get_or_int(cc.vv, replica, 0)
+  let n = cc.cloud.len()
+  for i in 0..n {
+    if cc.cloud[i].replica == replica {
+      if cc.cloud[i].seq > m {
+        let m = cc.cloud[i].seq
+      }
+    }
+  }
+  return m
+}
+
+pub fn mcc_next_dot(cc: MapCausalContext, replica: String) : (MapCausalContext, MapDot) {
+  let seq = mcc_max_seq(cc, replica) + 1
+  let d = MapDot { replica: replica, seq: seq }
+  return (mcc_insert(cc, d), d)
+}
+
+pub fn mcc_merge(a: MapCausalContext, b: MapCausalContext) : MapCausalContext {
+  let vv = a.vv
+  let bkeys = map_keys(b.vv)
+  let nb = bkeys.len()
+  for i in 0..nb {
+    let k = bkeys[i]
+    let va = map_get_or_int(vv, k, 0)
+    let vb = map_get_or_int(b.vv, k, 0)
+    if vb > va {
+      let vv = map_insert(vv, k, vb)
+    }
+  }
+  let cloud : List<MapDot> = []
+  let na = a.cloud.len()
+  for i in 0..na {
+    let d = a.cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !mdot_in_list(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  let nc = b.cloud.len()
+  for i in 0..nc {
+    let d = b.cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !mdot_in_list(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  return mcc_compress(MapCausalContext { vv: vv, cloud: cloud })
+}
+
+// ── LWWMap (Last-Writer-Wins Nested-Path Map with Tombstones & GC) ─────────
+
+pub struct LWWMapEntry {
+  val: JsonValue,
+  ts: Int,
+  replica: String,
+  deleted: Bool,
+}
+
+pub struct LWWMap {
+  entries: Map<String, LWWMapEntry>,
+}
+
+pub fn lwwmap_new() : LWWMap {
+  return LWWMap { entries: map_empty() }
+}
+
+fn lww_entry_wins(cand: LWWMapEntry, cur: LWWMapEntry) : Bool {
+  if cand.ts > cur.ts {
+    return true
+  }
+  if cand.ts < cur.ts {
+    return false
+  }
+  return cand.replica > cur.replica
+}
+
+pub fn lwwmap_put(m: LWWMap, path_key: String, val: JsonValue, ts: Int, replica: String) : LWWMap {
+  let cand = LWWMapEntry { val: val, ts: ts, replica: replica, deleted: false }
+  return match map_lookup(m.entries, path_key) {
+    Option::Some(cur) => if lww_entry_wins(cand, cur) {
+      LWWMap { entries: map_insert(m.entries, path_key, cand) }
+    } else {
+      m
+    },
+    Option::None => LWWMap { entries: map_insert(m.entries, path_key, cand) },
+  }
+}
+
+pub fn lwwmap_remove(m: LWWMap, path_key: String, ts: Int, replica: String) : LWWMap {
+  let cand = LWWMapEntry { val: JsonValue::Null, ts: ts, replica: replica, deleted: true }
+  return match map_lookup(m.entries, path_key) {
+    Option::Some(cur) => if lww_entry_wins(cand, cur) {
+      LWWMap { entries: map_insert(m.entries, path_key, cand) }
+    } else {
+      m
+    },
+    Option::None => LWWMap { entries: map_insert(m.entries, path_key, cand) },
+  }
+}
+
+pub fn lwwmap_get(m: LWWMap, path_key: String) : Option<JsonValue> {
+  return match map_lookup(m.entries, path_key) {
+    Option::Some(e) => if !e.deleted { Option::Some(e.val) } else { Option::None },
+    Option::None => Option::None,
+  }
+}
+
+pub fn lwwmap_merge(a: LWWMap, b: LWWMap) : LWWMap {
+  let out = a.entries
+  let keys = map_keys(b.entries)
+  let n = keys.len()
+  for i in 0..n {
+    let k = keys[i]
+    let eb_opt = map_lookup(b.entries, k)
+    let out = match eb_opt {
+      Option::Some(eb) => match map_lookup(out, k) {
+        Option::Some(ea) => if lww_entry_wins(eb, ea) {
+          map_insert(out, k, eb)
+        } else {
+          out
+        },
+        Option::None => map_insert(out, k, eb),
+      },
+      Option::None => out,
+    }
+  }
+  return LWWMap { entries: out }
+}
+
+/// Garbage-collect tombstones with `ts <= safe_horizon`.
+pub fn lwwmap_gc(m: LWWMap, safe_horizon: Int) : LWWMap {
+  let out : Map<String, LWWMapEntry> = map_empty()
+  let keys = map_keys(m.entries)
+  let n = keys.len()
+  for i in 0..n {
+    let k = keys[i]
+    let out = match map_lookup(m.entries, k) {
+      Option::Some(e) => if e.deleted {
+        if e.ts <= safe_horizon { out } else { map_insert(out, k, e) }
+      } else {
+        map_insert(out, k, e)
+      },
+      Option::None => out,
+    }
+  }
+  return LWWMap { entries: out }
+}
+
+// ── AWORMap (Nested Arena-Backed Add-Wins Observed-Remove Map) ─────────────
+
+pub struct LeafReg {
+  dot: MapDot,
+  val: JsonValue,
+}
+
+pub struct ChildMapRef {
+  node_id: Int,
+  dots: List<MapDot>,
+}
+
+pub struct AWORNode {
+  leaves: Map<String, List<LeafReg>>,
+  children: Map<String, ChildMapRef>,
+}
+
+pub struct AWORMap {
+  nodes: List<AWORNode>,
+  ctx: MapCausalContext,
+}
+
+fn awor_empty_node() : AWORNode {
+  return AWORNode { leaves: map_empty(), children: map_empty() }
+}
+
+pub fn awormap_new() : AWORMap {
+  return AWORMap {
+    nodes: [awor_empty_node()],
+    ctx: mcc_new(),
+  }
+}
+
+fn str_dedup_sorted(xs: List<String>) : List<String> {
+  let sorted = list_sort_str(xs)
+  let out : List<String> = []
+  let n = sorted.len()
+  for i in 0..n {
+    if i == 0 {
+      let out = list_push(out, sorted[i])
+    } else {
+      if sorted[i] != sorted[i - 1] {
+        let out = list_push(out, sorted[i])
+      }
+    }
+  }
+  return out
+}
+
+/// Ensure nested sub-map path exists starting at `root_id`, recording `dot` on traversed edges.
+fn ensure_path_node(
+nodes: List<AWORNode>,
+path: List<String>,
+dot: MapDot
+) : (List<AWORNode>, Int) {
+  let cur_id = 0
+  let cur_nodes = nodes
+  let depth = path.len()
+  for i in 0..depth {
+    let seg = path[i]
+    let node = cur_nodes[cur_id]
+    let existing = map_lookup(node.children, seg)
+    let next_id = match existing {
+      Option::Some(cref) => cref.node_id,
+      Option::None => cur_nodes.len(),
+    }
+    let cur_nodes = match existing {
+      Option::Some(_) => cur_nodes,
+      Option::None => list_push(cur_nodes, awor_empty_node()),
+    }
+    let next_dots = match existing {
+      Option::Some(cref) => if mdot_in_list(cref.dots, dot) { cref.dots } else { list_push(cref.dots, dot) },
+      Option::None => [dot],
+    }
+    let updated_node = AWORNode {
+      leaves: node.leaves,
+      children: map_insert(node.children, seg, ChildMapRef { node_id: next_id, dots: next_dots }),
+    }
+    let cur_nodes = list_set(cur_nodes, cur_id, updated_node)
+    let cur_id = next_id
+  }
+  return (cur_nodes, cur_id)
+}
+
+/// Set a leaf value at `path` + `key` under `replica` (Add-Wins).
+pub fn awormap_put(
+m: AWORMap,
+path: List<String>,
+key: String,
+val: JsonValue,
+replica: String
+) : AWORMap {
+  let step = mcc_next_dot(m.ctx, replica)
+  let next_ctx = step[0]
+  let d = step[1]
+  let ensured = ensure_path_node(m.nodes, path, d)
+  let cur_nodes = ensured[0]
+  let target_id = ensured[1]
+  let target_node = cur_nodes[target_id]
+  let reg = LeafReg { dot: d, val: val }
+  let updated_node = AWORNode {
+    leaves: map_insert(target_node.leaves, key, [reg]),
+    children: target_node.children,
+  }
+  return AWORMap {
+    nodes: list_set(cur_nodes, target_id, updated_node),
+    ctx: next_ctx,
+  }
+}
+
+/// Remove a leaf key at `path` + `key` (observed dots are already in `m.ctx`).
+pub fn awormap_remove(m: AWORMap, path: List<String>, key: String) : AWORMap {
+  let cur_id = 0
+  let depth = path.len()
+  for i in 0..depth {
+    let node = m.nodes[cur_id]
+    let next_opt = map_lookup(node.children, path[i])
+    if next_opt.is_none() {
+      return m
+    }
+    let cur_id = match next_opt {
+      Option::Some(cref) => cref.node_id,
+      Option::None => 0,
+    }
+  }
+  let target = m.nodes[cur_id]
+  let updated = AWORNode {
+    leaves: map_remove(target.leaves, key),
+    children: target.children,
+  }
+  return AWORMap {
+    nodes: list_set(m.nodes, cur_id, updated),
+    ctx: m.ctx,
+  }
+}
+
+/// Remove an entire nested sub-map at `path` + `sub_key`.
+pub fn awormap_remove_submap(m: AWORMap, path: List<String>, sub_key: String) : AWORMap {
+  let cur_id = 0
+  let depth = path.len()
+  for i in 0..depth {
+    let node = m.nodes[cur_id]
+    let next_opt = map_lookup(node.children, path[i])
+    if next_opt.is_none() {
+      return m
+    }
+    let cur_id = match next_opt {
+      Option::Some(cref) => cref.node_id,
+      Option::None => 0,
+    }
+  }
+  let target = m.nodes[cur_id]
+  let updated = AWORNode {
+    leaves: target.leaves,
+    children: map_remove(target.children, sub_key),
+  }
+  return AWORMap {
+    nodes: list_set(m.nodes, cur_id, updated),
+    ctx: m.ctx,
+  }
+}
+
+fn pick_winning_leaf(regs: List<LeafReg>) : Option<JsonValue> {
+  let n = regs.len()
+  if n == 0 {
+    return Option::None
+  }
+  let best = regs[0]
+  for i in 1..n {
+    let r = regs[i]
+    if r.dot.seq > best.dot.seq {
+      let best = r
+    } else {
+      if r.dot.seq == best.dot.seq {
+        if r.dot.replica > best.dot.replica {
+          let best = r
+        }
+      }
+    }
+  }
+  return Option::Some(best.val)
+}
+
+/// Look up leaf value at `path` + `key`.
+pub fn awormap_get(m: AWORMap, path: List<String>, key: String) : Option<JsonValue> {
+  let cur_id = 0
+  let depth = path.len()
+  for i in 0..depth {
+    let node = m.nodes[cur_id]
+    let next_opt = map_lookup(node.children, path[i])
+    if next_opt.is_none() {
+      return Option::None
+    }
+    let cur_id = match next_opt {
+      Option::Some(cref) => cref.node_id,
+      Option::None => 0,
+    }
+  }
+  let target = m.nodes[cur_id]
+  return match map_lookup(target.leaves, key) {
+    Option::Some(regs) => pick_winning_leaf(regs),
+    Option::None => Option::None,
+  }
+}
+
+fn leaf_in_list(regs: List<LeafReg>, d: MapDot) : Bool {
+  let n = regs.len()
+  for i in 0..n {
+    if mdot_eq(regs[i].dot, d) {
+      return true
+    }
+  }
+  return false
+}
+
+fn merge_leaf_regs(
+la: List<LeafReg>,
+lb: List<LeafReg>,
+ctx_a: MapCausalContext,
+ctx_b: MapCausalContext
+) : List<LeafReg> {
+  let keep : List<LeafReg> = []
+  let na = la.len()
+  for i in 0..na {
+    let r = la[i]
+    if leaf_in_list(lb, r.dot) || !mcc_contains(ctx_b, r.dot) {
+      if !leaf_in_list(keep, r.dot) {
+        let keep = list_push(keep, r)
+      }
+    }
+  }
+  let nb = lb.len()
+  for i in 0..nb {
+    let r = lb[i]
+    if !mcc_contains(ctx_a, r.dot) {
+      if !leaf_in_list(keep, r.dot) {
+        let keep = list_push(keep, r)
+      }
+    }
+  }
+  return keep
+}
+
+fn merge_dot_lists(
+da: List<MapDot>,
+db: List<MapDot>,
+ctx_a: MapCausalContext,
+ctx_b: MapCausalContext
+) : List<MapDot> {
+  let keep : List<MapDot> = []
+  let na = da.len()
+  for i in 0..na {
+    let d = da[i]
+    if mdot_in_list(db, d) || !mcc_contains(ctx_b, d) {
+      if !mdot_in_list(keep, d) {
+        let keep = list_push(keep, d)
+      }
+    }
+  }
+  let nb = db.len()
+  for i in 0..nb {
+    let d = db[i]
+    if !mcc_contains(ctx_a, d) {
+      if !mdot_in_list(keep, d) {
+        let keep = list_push(keep, d)
+      }
+    }
+  }
+  return keep
+}
+
+pub struct MergePair {
+  a_id: Int,
+  b_id: Int,
+  out_id: Int,
+}
+
+/// Recursive-kernel merge of two `AWORMap`s using explicit BFS worklist over node pairs.
+pub fn awormap_merge(a: AWORMap, b: AWORMap) : AWORMap {
+  let out_nodes : List<AWORNode> = [awor_empty_node()]
+  let queue : List<MergePair> = [MergePair { a_id: 0, b_id: 0, out_id: 0 }]
+  let head = 0
+  for step in 0..5000 {
+    if head < queue.len() {
+      let pair = queue[head]
+      let head = head + 1
+      let na = if pair.a_id >= 0 { a.nodes[pair.a_id] } else { awor_empty_node() }
+      let nb = if pair.b_id >= 0 { b.nodes[pair.b_id] } else { awor_empty_node() }
+
+      // Merge leaves
+      let lkeys = str_dedup_sorted(list_concat(map_keys(na.leaves), map_keys(nb.leaves)))
+      let merged_leaves : Map<String, List<LeafReg>> = map_empty()
+      let nlk = lkeys.len()
+      for i in 0..nlk {
+        let k = lkeys[i]
+        let ra = match map_lookup(na.leaves, k) { Option::Some(v) => v, Option::None => [] }
+        let rb = match map_lookup(nb.leaves, k) { Option::Some(v) => v, Option::None => [] }
+        let kept = merge_leaf_regs(ra, rb, a.ctx, b.ctx)
+        if kept.len() > 0 {
+          let merged_leaves = map_insert(merged_leaves, k, kept)
+        }
+      }
+
+      // Merge child submaps
+      let ckeys = str_dedup_sorted(list_concat(map_keys(na.children), map_keys(nb.children)))
+      let merged_children : Map<String, ChildMapRef> = map_empty()
+      let nck = ckeys.len()
+      for i in 0..nck {
+        let ck = ckeys[i]
+        let ca_opt = map_lookup(na.children, ck)
+        let cb_opt = map_lookup(nb.children, ck)
+        let da = match ca_opt { Option::Some(c) => c.dots, Option::None => [] }
+        let db = match cb_opt { Option::Some(c) => c.dots, Option::None => [] }
+        let kept_dots = merge_dot_lists(da, db, a.ctx, b.ctx)
+        if kept_dots.len() > 0 {
+          let next_out_id = out_nodes.len()
+          let out_nodes = list_push(out_nodes, awor_empty_node())
+          let ca_id = match ca_opt { Option::Some(c) => c.node_id, Option::None => -1 }
+          let cb_id = match cb_opt { Option::Some(c) => c.node_id, Option::None => -1 }
+          let queue = list_push(queue, MergePair { a_id: ca_id, b_id: cb_id, out_id: next_out_id })
+          let merged_children = map_insert(merged_children, ck, ChildMapRef {
+            node_id: next_out_id,
+            dots: kept_dots,
+          })
+        }
+      }
+
+      let out_nodes = list_set(out_nodes, pair.out_id, AWORNode {
+        leaves: merged_leaves,
+        children: merged_children,
+      })
+    }
+  }
+  return AWORMap {
+    nodes: out_nodes,
+    ctx: mcc_merge(a.ctx, b.ctx),
+  }
+}
+
+/// Garbage-collect unreachable arena nodes and empty child sub-maps.
+pub fn awormap_gc(m: AWORMap) : AWORMap {
+  let clean = awormap_merge(m, awormap_new())
+  return AWORMap {
+    nodes: clean.nodes,
+    ctx: mcc_compress(m.ctx),
+  }
+}
+
+// ── Materialization to JsonValue & RFC 6902 JSON-Patch Export ──────────────
+
+fn node_to_json_rec(nodes: List<AWORNode>, node_id: Int, depth_rem: Int) : JsonValue {
+  if depth_rem <= 0 {
+    return json_object_empty()
+  }
+  let node = nodes[node_id]
+  let obj = json_object_empty()
+  let lkeys = map_keys(node.leaves)
+  let nl = lkeys.len()
+  for i in 0..nl {
+    let k = lkeys[i]
+    let regs = match map_lookup(node.leaves, k) { Option::Some(v) => v, Option::None => [] }
+    let obj = match pick_winning_leaf(regs) {
+      Option::Some(v) => json_object_set(obj, k, v),
+      Option::None => obj,
+    }
+  }
+  let ckeys = map_keys(node.children)
+  let nc = ckeys.len()
+  for i in 0..nc {
+    let ck = ckeys[i]
+    let obj = match map_lookup(node.children, ck) {
+      Option::Some(cref) => json_object_set(obj, ck, node_to_json_rec(nodes, cref.node_id, depth_rem - 1)),
+      Option::None => obj,
+    }
+  }
+  return obj
+}
+
+pub fn awormap_to_json(m: AWORMap) : JsonValue {
+  return node_to_json_rec(m.nodes, 0, 64)
+}
+
+fn patch_op(op: String, path: String, val: Option<JsonValue>) : JsonValue {
+  let obj = json_object_set(json_object_empty(), "op", json_str(op))
+  let obj = json_object_set(obj, "path", json_str(path))
+  return match val {
+    Option::Some(v) => json_object_set(obj, "value", v),
+    Option::None => obj,
+  }
+}
+
+fn diff_json_rec(
+a: JsonValue,
+b: JsonValue,
+prefix: String,
+depth_rem: Int
+) : List<JsonValue> {
+  if json_eq_canonical(a, b) {
+    return []
+  }
+  if depth_rem <= 0 {
+    return [patch_op("replace", prefix, Option::Some(b))]
+  }
+  let ops : List<JsonValue> = []
+  let is_both_obj = match a {
+    JsonValue::Object(_) => match b {
+      JsonValue::Object(_) => true,
+      _ => false,
+    },
+    _ => false,
+  }
+  if !is_both_obj {
+    let p = if prefix == "" { "/" } else { prefix }
+    return [patch_op("replace", p, Option::Some(b))]
+  }
+  let ka = json_object_keys(a)
+  let kb = json_object_keys(b)
+  let all_k = str_dedup_sorted(list_concat(ka, kb))
+  let n = all_k.len()
+  for i in 0..n {
+    let k = all_k[i]
+    let child_path = prefix + "/" + k
+    let va = json_get(a, k)
+    let vb = json_get(b, k)
+    let ops = match va {
+      Option::None => match vb {
+        Option::Some(v2) => list_push(ops, patch_op("add", child_path, Option::Some(v2))),
+        Option::None => ops,
+      },
+      Option::Some(v1) => match vb {
+        Option::None => list_push(ops, patch_op("remove", child_path, Option::None)),
+        Option::Some(v2) => list_concat(ops, diff_json_rec(v1, v2, child_path, depth_rem - 1)),
+      },
+    }
+  }
+  return ops
+}
+
+/// Export an RFC 6902 JSON-Patch array transforming `before` into `after`.
+pub fn awormap_json_patch(before: AWORMap, after: AWORMap) : JsonValue {
+  let ja = awormap_to_json(before)
+  let jb = awormap_to_json(after)
+  return json_array(diff_json_rec(ja, jb, "", 64))
+}

@@ -1,0 +1,25 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/rtree-spatial`.
+
+use src::lib
+
+test pruned_negative_spatial_count_branch {
+  // spatial_delete() when SpatialCount(0) == 0 violates NonNegativeEntries -> commit pruned, revert survives
+  spatial_delete()
+  assert SpatialCount(1) == 0
+
+  spatial_insert(-3)
+  assert SpatialCount(2) == 0
+}
+
+test adversarial_empty_tree_and_missing_ids {
+  let t0 = rtree_new(4)
+  assert rtree_query_bbox(t0, bbox2(0.0, 0.0, 10.0, 10.0)).len() == 0
+  assert rtree_knn(t0, 0.0, 0.0, 0.0, 5).len() == 0
+  assert rtree_knn(t0, 0.0, 0.0, 0.0, 0).len() == 0
+  assert rtree_delete(t0, 42).is_none()
+  assert rtree_update(t0, 42, bbox2(0.0, 0.0, 1.0, 1.0), 1).is_none()
+
+  let empty_bulk = rtree_bulk_load_str([], 4)
+  assert rtree_invariants_hold(empty_bulk)
+  assert empty_bulk.count == 0
+}

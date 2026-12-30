@@ -1,0 +1,28 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/consistent-hash`.
+
+use src::lib
+
+test pruned_negative_nodes_and_zero_replication {
+  // remove_ring_node when NodeCount == 0 violates NonNegativeNodes -> pruned, revert survives
+  remove_ring_node(4, 1)
+  assert NodeCount(1) == 0
+  assert VnodeCount(1) == 0
+
+  // set_replication_factor(0) violates PositiveReplication -> pruned, revert survives
+  set_replication_factor(0)
+  assert ReplicationFactor(2) == 1
+}
+
+test adversarial_empty_ring_and_node_removal {
+  let empty = chash_new()
+  assert ring_lookup(empty, "k1").is_none()
+  assert ring_lookup_rack_aware(empty, "k1", 3).len() == 0
+  assert hrw_lookup([], "k1").is_none()
+  assert maglev_lookup([], "k1").is_none()
+  assert jump_consistent_hash(42, 0) == 0
+
+  let r1 = ring_add_node(empty, HashNode { id: "n1", rack: "r1", weight: 1, vnodes: 4 })
+  let r2 = ring_remove_node(r1, "n1")
+  assert ring_lookup(r2, "k1").is_none()
+  assert ring_invariants_hold(r2)
+}

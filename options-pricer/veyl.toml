@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/options-pricer"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Options pricing suite with Black-Scholes-Merton, CRR binomial/trinomial trees, finite-difference PDE, Heston stochastic vol, and Greeks."
+license = "MIT OR Apache-2.0"
+keywords = ["options", "black-scholes", "binomial", "trinomial", "pde", "heston", "greeks", "derivatives"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/derivatives-laws" = { version = "1.0.0", path = "../derivatives-laws" }
+"@veyll/autodiff" = { version = "1.0.0", path = "../autodiff" }
+"@veyll/monte-carlo" = { version = "1.0.0", path = "../monte-carlo" }
+
+[constraints]
+MonotonicPricerTick = "forall t: PricerTick(t) >= 0"
+NonNegativeCall = "forall t: CallPriceCents(t) >= 0"
+NonNegativePut = "forall t: PutPriceCents(t) >= 0"
+IntrinsicFloorEnforced = "forall t: IntrinsicFloorOk(t) == 1"
+PutCallParityEnforced = "forall t: PutCallParityOk(t) == 1"
+ConvexityEnforced = "forall t: ConvexityOk(t) == 1"

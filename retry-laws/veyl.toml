@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/retry-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Retry and backoff laws: idempotency-gated retries, max-attempt budgets, exponential/decorrelated-jitter ceilings, terminal error non-retry, and retry-storm circuit caps."
+license = "MIT OR Apache-2.0"
+keywords = ["retry", "idempotency", "backoff", "jitter", "retry-storm", "temporal", "hash"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+MaxAttemptBudget = "forall t: AttemptCount(t) >= 0 && AttemptCount(t) <= MaxAttempts(t)"
+IdempotencyGatedRetry = "forall t: !(RetryIssued(t) == 1 && IsIdempotent(t) == 0)"
+TerminalErrorNonRetry = "forall t: !(RetryIssued(t) == 1 && IsTerminalError(t) == 1)"
+DelayCeilingEnforced = "forall t: DelayMs(t) >= 0 && DelayMs(t) <= MaxDelayCeilingMs(t)"
+RetryStormCircuitCap = "forall t: !(RetryIssued(t) == 1 && GlobalRetryRatePct(t) > RetryStormCapPct(t))"

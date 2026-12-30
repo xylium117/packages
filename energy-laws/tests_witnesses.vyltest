@@ -1,0 +1,60 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/energy-laws`.
+
+use std::decimal
+use std::physics
+use src::lib
+
+branch exchange_potential_to_kinetic(delta: Int) {
+  commit ~> PotentialEnergy(t + 1) = PotentialEnergy(t) - delta
+  commit ~> KineticEnergy(t + 1) = KineticEnergy(t) + delta
+  revert ~> PotentialEnergy(t + 1) = PotentialEnergy(t)
+  revert ~> KineticEnergy(t + 1) = KineticEnergy(t)
+}
+
+test witness_temporal_energy_exchange {
+  exchange_potential_to_kinetic(400)
+  assert KineticEnergy(1) == 400
+  assert PotentialEnergy(1) == 600
+  assert KineticEnergy(1) + PotentialEnergy(1) == TotalEnergyBaseline(1)
+}
+
+test witness_momentum_and_collisions {
+  let p1 = ParticleState { mass: 2.0, pos: vec3(1.0, 0.0, 0.0), vel: vec3(3.0, 0.0, 0.0) }
+  let p2 = ParticleState { mass: 4.0, pos: vec3(2.0, 0.0, 0.0), vel: vec3(0.0, 0.0, 0.0) }
+  // Elastic head-on collision: v1' = -1.0, v2' = 2.0
+  let p1_after = ParticleState { mass: 2.0, pos: vec3(1.0, 0.0, 0.0), vel: vec3(-1.0, 0.0, 0.0) }
+  let p2_after = ParticleState { mass: 4.0, pos: vec3(2.0, 0.0, 0.0), vel: vec3(2.0, 0.0, 0.0) }
+
+  assert linear_momentum_conserved([p1, p2], [p1_after, p2_after], 0.0001)
+  assert angular_momentum_conserved([p1, p2], [p1_after, p2_after], 0.0001)
+
+  let ke0 = kinetic_energy(2.0, 3.0) + kinetic_energy(4.0, 0.0)
+  let ke1 = kinetic_energy(2.0, -1.0) + kinetic_energy(4.0, 2.0)
+  assert energy_conserved(ke0, ke1, 0.0001)
+}
+
+test witness_beta_decay_quantum_numbers {
+  // n -> p + e- + anti-nu_e
+  let neutron = QuantumNumbers { charge_thirds: 0, baryon_thirds: 3, lepton_number: 0 }
+  let proton = QuantumNumbers { charge_thirds: 3, baryon_thirds: 3, lepton_number: 0 }
+  let electron = QuantumNumbers { charge_thirds: -3, baryon_thirds: 0, lepton_number: 1 }
+  let anti_nu = QuantumNumbers { charge_thirds: 0, baryon_thirds: 0, lepton_number: -1 }
+  assert quantum_numbers_conserved([neutron], [proton, electron, anti_nu])
+}
+
+test witness_entropy_and_symplectic_verlet {
+  let t0 = ThermoState {
+    entropy: decimal_new(1000, 2),
+    internal_energy: decimal_new(5000, 2),
+    temperature_k: decimal_new(30000, 2),
+  }
+  let t1 = ThermoState {
+    entropy: decimal_new(1050, 2),
+    internal_energy: decimal_new(5000, 2),
+    temperature_k: decimal_new(30000, 2),
+  }
+  assert entropy_non_decreasing(t0, t1)
+
+  let b0 = body1d(1.0, 0.0, 1.0)
+  assert harmonic_symplectic_bounded(b0, 4.0, 0.01, 200, 0.001)
+}

@@ -1,0 +1,91 @@
+/// Integration & Replay Verification Suite (● VERIFIED) for `@veyll/rate-limiter`.
+
+use src::lib
+
+fn check_token_bucket_refill_and_reject() : Bool {
+  let tb_opt = token_bucket_new(10, 10, 0)
+  if tb_opt.is_none() { return false }
+  let tb = match tb_opt { Option::Some(b) => b, Option::None => TokenBucket { capacity: 1, tokens: 0, refill_per_sec: 0, last_refill_ms: 0 } }
+  let s1_opt = token_bucket_allow(tb, 0, 8)
+  if s1_opt.is_none() { return false }
+  let s1 = match s1_opt { Option::Some(s) => s, Option::None => TokenBucketStep { bucket: tb, decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: 0 } } }
+  let s2_opt = token_bucket_allow(s1.bucket, 0, 5)
+  if s2_opt.is_none() { return false }
+  let s2 = match s2_opt { Option::Some(s) => s, Option::None => s1 }
+  let s3_opt = token_bucket_allow(s2.bucket, 500, 5)
+  if s3_opt.is_none() { return false }
+  let s3 = match s3_opt { Option::Some(s) => s, Option::None => s1 }
+  return s1.decision.allowed && !s2.decision.allowed && s2.decision.retry_after_ms == 300 && s3.decision.allowed
+}
+
+fn check_gcra_burst_and_pacing() : Bool {
+  let g_opt = gcra_new(100, 2)
+  if g_opt.is_none() { return false }
+  let g = match g_opt { Option::Some(l) => l, Option::None => GcraLimiter { emission_interval_ms: 1, burst_tolerance_ms: 0, tat_ms: 0 } }
+  let s1_opt = gcra_allow(g, 0, 1)
+  if s1_opt.is_none() { return false }
+  let s1 = match s1_opt { Option::Some(s) => s, Option::None => GcraStep { limiter: g, decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: 0 } } }
+  let s2_opt = gcra_allow(s1.limiter, 0, 1)
+  if s2_opt.is_none() { return false }
+  let s2 = match s2_opt { Option::Some(s) => s, Option::None => s1 }
+  let s3_opt = gcra_allow(s2.limiter, 0, 1)
+  if s3_opt.is_none() { return false }
+  let s3 = match s3_opt { Option::Some(s) => s, Option::None => s1 }
+  let s4_opt = gcra_allow(s3.limiter, 100, 1)
+  if s4_opt.is_none() { return false }
+  let s4 = match s4_opt { Option::Some(s) => s, Option::None => s1 }
+  return s1.decision.allowed && s2.decision.allowed && !s3.decision.allowed && s4.decision.allowed
+}
+
+fn check_sliding_window_log() : Bool {
+  let sl_opt = sliding_log_new(1000, 2)
+  if sl_opt.is_none() { return false }
+  let sl = match sl_opt { Option::Some(l) => l, Option::None => SlidingLogLimiter { window_ms: 1, max_requests: 1, timestamps_ms: [] } }
+  let s1_opt = sliding_log_allow(sl, 100)
+  if s1_opt.is_none() { return false }
+  let s1 = match s1_opt { Option::Some(s) => s, Option::None => SlidingLogStep { limiter: sl, decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: 0 } } }
+  let s2_opt = sliding_log_allow(s1.limiter, 200)
+  if s2_opt.is_none() { return false }
+  let s2 = match s2_opt { Option::Some(s) => s, Option::None => s1 }
+  let s3_opt = sliding_log_allow(s2.limiter, 500)
+  if s3_opt.is_none() { return false }
+  let s3 = match s3_opt { Option::Some(s) => s, Option::None => s1 }
+  let s4_opt = sliding_log_allow(s3.limiter, 1101)
+  if s4_opt.is_none() { return false }
+  let s4 = match s4_opt { Option::Some(s) => s, Option::None => s1 }
+  return s1.decision.allowed && s2.decision.allowed && !s3.decision.allowed && s4.decision.allowed
+}
+
+fn check_crdt_merge_idempotence() : Bool {
+  let mt0_opt = multi_tier_new(50)
+  if mt0_opt.is_none() { return false }
+  let mt0 = match mt0_opt { Option::Some(m) => m, Option::None => MultiTierLimiter { shared_pool_cap: 0, shared_pool_used: 0, tenants: map_empty() } }
+  let mt1_opt = multi_tier_register_tenant(mt0, "t1", 10)
+  if mt1_opt.is_none() { return false }
+  let mt1 = match mt1_opt { Option::Some(m) => m, Option::None => mt0 }
+  let m1_opt = multi_tier_merge_replica(mt1, "t1", "node-a", 40)
+  if m1_opt.is_none() { return false }
+  let m1 = match m1_opt { Option::Some(m) => m, Option::None => mt1 }
+  let m2_opt = multi_tier_merge_replica(m1, "t1", "node-a", 25)
+  if m2_opt.is_none() { return false }
+  let m2 = match m2_opt { Option::Some(m) => m, Option::None => m1 }
+  return multi_tier_get_replica_count(m2, "t1", "node-a") == 40
+}
+
+test verified_token_bucket_and_gcra {
+  assert check_token_bucket_refill_and_reject()
+  assert check_gcra_burst_and_pacing()
+  apply_token_decision(20, 100)
+  apply_gcra_decision(100)
+  assert BucketTokens(1) == 20
+  assert GcraTat(2) == 100
+}
+
+test verified_sliding_window_and_crdt_sync {
+  assert check_sliding_window_log()
+  assert check_crdt_merge_idempotence()
+  apply_window_decision(10, 100)
+  apply_tenant_borrow(15, 50)
+  assert WindowRequests(1) <= WindowLimit(1)
+  assert SharedPoolUsed(2) == 15
+}

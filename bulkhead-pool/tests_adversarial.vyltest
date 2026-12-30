@@ -1,0 +1,41 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/bulkhead-pool`.
+
+use src::lib
+
+test pruned_invalid_pool_transitions {
+  // Exceeding PoolLimit(4) violates InFlightWithinLimit -> commit pruned
+  acquire_slot(5)
+  assert PoolInFlight(1) == 0
+
+  // Negative queue violates BoundedQueue -> commit pruned
+  enqueue_waiter(-1)
+  assert PoolQueued(2) == 0
+
+  // Zero limit violates PositiveLimit -> commit pruned
+  adjust_limit(0)
+  assert PoolLimit(3) == 4
+
+  // Negative shed count violates MonotonicShed -> commit pruned
+  shed_overload(-2)
+  assert PoolShedCount(4) == 0
+}
+
+test adversarial_overload_shedding_and_bounds {
+  let p = pool_new(AdaptiveAlgo::Aimd, 1, 1, 2, 1)
+  let p = pool_register_tenant(p, "t1", FairnessTier::Standard, 2, 1, 0)
+
+  let r1 = pool_admit(p, 1, "t1", 1)
+  let p = r1[0]
+  assert match r1[1] { AdmitDecision::Admitted => true, _ => false }
+
+  let r2 = pool_admit(p, 2, "t1", 2)
+  let p = r2[0]
+  assert match r2[1] { AdmitDecision::Queued => true, _ => false }
+
+  // Queue is now full (cap=1): third request must be shed
+  let r3 = pool_admit(p, 3, "t1", 3)
+  let p = r3[0]
+  assert match r3[1] { AdmitDecision::ShedOverload => true, _ => false }
+  assert p.total_shed == 1
+  assert pool_invariants_hold(p)
+}

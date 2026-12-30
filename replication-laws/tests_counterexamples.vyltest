@@ -1,0 +1,84 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/replication-laws`.
+
+use std::sync
+use std::time
+use src::lib
+
+branch adversarial_split_election() {
+  commit ~> ElectedLeadersInTerm(t + 1) = 2
+  revert ~> ElectedLeadersInTerm(t + 1) = 1
+}
+
+branch adversarial_leader_log_truncation() {
+  commit ~> PrevLeaderLogLen(t + 1) = 5
+  commit ~> LeaderLogLen(t + 1) = 3
+  revert ~> PrevLeaderLogLen(t + 1) = PrevLeaderLogLen(t)
+  revert ~> LeaderLogLen(t + 1) = LeaderLogLen(t)
+}
+
+branch adversarial_state_machine_divergence() {
+  commit ~> StateMachineDivergence(t + 1) = 1
+  revert ~> StateMachineDivergence(t + 1) = 0
+}
+
+test pruned_adversarial_replication_branches {
+  adversarial_split_election()
+  assert ElectedLeadersInTerm(1) == 1
+  adversarial_leader_log_truncation()
+  assert LeaderLogLen(2) == 1
+  adversarial_state_machine_divergence()
+  assert StateMachineDivergence(3) == 0
+}
+
+test counterexamples_raft_violations {
+  let b = ballot_vote_yes(ballot_vote_yes(ballot_new(2, "leader-1", 2)))
+  assert !election_safety_valid(ElectionResult { term: 2, ballot: b, elected_count: 2 })
+
+  let e1 = LogEntry { index: 1, term: 1, command_id: 100 }
+  let e2 = LogEntry { index: 2, term: 1, command_id: 101 }
+  let e2_alt = LogEntry { index: 2, term: 1, command_id: 999 }
+  let e1_alt = LogEntry { index: 1, term: 1, command_id: 888 }
+
+  // Leader overwrote entry 2
+  assert !leader_append_only_valid([e1, e2], [e1, e2_alt])
+  // Leader truncated log
+  assert !leader_append_only_valid([e1, e2], [e1])
+
+  // Log matching violated: index 2 term 1 matches, but index 1 command differs
+  assert !log_matching_valid([e1, e2], [e1_alt, e2])
+
+  // Leader completeness violated: committed e2 missing from new leader
+  let incomplete_leader = ReplicaState {
+    node_id: "n3",
+    current_term: 3,
+    commit_index: 1,
+    last_applied: 1,
+    log: [e1],
+  }
+  assert !leader_completeness_valid([e1, e2], incomplete_leader)
+
+  // State-machine safety violated: applied command differs at index 2
+  let r1 = ReplicaState {
+    node_id: "n1",
+    current_term: 2,
+    commit_index: 2,
+    last_applied: 2,
+    log: [e1, e2],
+  }
+  let r2 = ReplicaState {
+    node_id: "n2",
+    current_term: 2,
+    commit_index: 2,
+    last_applied: 2,
+    log: [e1, e2_alt],
+  }
+  assert !state_machine_safety_valid(r1, r2)
+
+  // Catch-up lag exceeded
+  assert !replica_catchup_bounded(CatchUpWindow {
+    lag_entries: 12,
+    max_lag_entries: 10,
+    elapsed: duration_new(15),
+    max_catchup: duration_new(50),
+  })
+}

@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/tabular-etl"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Production CSV/JSON/columnar ETL pipeline with schema inference, validation rules, deduplication, joins, and lineage logs."
+license = "MIT OR Apache-2.0"
+keywords = ["etl", "csv", "json", "columnar", "schema", "deduplication", "join", "lineage"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/columnar-frame" = { version = "1.0.0", path = "../columnar-frame" }
+"@veyll/schema-laws" = { version = "1.0.0", path = "../schema-laws" }
+
+[constraints]
+NonNegativeIngested = "forall t: RowsIngested(t) >= 0"
+NonNegativeRejected = "forall t: RowsRejected(t) >= 0"
+ZeroSchemaViolations = "forall t: SchemaViolations(t) == 0"
+LineageTracked = "forall t: LineageEvents(t) >= 0"

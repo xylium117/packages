@@ -1,0 +1,49 @@
+/// End-to-end demonstration of `@veyll/fem-solver`.
+
+use src::lib
+
+fn run_fem_demo() : Bool {
+  // 1D axial bar: L=2m, E=1000, A=1, fixed at x=0, tip load F=100 at x=2 -> u_tip = F*L/(E*A) = 0.2
+  let coords = [0.0, 1.0, 2.0]
+  let elems = [
+  BarElement1D { n0: 0, n1: 1, youngs_modulus: 1000.0, area: 1.0 },
+  BarElement1D { n0: 1, n1: 2, youngs_modulus: 1000.0, area: 1.0 },
+  ]
+  let loads = [0.0, 0.0, 100.0]
+  let bcs = [DirichletBc { dof_idx: 0, value: 0.0 }]
+  let sol1d = solve_fem_1d(coords, elems, loads, bcs)
+  let ok1d = match sol1d {
+    Option::Some(s) => s.converged && s.displacements[2] > 0.19 && s.displacements[2] < 0.21 && s.energy_residual < 0.001,
+    Option::None => false,
+  }
+
+  // 2D CST unit square (2 triangles), fixed left edge (nodes 0, 3), tension on right edge (nodes 1, 2)
+  let nodes2d = [
+  Node2D { x: 0.0, y: 0.0 },
+  Node2D { x: 1.0, y: 0.0 },
+  Node2D { x: 1.0, y: 1.0 },
+  Node2D { x: 0.0, y: 1.0 },
+  ]
+  let tris = [
+  TriElement2D { n0: 0, n1: 1, n2: 2, youngs_modulus: 1000.0, poisson_ratio: 0.25, thickness: 1.0 },
+  TriElement2D { n0: 0, n1: 2, n2: 3, youngs_modulus: 1000.0, poisson_ratio: 0.25, thickness: 1.0 },
+  ]
+  let loads2d = [0.0, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0, 0.0]
+  let bcs2d = [
+  DirichletBc { dof_idx: 0, value: 0.0 },
+  DirichletBc { dof_idx: 1, value: 0.0 },
+  DirichletBc { dof_idx: 6, value: 0.0 },
+  DirichletBc { dof_idx: 7, value: 0.0 },
+  ]
+  let sol2d = solve_fem_2d_cst(nodes2d, tris, loads2d, bcs2d)
+  let ok2d = match sol2d {
+    Option::Some(s) => s.converged && s.displacements[2] > 0.05 && s.energy_residual < 0.001,
+    Option::None => false,
+  }
+
+  return ok1d && ok2d
+}
+
+test demo_fem_1d_and_2d_solver {
+  assert run_fem_demo()
+}

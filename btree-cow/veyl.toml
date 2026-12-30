@@ -1,0 +1,18 @@
+[package]
+name = "@core/btree-cow"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Copy-on-write persistent B+ tree with MVCC snapshots, prefix compression, range iterators, bulk loading, and structural-invariant checkers."
+license = "MIT OR Apache-2.0"
+keywords = ["btree", "cow", "mvcc", "persistent", "prefix-compression", "bulk-load"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTx = "forall t: TreeTx(t) >= 0"
+PositiveNodes = "forall t: NodeCount(t) >= 1"
+PositiveSnapshots = "forall t: SnapshotCount(t) >= 1"
+NonNegativeKeys = "forall t: ActiveKeyCount(t) >= 0"
+PositiveHeight = "forall t: TreeHeight(t) >= 1"

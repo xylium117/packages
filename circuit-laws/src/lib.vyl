@@ -1,0 +1,273 @@
+/// `@veyll/circuit-laws` — Formal Circuit-Breaker Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::state_machine` and `std::temporal`.
+/// Covers:
+/// - Closed / Open / HalfOpen state-machine transition legality
+/// - Slow-call rate vs. error-rate trip curves
+/// - Single-probe (bounded-probe) enforcement in HalfOpen
+/// - Cooldown expiry before Open -> HalfOpen transition
+/// - Fallback purity & safety when circuit is Open
+
+use std::state_machine
+use std::temporal
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum BreakerState {
+  Closed,
+  Open,
+  HalfOpen,
+}
+
+pub enum BreakerEvent {
+  Success,
+  Failure,
+  SlowCall,
+  CooldownExpired,
+  ProbeSuccess,
+  ProbeFailure,
+  Reset,
+}
+
+pub struct TripConfig {
+  min_calls: Int,
+  error_rate_threshold_pct: Int,
+  slow_call_rate_threshold_pct: Int,
+  slow_call_duration_ms: Int,
+  cooldown_ticks: Int,
+  max_half_open_probes: Int,
+}
+
+pub struct WindowMetrics {
+  total_calls: Int,
+  failed_calls: Int,
+  slow_calls: Int,
+}
+
+pub struct BreakerSnapshot {
+  breaker_state: BreakerState,
+  half_open_probes: Int,
+  cooldown_remaining: Int,
+  fallback_configured: Bool,
+  fallback_is_pure: Bool,
+  metrics: WindowMetrics,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CircuitState(t) : Int = 0
+state PrevCircuitState(t) : Int = 0
+state HalfOpenProbes(t) : Int = 0
+state MaxHalfOpenProbes(t) : Int = 1
+state ErrorRatePct(t) : Int = 0
+state ErrorThresholdPct(t) : Int = 50
+state SlowCallRatePct(t) : Int = 0
+state SlowThresholdPct(t) : Int = 50
+state CooldownRemaining(t) : Int = 0
+state FallbackActive(t) : Int = 0
+state FallbackSafe(t) : Int = 1
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Circuit state must always be Closed (0), Open (1), or HalfOpen (2).
+constraint ValidCircuitState {
+  forall t: CircuitState(t) >= 0 && CircuitState(t) <= 2
+}
+
+/// Direct transition from Closed (0) to HalfOpen (2) is illegal without tripping Open first.
+constraint NoDirectClosedToHalfOpen {
+  forall t: !(PrevCircuitState(t) == 0 && CircuitState(t) == 2)
+}
+
+/// HalfOpen probes must never exceed the configured probe limit (default 1).
+constraint SingleProbeEnforcement {
+  forall t: !(CircuitState(t) == 2 && HalfOpenProbes(t) > MaxHalfOpenProbes(t))
+}
+
+/// HalfOpen probe counter must be zero outside the HalfOpen state.
+constraint ProbeCountZeroOutsideHalfOpen {
+  forall t: !(CircuitState(t) != 2 && HalfOpenProbes(t) != 0)
+}
+
+/// Open -> HalfOpen transition is forbidden while cooldown ticks remain.
+constraint CooldownExpiryBeforeHalfOpen {
+  forall t: !(PrevCircuitState(t) == 1 && CircuitState(t) == 2 && CooldownRemaining(t) > 0)
+}
+
+/// Closed -> Open trip requires meeting either the error-rate or slow-call-rate threshold.
+constraint TripCurveLegality {
+  forall t: !(PrevCircuitState(t) == 0 && CircuitState(t) == 1 && ErrorRatePct(t) < ErrorThresholdPct(t) && SlowCallRatePct(t) < SlowThresholdPct(t))
+}
+
+/// Active fallback in Open state must be verified safe (non-amplifying, pure).
+constraint FallbackSafetyOnOpen {
+  forall t: !(CircuitState(t) == 1 && FallbackActive(t) == 1 && FallbackSafe(t) == 0)
+}
+
+/// Cooldown remaining ticks must never be negative.
+constraint CooldownNonNegative {
+  forall t: CooldownRemaining(t) >= 0
+}
+
+// ── Pure Domain Validators & State Machine Helpers ─────────────────────────
+
+/// Map `BreakerState` to canonical integer code (`Closed=0, Open=1, HalfOpen=2`).
+pub fn breaker_state_code(s: BreakerState) : Int {
+  return match s {
+    BreakerState::Closed => 0,
+    BreakerState::Open => 1,
+    BreakerState::HalfOpen => 2,
+  }
+}
+
+/// Map `BreakerState` to canonical FSM state name.
+pub fn breaker_state_name(s: BreakerState) : String {
+  return match s {
+    BreakerState::Closed => "Closed",
+    BreakerState::Open => "Open",
+    BreakerState::HalfOpen => "HalfOpen",
+  }
+}
+
+/// Construct the canonical `Fsm` encoding legal circuit-breaker transitions.
+pub fn circuit_fsm(initial: BreakerState) : Fsm {
+  let rules = [
+  rule_new("Closed", "trip", "Open"),
+  rule_new("Open", "cooldown_expired", "HalfOpen"),
+  rule_new("HalfOpen", "probe_success", "Closed"),
+  rule_new("HalfOpen", "probe_failure", "Open"),
+  rule_new("Open", "reset", "Closed"),
+  rule_new("HalfOpen", "reset", "Closed"),
+  ]
+  return fsm_new(breaker_state_name(initial), rules)
+}
+
+/// Return `true` if `event_name` is a legal transition from `from` in the circuit FSM.
+pub fn fsm_transition_legal(from: BreakerState, event_name: String) : Bool {
+  let m = circuit_fsm(from)
+  return fsm_can_step(m, event_name)
+}
+
+/// Validate `TripConfig` bounds.
+pub fn trip_config_valid(cfg: TripConfig) : Bool {
+  if cfg.min_calls < 1 {
+    return false
+  }
+  if cfg.error_rate_threshold_pct <= 0 || cfg.error_rate_threshold_pct > 100 {
+    return false
+  }
+  if cfg.slow_call_rate_threshold_pct <= 0 || cfg.slow_call_rate_threshold_pct > 100 {
+    return false
+  }
+  if cfg.slow_call_duration_ms <= 0 || cfg.cooldown_ticks < 1 {
+    return false
+  }
+  return cfg.max_half_open_probes >= 1
+}
+
+/// Compute integer percentage (0..100) of failed calls in `m`.
+pub fn error_rate_pct(m: WindowMetrics) : Int {
+  if m.total_calls <= 0 || m.failed_calls < 0 {
+    return 0
+  }
+  let capped = if m.failed_calls > m.total_calls { m.total_calls } else { m.failed_calls }
+  return (capped * 100) / m.total_calls
+}
+
+/// Compute integer percentage (0..100) of slow calls in `m`.
+pub fn slow_call_rate_pct(m: WindowMetrics) : Int {
+  if m.total_calls <= 0 || m.slow_calls < 0 {
+    return 0
+  }
+  let capped = if m.slow_calls > m.total_calls { m.total_calls } else { m.slow_calls }
+  return (capped * 100) / m.total_calls
+}
+
+/// Return `true` if `m` meets minimum sample size and exceeds error or slow-call threshold.
+pub fn should_trip(m: WindowMetrics, cfg: TripConfig) : Bool {
+  if !trip_config_valid(cfg) {
+    return false
+  }
+  if m.total_calls < cfg.min_calls {
+    return false
+  }
+  let err_pct = error_rate_pct(m)
+  let slow_pct = slow_call_rate_pct(m)
+  return err_pct >= cfg.error_rate_threshold_pct || slow_pct >= cfg.slow_call_rate_threshold_pct
+}
+
+/// Return `true` if a probe request is permitted in the current snapshot.
+pub fn probe_allowed(snap: BreakerSnapshot, cfg: TripConfig) : Bool {
+  return match snap.breaker_state {
+    BreakerState::Closed => true,
+    BreakerState::Open => false,
+    BreakerState::HalfOpen => snap.half_open_probes >= 0 && snap.half_open_probes < cfg.max_half_open_probes,
+  }
+}
+
+/// Return `true` if fallback configuration is safe when circuit is Open.
+pub fn fallback_safe(snap: BreakerSnapshot) : Bool {
+  if !snap.fallback_configured {
+    return true
+  }
+  return snap.fallback_is_pure
+}
+
+/// Validate full `BreakerSnapshot` invariants against `cfg`.
+pub fn circuit_snapshot_valid(snap: BreakerSnapshot, cfg: TripConfig) : Bool {
+  if !trip_config_valid(cfg) {
+    return false
+  }
+  if snap.cooldown_remaining < 0 || snap.half_open_probes < 0 {
+    return false
+  }
+  if snap.metrics.total_calls < 0 || snap.metrics.failed_calls < 0 || snap.metrics.slow_calls < 0 {
+    return false
+  }
+  if snap.metrics.failed_calls > snap.metrics.total_calls || snap.metrics.slow_calls > snap.metrics.total_calls {
+    return false
+  }
+  if !fallback_safe(snap) {
+    return false
+  }
+  return match snap.breaker_state {
+    BreakerState::Closed => snap.half_open_probes == 0 && snap.cooldown_remaining == 0,
+    BreakerState::Open => snap.half_open_probes == 0,
+    BreakerState::HalfOpen => snap.cooldown_remaining == 0 && snap.half_open_probes <= cfg.max_half_open_probes,
+  }
+}
+
+/// Verify a trace of state codes (`0, 1, 2`) never jumps directly from Closed (0) to HalfOpen (2).
+pub fn trace_no_direct_closed_to_half_open(states: List<Int>) : Bool {
+  let n = states.len()
+  if n == 0 {
+    return true
+  }
+  if states[0] < 0 || states[0] > 2 {
+    return false
+  }
+  for i in 1..n {
+    if states[i] < 0 || states[i] > 2 {
+      return false
+    }
+    if states[i - 1] == 0 && states[i] == 2 {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify that probe counts across a trace never exceed `max_probes`.
+pub fn trace_bounded_probes(probes: List<Int>, max_probes: Int) : Bool {
+  let n = probes.len()
+  if n == 0 {
+    return true
+  }
+  return match window_max_int(probes, 0, n) {
+    Option::Some(mx) => match window_min_int(probes, 0, n) {
+      Option::Some(mn) => mn >= 0 && mx <= max_probes,
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}

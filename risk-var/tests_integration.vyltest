@@ -1,0 +1,60 @@
+/// Integration & Witness Tests (● VERIFIED) for `@veyll/risk-var`.
+
+use src::lib
+
+test integration_historical_parametric_and_mc_var_coherence {
+  let pnls = [-50.0, -30.0, -20.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0]
+  let hist = match historical_var_es(pnls, 0.90) {
+    Option::Some(r) => r,
+    Option::None => RiskMetrics { var_loss: 0.0, es_loss: 0.0, confidence: 0.90, sample_count: 0 },
+  }
+  assert hist.sample_count == 20
+  assert hist.var_loss >= 20.0
+  assert hist.es_loss >= hist.var_loss
+
+  let weights = [0.5, 0.5]
+  let cov = [
+    [0.0004, 0.0001],
+    [0.0001, 0.0004],
+  ]
+  let param99 = match parametric_var_es(1000000.0, weights, cov, true) {
+    Option::Some(r) => r,
+    Option::None => RiskMetrics { var_loss: 0.0, es_loss: 0.0, confidence: 0.99, sample_count: 0 },
+  }
+  assert param99.var_loss > 30000.0
+  assert param99.es_loss > param99.var_loss
+
+  let mc = match monte_carlo_var_es(1000000.0, 0.04, 0.25, 10, 120, 777, 0.95) {
+    Option::Some(r) => r,
+    Option::None => RiskMetrics { var_loss: 0.0, es_loss: 0.0, confidence: 0.95, sample_count: 0 },
+  }
+  assert mc.sample_count == 120
+  assert mc.es_loss >= mc.var_loss
+}
+
+test integration_basel_backtest_and_factor_stress {
+  let realized = [-10.0, -5.0, 12.0, -25.0, 8.0, 3.0, -2.0, 15.0, 7.0, -1.0]
+  let vars = [15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0]
+  let bt = match backtest_var_basel(realized, vars) {
+    Option::Some(r) => r,
+    Option::None => BacktestReport { observations: 0, exceptions: 0, exception_rate: 0.0, zone: BaselZone::Green, multiplier: 3.0 },
+  }
+  assert bt.exceptions == 1
+  assert bt.multiplier >= 3.0
+
+  let stress = match run_factor_stress(101, 500000.0, [1.1, -0.4], [-0.20, 0.10]) {
+    Option::Some(s) => s,
+    Option::None => StressResult { scenario_id: 0, portfolio_pnl: 0.0, loss_pct: 0.0 },
+  }
+  assert stress.portfolio_pnl < -100000.0
+  assert stress.loss_pct > 0.20
+}
+
+test witness_reversible_risk_branches {
+  record_risk_measure(250, 320)
+  record_backtest_result(2, 30000)
+  assert RiskTick(2) == 2
+  assert VarBps(2) == 250
+  assert EsBps(2) == 320
+  assert BaselMultiplierBps(2) == 30000
+}

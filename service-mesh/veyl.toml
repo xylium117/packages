@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/service-mesh"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Control and data-plane simulator for mTLS, L7 routing, retries, outlier ejection, circuit breaking, and traffic shadowing."
+license = "MIT OR Apache-2.0"
+keywords = ["service-mesh", "mtls", "l7-routing", "outlier-ejection", "circuit-breaker", "shadowing"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/circuit-breaker" = { version = "1.0.0", path = "../circuit-breaker" }
+"@veyll/consistent-hash" = { version = "1.0.0", path = "../consistent-hash" }
+"@veyll/sla-bounds" = { version = "1.0.0", path = "../sla-bounds" }
+
+[constraints]
+NonNegativeEndpoints = "forall t: ActiveEndpoints(t) >= 0"
+NonNegativeEjected = "forall t: EjectedEndpoints(t) >= 0"
+NonNegativeBreakers = "forall t: OpenBreakers(t) >= 0"
+NonNegativeShadowed = "forall t: ShadowedRequests(t) >= 0"
+NonNegativeMtls = "forall t: MtlsVerified(t) >= 0"
+NonNegativeRetries = "forall t: RetryAttempts(t) >= 0"

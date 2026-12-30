@@ -1,0 +1,107 @@
+/// Integration & Witness Tests (● VERIFIED) for `@veyll/options-pricer`.
+
+use src::lib
+
+test integration_bsm_put_call_parity_and_greeks {
+  let call_c = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.02,
+    vol: 0.25,
+    maturity: 1.0,
+    kind: OptionKind::Call,
+    style: ExerciseStyle::European,
+  }
+  let put_c = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.02,
+    vol: 0.25,
+    maturity: 1.0,
+    kind: OptionKind::Put,
+    style: ExerciseStyle::European,
+  }
+  let gc = match bsm_price_and_greeks(call_c) {
+    Option::Some(g) => g,
+    Option::None => Greeks { price: 0.0, delta: 0.0, gamma: 0.0, vega: 0.0, theta: 0.0, rho: 0.0 },
+  }
+  let gp = match bsm_price_and_greeks(put_c) {
+    Option::Some(g) => g,
+    Option::None => Greeks { price: 0.0, delta: 0.0, gamma: 0.0, vega: 0.0, theta: 0.0, rho: 0.0 },
+  }
+  assert gc.gamma > 0.0
+  assert gc.vega > 0.0
+  assert gc.delta > 0.0
+  assert gp.delta < 0.0
+  assert check_put_call_parity(gc.price, gp.price, 100.0, 100.0, 0.05, 0.02, 1.0, 0.001)
+}
+
+test integration_trees_pde_and_heston_convergence {
+  let euro_call = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.0,
+    vol: 0.20,
+    maturity: 1.0,
+    kind: OptionKind::Call,
+    style: ExerciseStyle::European,
+  }
+  let bsm = match bsm_price_and_greeks(euro_call) {
+    Option::Some(g) => g.price,
+    Option::None => 0.0,
+  }
+  let bin = match binomial_crr_price(euro_call, 60) {
+    Option::Some(p) => p,
+    Option::None => 0.0,
+  }
+  let tri = match trinomial_tree_price(euro_call, 40) {
+    Option::Some(p) => p,
+    Option::None => 0.0,
+  }
+  let pde = match fd_pde_european_price(euro_call, 40, 800) {
+    Option::Some(p) => p,
+    Option::None => 0.0,
+  }
+  assert bin > bsm - 0.5 && bin < bsm + 0.5
+  assert tri > bsm - 0.5 && tri < bsm + 0.5
+  assert pde > bsm - 1.0 && pde < bsm + 1.0
+
+  // American put >= European put
+  let euro_put = OptionContract {
+    spot: 100.0,
+    strike: 110.0,
+    rate: 0.06,
+    div_yield: 0.0,
+    vol: 0.20,
+    maturity: 1.0,
+    kind: OptionKind::Put,
+    style: ExerciseStyle::European,
+  }
+  let amer_put = OptionContract {
+    spot: 100.0,
+    strike: 110.0,
+    rate: 0.06,
+    div_yield: 0.0,
+    vol: 0.20,
+    maturity: 1.0,
+    kind: OptionKind::Put,
+    style: ExerciseStyle::American,
+  }
+  let ep = match binomial_crr_price(euro_put, 40) { Option::Some(p) => p, Option::None => 0.0 }
+  let ap = match binomial_crr_price(amer_put, 40) { Option::Some(p) => p, Option::None => 0.0 }
+  assert ap >= ep
+
+  let hp = HestonParams { v0: 0.04, kappa: 2.0, theta_v: 0.04, sigma_v: 0.3, rho: -0.6 }
+  let hm = match heston_mc_price(euro_call, hp, 60, 20, 123) { Option::Some(p) => p, Option::None => 0.0 }
+  assert hm > 5.0
+}
+
+test witness_reversible_pricer_branches {
+  record_option_quote(1045, 557)
+  assert PricerTick(1) == 1
+  assert CallPriceCents(1) == 1045
+  assert PutPriceCents(1) == 557
+}

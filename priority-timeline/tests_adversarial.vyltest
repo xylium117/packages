@@ -1,0 +1,40 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/priority-timeline`.
+
+use src::lib
+
+test pruned_dispatch_from_empty_and_negative_tick {
+  // Dispatching when PendingEvents == 0 violates NonNegativePending -> pruned, revert survives
+  dispatch_event(5)
+  assert PendingEvents(1) == 0
+  assert DispatchedEvents(1) == 0
+  assert SimTick(1) == 0
+
+  // Cancelling when PendingEvents == 0 violates NonNegativePending -> pruned, revert survives
+  cancel_event()
+  assert CancelledEvents(2) == 0
+
+  // Dispatching to negative tick violates MonotonicSimTick -> pruned, revert survives
+  schedule_event()
+  dispatch_event(-3)
+  assert SimTick(4) == 0
+  assert PendingEvents(4) == 1
+}
+
+test adversarial_backward_schedule_and_double_cancel {
+  let s = scheduler_new(QueueBackend::PairingHeap, 4, 8)
+  let r0 = match scheduler_schedule(s, 10, 1, 42) {
+    Option::Some(p) => p,
+    Option::None => (0, s),
+  }
+  let s1 = r0[1]
+  // Step to tick 10
+  let step = scheduler_step_next(s1)
+  let s2 = step[1]
+  assert s2.current_tick == 10
+
+  // Scheduling in the past (tick 5 < current_tick 10) must be rejected
+  assert scheduler_schedule(s2, 5, 0, 99).is_none()
+  // Cancelling or rescheduling already-dispatched seq_id must be rejected
+  assert scheduler_cancel(s2, r0[0]).is_none()
+  assert scheduler_reschedule(s2, r0[0], 12, 0).is_none()
+}

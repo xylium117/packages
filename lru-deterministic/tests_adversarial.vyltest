@@ -1,0 +1,33 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/lru-deterministic`.
+
+use src::lib
+
+test pruned_capacity_and_telemetry_bounds {
+  // Exceeding CacheCapacity violates BoundedEntries -> commit pruned, revert survives
+  cache_set_cap(2)
+  cache_admit(3)
+  assert CacheEntries(2) == 0
+
+  // Negative hits violates NonNegativeHits -> commit pruned, revert survives
+  cache_access(-1, 0)
+  assert CacheHits(3) == 0
+}
+
+test adversarial_zero_capacity_clamp_and_rejection_accounting {
+  // Zero/negative capacity clamps to 1
+  let c = lru_new(0)
+  assert c.capacity == 1
+  let c = lru_put(c, "a", 1)
+  let c = lru_put(c, "b", 2)
+  assert c.entries.len() == 1
+  assert lru_get(c, "a")[1].is_none()
+
+  // TinyLFU rejects cold candidate when cache is full of hotter items
+  let tf = tinylfu_new(1, 8, 2, 11, 64)
+  let tf = tinylfu_put(tf, "warm", 7)
+  let tf = tinylfu_get(tf, "warm")[0]
+  let tf = tinylfu_get(tf, "warm")[0]
+  let tf = tinylfu_put(tf, "cold_one", 99)
+  assert tf.telemetry.rejected == 1
+  assert match tinylfu_get(tf, "warm")[1] { Option::Some(v) => v == 7, Option::None => false }
+}

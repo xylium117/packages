@@ -1,0 +1,65 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/2pc-3pc-laws`.
+
+use std::io
+use src::lib
+
+branch valid_abort_transition() {
+  commit ~> CommitCount(t + 1) = 0
+  commit ~> AbortCount(t + 1) = ParticipantCount(t)
+  commit ~> PrevCoordinatorEpoch(t + 1) = CoordinatorEpoch(t)
+  commit ~> CoordinatorEpoch(t + 1) = CoordinatorEpoch(t) + 1
+  commit ~> OrphanTxUnresolved(t + 1) = 0
+  revert ~> CommitCount(t + 1) = CommitCount(t)
+  revert ~> AbortCount(t + 1) = AbortCount(t)
+  revert ~> PrevCoordinatorEpoch(t + 1) = PrevCoordinatorEpoch(t)
+  revert ~> CoordinatorEpoch(t + 1) = CoordinatorEpoch(t)
+  revert ~> OrphanTxUnresolved(t + 1) = OrphanTxUnresolved(t)
+}
+
+test witness_temporal_2pc_abort {
+  valid_abort_transition()
+  assert CommitCount(1) == 0
+  assert AbortCount(1) == 3
+  assert CoordinatorEpoch(1) == 2
+}
+
+test witness_2pc_3pc_and_failover {
+  let ok_commit = TwoPcCohort {
+    participants: 3,
+    yes_votes: 3,
+    no_votes: 0,
+    committed: 3,
+    aborted: 0,
+    wal_flushed: true,
+  }
+  assert twopc_atomicity_valid(ok_commit)
+  assert twopc_durable_precondition_valid(ok_commit)
+
+  let ok_abort = TwoPcCohort {
+    participants: 3,
+    yes_votes: 2,
+    no_votes: 1,
+    committed: 0,
+    aborted: 3,
+    wal_flushed: true,
+  }
+  assert twopc_atomicity_valid(ok_abort)
+  assert twopc_durable_precondition_valid(ok_abort)
+
+  let tx_pre = ThreePcTx {
+    tx_id: 99,
+    phase: ThreePcPhase::PreCommit,
+    participants: 3,
+    yes_votes: 3,
+    precommit_acks: 3,
+    epoch: 2,
+    timed_out_in_precommit: true,
+  }
+  let decided = threepc_nonblocking_timeout_decision(tx_pre)
+  assert orphan_resolution_valid(true, decided)
+  assert threepc_can_transition(ThreePcPhase::CanCommit, ThreePcPhase::PreCommit)
+  assert threepc_can_transition(ThreePcPhase::PreCommit, ThreePcPhase::DoCommit)
+
+  let wal = effect_record(effect_log_new(), 1, "tx-99", "COMMIT")
+  assert coordinator_failover_safe(1, 2, wal, "tx-99", 1)
+}

@@ -1,0 +1,41 @@
+/// End-to-end demonstration of `@veyll/dns-resolver`.
+
+use src::lib
+
+fn run_dns_demo() : Bool {
+  let root_key = "ksk-root-2026"
+  let root_ds = compute_ds_digest(".", root_key)
+  let res = resolver_new(64, ".", root_ds)
+
+  let res = register_zone(res, ZoneTrust {
+    zone: ".", parent_zone: "", dnskey_pub: root_key, ds_digest: root_ds, signed: true,
+  })
+  let com_key = "zsk-example-2026"
+  let com_ds = compute_ds_digest("example.com", com_key)
+  let res = register_zone(res, ZoneTrust {
+    zone: "example.com", parent_zone: ".", dnskey_pub: com_key, ds_digest: com_ds, signed: true,
+  })
+
+  let sig_eu = sign_rrset(com_key, "api.example.com", RecordType::A, "198.51.100.10")
+  let sig_us = sign_rrset(com_key, "api.example.com", RecordType::A, "203.0.113.20")
+  let res = publish_record(res, DnsRecord {
+    fqdn: "api.example.com", rtype: RecordType::A, value: "198.51.100.10",
+    ttl_secs: 60, region: "eu-west", zone: "example.com", rrsig: sig_eu,
+  })
+  let res = publish_record(res, DnsRecord {
+    fqdn: "api.example.com", rtype: RecordType::A, value: "203.0.113.20",
+    ttl_secs: 60, region: "us-east", zone: "example.com", rrsig: sig_us,
+  })
+
+  let q1 = resolve_query(res, "api.example.com", RecordType::A, "eu-west", 100)
+  let res = q1[0]
+  let r1 = q1[1]
+  let q2 = resolve_query(res, "api.example.com", RecordType::A, "eu-west", 110)
+  let res = q2[0]
+  let r2 = q2[1]
+  return r1.found && !r1.from_cache && r2.found && r2.from_cache && r1.value == "198.51.100.10" && resolver_invariants_hold(res)
+}
+
+test demo_dns_resolver {
+  assert run_dns_demo()
+}

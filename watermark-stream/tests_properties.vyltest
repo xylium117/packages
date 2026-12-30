@@ -1,0 +1,68 @@
+use src::lib
+
+fn max_lateness(late: List<LateEventOutput>) : Int {
+  let m = 0
+  let n = late.len()
+  for i in 0..n {
+    if late[i].lateness_ms > m {
+      let m = late[i].lateness_ms
+    }
+  }
+  return m
+}
+
+test property_bounded_out_of_orderness_monotonic {
+  let g = new_watermark_generator(50, 100, 1000)
+  let g = ingest_event(g, 0, 1, 200, 10, 100)
+  assert g.global_wm_ms == 150
+
+  let g = ingest_event(g, 0, 2, 180, 20, 110)
+  assert g.global_wm_ms == 150
+  assert g.on_time_events.len() == 2
+  assert g.late_side_output.len() == 0
+
+  let g = ingest_event(g, 0, 3, 300, 30, 120)
+  assert g.global_wm_ms == 250
+}
+
+test property_punctuated_watermark_advances_partition {
+  let g = new_watermark_generator(50, 100, 1000)
+  let g = register_partition(g, 0, 10)
+  let g = register_partition(g, 1, 10)
+  let g = punctuate_watermark(g, 0, 500, 20)
+  assert g.global_wm_ms == 0
+  let g = punctuate_watermark(g, 1, 400, 20)
+  assert g.global_wm_ms == 400
+}
+
+test property_idle_partition_does_not_block_global_wm {
+  let g = new_watermark_generator(20, 100, 500)
+  let g = register_partition(g, 0, 0)
+  let g = register_partition(g, 1, 0)
+  let g = ingest_event(g, 0, 1, 1000, 1, 600)
+  assert g.global_wm_ms == 0
+
+  let g = check_idle_partitions(g, 600)
+  assert g.global_wm_ms == 980
+}
+
+test property_late_data_routed_to_side_output {
+  let g = new_watermark_generator(50, 100, 1000)
+  let g = ingest_event(g, 0, 1, 500, 1, 100)
+  assert g.global_wm_ms == 450
+
+  let g = ingest_event(g, 0, 2, 400, 2, 110)
+  assert g.late_side_output.len() == 1
+  assert max_lateness(g.late_side_output) == 50
+}
+
+test witness_reversible_watermark_branches {
+  advance_watermark_state(100)
+  record_on_time_state(5)
+  record_late_state(2)
+  idle_partition_state(1)
+  assert GlobalWatermarkMs(1) == 100
+  assert OnTimeCount(2) == 5
+  assert LateSideOutputCount(3) == 2
+  assert IdlePartitionCount(4) == 1
+}

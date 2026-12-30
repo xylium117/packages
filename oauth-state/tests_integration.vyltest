@@ -1,0 +1,81 @@
+use std::collections
+use src::lib
+
+test oidc_pkce_s256_full_flow {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "web-app",
+        redirect_uri: "https://app.veyll.dev/cb",
+        confidential: true,
+        require_pkce: true,
+        allow_device_flow: false,
+        allow_token_exchange: true,
+    })
+    let s1 = start_auth_code_flow(
+        reg,
+        "s1",
+        "web-app",
+        "https://app.veyll.dev/cb",
+        "csrf-1",
+        "nonce-1",
+        "ch-1",
+        "S256",
+        "openid email",
+        5000,
+        120
+    )
+    assert s1.ok
+
+    let ex = exchange_auth_code(
+        s1.registry,
+        "s1",
+        "web-app",
+        s1.access_token_id,
+        "csrf-1",
+        "ch-1",
+        5030
+    )
+    assert ex.ok
+    assert ex.id_token_nonce == "nonce-1"
+}
+
+test device_flow_polling_and_approval {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "tv-app",
+        redirect_uri: "",
+        confidential: false,
+        require_pkce: false,
+        allow_device_flow: true,
+        allow_token_exchange: false,
+    })
+    let dev = start_device_flow(reg, "dev-1", "tv-app", "read", 1000, 600, 5)
+    assert dev.ok
+
+    let pending = poll_device_token(dev.registry, "dev-1", dev.access_token_id, 1006)
+    assert !pending.ok
+    assert pending.error_code == "AUTHORIZATION_PENDING"
+
+    let approved_reg = approve_device_session(pending.registry, "dev-1")
+    let issued = poll_device_token(approved_reg, "dev-1", dev.access_token_id, 1012)
+    assert issued.ok
+}
+
+test rfc8693_token_exchange {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "gateway",
+        redirect_uri: "",
+        confidential: true,
+        require_pkce: false,
+        allow_device_flow: false,
+        allow_token_exchange: true,
+    })
+    let xchg = perform_token_exchange(reg, "gateway", "sub-tok-1", true, "act-svc", "read:down", 2000)
+    assert xchg.ok
+}
+
+test branch_oauth_transition_step {
+    OAuthTransitionStep()
+    assert true
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/conservation"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Closed/open flow conservation, multi-asset supply laws, mint/burn authorization bounds, slippage/dust envelopes, and tick-delta continuity proofs."
+license = "MIT OR Apache-2.0"
+keywords = ["conservation", "flow", "supply", "mint", "burn", "slippage", "dust", "temporal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+ClosedFlowConserved = "forall t: Inflow(t) == Outflow(t) + RetainedDelta(t)"
+OpenFlowNetBalance = "forall t: OpenSupply(t) == OpenSupplyPrev(t) + Minted(t) - Burned(t)"
+MultiAssetSupplyConserved = "forall t: AssetASupply(t) + AssetBSupply(t) == TotalPoolUnits(t)"
+MintAuthorityBounded = "forall t: Minted(t) <= MaxMintCap(t)"
+BurnNotExceedingSupply = "forall t: Burned(t) <= OpenSupplyPrev(t)"
+SlippageEnvelopeRespected = "forall t: ExecutionSlippageBps(t) <= MaxSlippageBps(t)"
+DustThresholdBounded = "forall t: DustRemainder(t) <= MaxDustUnits(t)"
+TickDeltaContinuous = "forall t: TickDelta(t) <= MaxTickDelta(t)"
+NegativeDeltaBounded = "forall t: TickDelta(t) >= MinTickDelta(t)"
+ReserveFloorMaintained = "forall t: ReserveBalance(t) >= MinReserveFloor(t)"

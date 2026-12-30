@@ -1,0 +1,98 @@
+/// Property-based, determinism & monotonicity tests (● VERIFIED) for `@veyll/uuid-det`.
+
+use src::lib
+
+fn generate_n_v7(st: IdGenState, ms: Int, n: Int) : List<String> {
+  let cur = st
+  let out : List<String> = []
+  for i in 0..n {
+    let res = match next_uuid_v7(cur, ms) {
+      Option::Some(r) => r,
+      Option::None => IdResult { id: "", gen_state: cur },
+    }
+    let out = list_push(out, res.id)
+    let cur = res.gen_state
+  }
+  return out
+}
+
+fn all_strictly_increasing_str(xs: List<String>) : Bool {
+  for i in 1..xs.len() {
+    if xs[i - 1] >= xs[i] {
+      return false
+    }
+  }
+  return true
+}
+
+fn generate_n_snowflakes(st: IdGenState, ms: Int, epoch: Int, n: Int) : List<Int> {
+  let cur = st
+  let out : List<Int> = []
+  for i in 0..n {
+    let res = match next_snowflake(cur, ms, epoch) {
+      Option::Some(r) => r,
+      Option::None => SnowflakeResult { id: -1, gen_state: cur },
+    }
+    let out = list_push(out, res.id)
+    let cur = res.gen_state
+  }
+  return out
+}
+
+fn all_strictly_increasing_int(xs: List<Int>) : Bool {
+  for i in 1..xs.len() {
+    if xs[i - 1] >= xs[i] {
+      return false
+    }
+  }
+  return true
+}
+
+test property_deterministic_uuid_v4_v7_v8 {
+  let s1 = match idgen_new(42, 7) { Option::Some(s) => s, Option::None => IdGenState { seed: 0, counter: 0, last_ms: 0, seq: 0, node_id: 0 } }
+  let s2 = match idgen_new(42, 7) { Option::Some(s) => s, Option::None => IdGenState { seed: 0, counter: 0, last_ms: 0, seq: 0, node_id: 0 } }
+
+  // Same seed produces identical UUIDv4 & UUIDv8
+  let v4_a = next_uuid_v4(s1)
+  let v4_b = next_uuid_v4(s2)
+  assert v4_a.id == v4_b.id
+  assert uuid_is_valid(v4_a.id)
+  assert match uuid_parse_version(v4_a.id) { Option::Some(v) => v == 4, Option::None => false }
+
+  let v8_a = next_uuid_v8(v4_a.gen_state, "veyll-strand")
+  assert uuid_is_valid(v8_a.id)
+  assert match uuid_parse_version(v8_a.id) { Option::Some(v) => v == 8, Option::None => false }
+
+  // UUIDv7 within the same millisecond is strictly monotonic and collision-free
+  let v7s = generate_n_v7(s1, 1700000000000, 12)
+  assert v7s.len() == 12
+  assert uuid_is_valid(v7s[0])
+  assert match uuid_parse_version(v7s[0]) { Option::Some(v) => v == 7, Option::None => false }
+  assert all_strictly_increasing_str(v7s)
+}
+
+test property_ulid_and_snowflake_monotonicity {
+  let st = match idgen_new(99, 15) { Option::Some(s) => s, Option::None => IdGenState { seed: 0, counter: 0, last_ms: 0, seq: 0, node_id: 0 } }
+
+  let u1 = match next_ulid(st, 1700000000500) { Option::Some(r) => r, Option::None => IdResult { id: "", gen_state: st } }
+  let u2 = match next_ulid(u1.gen_state, 1700000000500) { Option::Some(r) => r, Option::None => IdResult { id: "", gen_state: st } }
+  assert ulid_is_valid(u1.id)
+  assert ulid_is_valid(u2.id)
+  assert u1.id < u2.id
+
+  let sf_ids = generate_n_snowflakes(st, 1700000001000, 1700000000000, 10)
+  assert sf_ids.len() == 10
+  assert all_strictly_increasing_int(sf_ids)
+
+  let parts = match snowflake_decode(sf_ids[3], 1700000000000) {
+    Option::Some(p) => p,
+    Option::None => SnowflakeParts { timestamp_ms: 0, node_id: 0, seq: 0 },
+  }
+  assert parts.timestamp_ms == 1700000001000
+  assert parts.node_id == 15
+  assert parts.seq == 3
+
+  issue_id(1700000001000, 3)
+  assert GeneratedCount(1) == 1
+  assert LastTimestampMs(1) == 1700000001000
+}

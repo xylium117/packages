@@ -1,0 +1,23 @@
+/// Runnable example for `@veyll/card-issuer`.
+
+use src::lib
+
+fn main() : Int {
+  let e0 = issuer_new(86400)
+  let e1 = match issue_card(e0, 1, 100000, 50000, [7995]) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  let e2 = match authorize_tx(e1, 1001, 1, 50, 5411, 20000, 100) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  let e3 = match capture_tx(e2, 1001, 18000) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  let e4 = run_settlement_batch(e3, 1, 150)
+  assert len(e4.settlements) == 1
+  assert e4.cards[0].account_balance == 82000
+  return 0
+}

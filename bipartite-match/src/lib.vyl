@@ -1,0 +1,634 @@
+/// `@veyll/bipartite-match` — Bipartite Matching, Assignment, Stable Marriage & Matroid Intersection.
+
+use std::collections
+use std::math
+
+state MatchCardinality(t) : Int = 0
+state StablePairsCount(t) : Int = 0
+
+constraint ValidMatchCardinality {
+  forall t: MatchCardinality(t) >= 0
+}
+
+constraint ValidStableCount {
+  forall t: StablePairsCount(t) >= 0
+}
+
+branch record_matching_step(delta_card: Int) {
+  commit ~> MatchCardinality(t + 1) = MatchCardinality(t) + delta_card
+  revert ~> MatchCardinality(t + 1) = MatchCardinality(t)
+}
+
+branch record_stable_step(delta_pairs: Int) {
+  commit ~> StablePairsCount(t + 1) = StablePairsCount(t) + delta_pairs
+  revert ~> StablePairsCount(t + 1) = StablePairsCount(t)
+}
+
+pub struct BipartiteGraph {
+  n_left: Int,
+  n_right: Int,
+  adj: List<List<Int>>,
+}
+
+pub struct MatchingResult {
+  cardinality: Int,
+  match_left: List<Int>,
+  match_right: List<Int>,
+}
+
+pub struct AssignmentResult {
+  total_cost: Float,
+  row_to_col: List<Int>,
+  col_to_row: List<Int>,
+}
+
+pub struct StableMatchingResult {
+  proposer_partner: List<Int>,
+  receiver_partner: List<Int>,
+  proposals_made: Int,
+}
+
+pub struct MatroidEdge {
+  id: Int,
+  left_part: Int,
+  right_part: Int,
+  weight: Float,
+}
+
+pub struct MatroidIntersectionResult {
+  selected_ids: List<Int>,
+  total_weight: Float,
+  cardinality: Int,
+}
+
+fn repeat_int(n: Int, val: Int) : List<Int> {
+  let out = []
+  for _i in 0..n {
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+fn repeat_float(n: Int, val: Float) : List<Float> {
+  let out = []
+  for _i in 0..n {
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+fn repeat_bool(n: Int, val: Bool) : List<Bool> {
+  let out = []
+  for _i in 0..n {
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+pub fn new_bipartite_graph(n_left: Int, n_right: Int) : BipartiteGraph {
+  let adj = []
+  for _i in 0..n_left {
+    let adj = list_push(adj, [])
+  }
+  return BipartiteGraph {
+    n_left: n_left,
+    n_right: n_right,
+    adj: adj,
+  }
+}
+
+pub fn add_bipartite_edge(g: BipartiteGraph, u: Int, v: Int) : BipartiteGraph {
+  let next_adj = g.adj
+  if u >= 0 {
+    if u < g.n_left {
+      if v >= 0 {
+        if v < g.n_right {
+          let row = list_push(next_adj[u], v)
+          let next_adj = list_set(next_adj, u, row)
+        }
+      }
+    }
+  }
+  return BipartiteGraph {
+    n_left: g.n_left,
+    n_right: g.n_right,
+    adj: next_adj,
+  }
+}
+
+fn hk_bfs(
+g: BipartiteGraph,
+match_left: List<Int>,
+match_right: List<Int>,
+dist: List<Int>,
+) : (Bool, List<Int>) {
+  let inf = 1000000000
+  let next_dist = dist
+  let queue = []
+  for u in 0..g.n_left {
+    if match_left[u] == -1 {
+      let next_dist = list_set(next_dist, u, 0)
+      let queue = list_push(queue, u)
+    } else {
+      let next_dist = list_set(next_dist, u, inf)
+    }
+  }
+  let found_augmenting = false
+  let head = 0
+  while head < queue.len() {
+    let u = queue[head]
+    let head = head + 1
+    let neighbors = g.adj[u]
+    for idx in 0..neighbors.len() {
+      let v = neighbors[idx]
+      let paired_u = match_right[v]
+      if paired_u == -1 {
+        let found_augmenting = true
+      } else {
+        if next_dist[paired_u] == inf {
+          let next_dist = list_set(next_dist, paired_u, next_dist[u] + 1)
+          let queue = list_push(queue, paired_u)
+        }
+      }
+    }
+  }
+  return (found_augmenting, next_dist)
+}
+
+fn hk_dfs(
+g: BipartiteGraph,
+u: Int,
+match_left: List<Int>,
+match_right: List<Int>,
+dist: List<Int>,
+) : (Bool, List<Int>, List<Int>, List<Int>) {
+  let inf = 1000000000
+  let ml = match_left
+  let mr = match_right
+  let d = dist
+  let neighbors = g.adj[u]
+  let idx = 0
+  while idx < neighbors.len() {
+    let v = neighbors[idx]
+    let paired_u = mr[v]
+    if paired_u == -1 {
+      let mr = list_set(mr, v, u)
+      let ml = list_set(ml, u, v)
+      return (true, ml, mr, d)
+    } else {
+      if d[paired_u] == d[u] + 1 {
+        let res = hk_dfs(g, paired_u, ml, mr, d)
+        let ok = res[0]
+        let ml = res[1]
+        let mr = res[2]
+        let d = res[3]
+        if ok {
+          let mr = list_set(mr, v, u)
+          let ml = list_set(ml, u, v)
+          return (true, ml, mr, d)
+        }
+      }
+    }
+    let idx = idx + 1
+  }
+  let d = list_set(d, u, inf)
+  return (false, ml, mr, d)
+}
+
+/// Hopcroft-Karp maximum cardinality bipartite matching in O(E sqrt(V)).
+pub fn hopcroft_karp(g: BipartiteGraph) : MatchingResult {
+  let match_left = repeat_int(g.n_left, -1)
+  let dist = repeat_int(g.n_left, 0)
+  let match_right = repeat_int(g.n_right, -1)
+  let card = 0
+  let keep_going = true
+  while keep_going {
+    let bfs_res = hk_bfs(g, match_left, match_right, dist)
+    let has_path = bfs_res[0]
+    let dist = bfs_res[1]
+    if !has_path {
+      let keep_going = false
+    } else {
+      for u in 0..g.n_left {
+        if match_left[u] == -1 {
+          let dfs_res = hk_dfs(g, u, match_left, match_right, dist)
+          let augmented = dfs_res[0]
+          let match_left = dfs_res[1]
+          let match_right = dfs_res[2]
+          let dist = dfs_res[3]
+          if augmented {
+            let card = card + 1
+          }
+        }
+      }
+    }
+  }
+  return MatchingResult {
+    cardinality: card,
+    match_left: match_left,
+    match_right: match_right,
+  }
+}
+
+/// Hungarian O(n^3) minimum-cost linear sum assignment.
+pub fn hungarian_min_cost(cost: List<List<Float>>) : AssignmentResult {
+  let n_rows = cost.len()
+  if n_rows == 0 {
+    return AssignmentResult {
+      total_cost: 0.0,
+      row_to_col: [],
+      col_to_row: [],
+    }
+  }
+  let n_cols = cost[0].len()
+  let transpose_needed = n_rows > n_cols
+  let r_cnt = if transpose_needed { n_cols } else { n_rows }
+  let c_cnt = if transpose_needed { n_rows } else { n_cols }
+
+  let mat = []
+  for i in 0..r_cnt {
+    let row = []
+    for j in 0..c_cnt {
+      if transpose_needed {
+        let row = list_push(row, cost[j][i])
+      } else {
+        let row = list_push(row, cost[i][j])
+      }
+    }
+    let mat = list_push(mat, row)
+  }
+
+  let u_pot = repeat_float(r_cnt + 1, 0.0)
+  let v_pot = repeat_float(c_cnt + 1, 0.0)
+  let p_match = repeat_int(c_cnt + 1, 0)
+  let way = repeat_int(c_cnt + 1, 0)
+
+  let inf = 1000000000000000000000000000000.0
+  for i in 1..(r_cnt + 1) {
+    let p_match = list_set(p_match, 0, i)
+    let j0 = 0
+    let minv = repeat_float(c_cnt + 1, inf)
+    let used = repeat_bool(c_cnt + 1, false)
+    let loop_active = true
+    while loop_active {
+      let used = list_set(used, j0, true)
+      let i0 = p_match[j0]
+      let delta = inf
+      let j1 = 0
+      for j in 1..(c_cnt + 1) {
+        if !used[j] {
+          let cur = mat[i0 - 1][j - 1] - u_pot[i0] - v_pot[j]
+          if cur < minv[j] {
+            let minv = list_set(minv, j, cur)
+            let way = list_set(way, j, j0)
+          }
+          if minv[j] < delta {
+            let delta = minv[j]
+            let j1 = j
+          }
+        }
+      }
+      for j in 0..(c_cnt + 1) {
+        if used[j] {
+          let pm = p_match[j]
+          let u_pot = list_set(u_pot, pm, u_pot[pm] + delta)
+          let v_pot = list_set(v_pot, j, v_pot[j] - delta)
+        } else {
+          let minv = list_set(minv, j, minv[j] - delta)
+        }
+      }
+      let j0 = j1
+      if p_match[j0] == 0 {
+        let loop_active = false
+      }
+    }
+    let aug_active = true
+    while aug_active {
+      let j1 = way[j0]
+      let p_match = list_set(p_match, j0, p_match[j1])
+      let j0 = j1
+      if j0 == 0 {
+        let aug_active = false
+      }
+    }
+  }
+
+  let row_to_col = repeat_int(n_rows, -1)
+  let col_to_row = repeat_int(n_cols, -1)
+  let total = 0.0
+  for j in 1..(c_cnt + 1) {
+    if p_match[j] > 0 {
+      let r = p_match[j] - 1
+      let c = j - 1
+      if transpose_needed {
+        let row_to_col = list_set(row_to_col, c, r)
+        let col_to_row = list_set(col_to_row, r, c)
+        let total = total + cost[c][r]
+      } else {
+        let row_to_col = list_set(row_to_col, r, c)
+        let col_to_row = list_set(col_to_row, c, r)
+        let total = total + cost[r][c]
+      }
+    }
+  }
+  return AssignmentResult {
+    total_cost: total,
+    row_to_col: row_to_col,
+    col_to_row: col_to_row,
+  }
+}
+
+/// Hungarian maximum-weight linear sum assignment via cost negation.
+pub fn hungarian_max_weight(weights: List<List<Float>>) : AssignmentResult {
+  let n_rows = weights.len()
+  if n_rows == 0 {
+    return hungarian_min_cost(weights)
+  }
+  let n_cols = weights[0].len()
+  let max_w = weights[0][0]
+  for i in 0..n_rows {
+    for j in 0..n_cols {
+      if weights[i][j] > max_w {
+        let max_w = weights[i][j]
+      }
+    }
+  }
+  let negated = []
+  for i in 0..n_rows {
+    let row = []
+    for j in 0..n_cols {
+      let row = list_push(row, max_w - weights[i][j])
+    }
+    let negated = list_push(negated, row)
+  }
+  let res = hungarian_min_cost(negated)
+  let actual_total = 0.0
+  for r in 0..n_rows {
+    let c = res.row_to_col[r]
+    if c >= 0 {
+      let actual_total = actual_total + weights[r][c]
+    }
+  }
+  return AssignmentResult {
+    total_cost: actual_total,
+    row_to_col: res.row_to_col,
+    col_to_row: res.col_to_row,
+  }
+}
+
+/// Gale-Shapley proposer-optimal stable matching.
+pub fn gale_shapley(
+proposer_prefs: List<List<Int>>,
+receiver_prefs: List<List<Int>>,
+) : StableMatchingResult {
+  let n = proposer_prefs.len()
+  let rank = []
+  for r in 0..n {
+    let r_rank = repeat_int(n, 0)
+    for pos in 0..n {
+      let p = receiver_prefs[r][pos]
+      let r_rank = list_set(r_rank, p, pos)
+    }
+    let rank = list_push(rank, r_rank)
+  }
+
+  let proposer_partner = repeat_int(n, -1)
+  let receiver_partner = repeat_int(n, -1)
+  let next_idx = repeat_int(n, 0)
+  let free_queue = []
+  for i in 0..n {
+    let free_queue = list_push(free_queue, i)
+  }
+
+  let proposals = 0
+  let q_head = 0
+  while q_head < free_queue.len() {
+    let p = free_queue[q_head]
+    let q_head = q_head + 1
+    if proposer_partner[p] == -1 {
+      if next_idx[p] < n {
+        let r = proposer_prefs[p][next_idx[p]]
+        let next_idx = list_set(next_idx, p, next_idx[p] + 1)
+        let proposals = proposals + 1
+        let cur_p = receiver_partner[r]
+        if cur_p == -1 {
+          let receiver_partner = list_set(receiver_partner, r, p)
+          let proposer_partner = list_set(proposer_partner, p, r)
+        } else {
+          if rank[r][p] < rank[r][cur_p] {
+            let proposer_partner = list_set(proposer_partner, cur_p, -1)
+            let receiver_partner = list_set(receiver_partner, r, p)
+            let proposer_partner = list_set(proposer_partner, p, r)
+            let free_queue = list_push(free_queue, cur_p)
+          } else {
+            let free_queue = list_push(free_queue, p)
+          }
+        }
+      }
+    }
+  }
+
+  return StableMatchingResult {
+    proposer_partner: proposer_partner,
+    receiver_partner: receiver_partner,
+    proposals_made: proposals,
+  }
+}
+
+/// Verifies that a matching has no blocking pairs.
+pub fn is_stable_matching(
+proposer_prefs: List<List<Int>>,
+receiver_prefs: List<List<Int>>,
+res: StableMatchingResult,
+) : Bool {
+  let n = proposer_prefs.len()
+  let p_rank = []
+  let r_rank = []
+  for i in 0..n {
+    let pr = repeat_int(n, 0)
+    let rr = repeat_int(n, 0)
+    for pos in 0..n {
+      let pr = list_set(pr, proposer_prefs[i][pos], pos)
+      let rr = list_set(rr, receiver_prefs[i][pos], pos)
+    }
+    let p_rank = list_push(p_rank, pr)
+    let r_rank = list_push(r_rank, rr)
+  }
+  for p in 0..n {
+    let assigned_r = res.proposer_partner[p]
+    if assigned_r < 0 {
+      return false
+    }
+    for r in 0..n {
+      let assigned_p = res.receiver_partner[r]
+      if assigned_p < 0 {
+        return false
+      }
+      if p_rank[p][r] < p_rank[p][assigned_r] {
+        if r_rank[r][p] < r_rank[r][assigned_p] {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+/// Weighted matroid intersection on two partition matroids M1 and M2
+/// using Bellman-Ford shortest augmenting path on the exchange graph.
+pub fn weighted_partition_matroid_intersection(
+edges: List<MatroidEdge>,
+left_cap: List<Int>,
+right_cap: List<Int>,
+) : MatroidIntersectionResult {
+  let m = edges.len()
+  let n_left = left_cap.len()
+  let n_right = right_cap.len()
+  let in_set = repeat_bool(m, false)
+
+  let inf = 1000000000000000000000000000000.0
+  let eps = 0.0000000000010
+  let keep_augmenting = true
+
+  while keep_augmenting {
+    let left_used = repeat_int(n_left, 0)
+    let right_used = repeat_int(n_right, 0)
+    for i in 0..m {
+      if in_set[i] {
+        let lp = edges[i].left_part
+        let rp = edges[i].right_part
+        let left_used = list_set(left_used, lp, left_used[lp] + 1)
+        let right_used = list_set(right_used, rp, right_used[rp] + 1)
+      }
+    }
+
+    let src = m
+    let snk = m + 1
+    let n_nodes = m + 2
+    let dist = repeat_float(n_nodes, inf)
+    let hop_cnt = repeat_int(n_nodes, 1000000)
+    let parent = repeat_int(n_nodes, -1)
+    let dist = list_set(dist, src, 0.0)
+    let hop_cnt = list_set(hop_cnt, src, 0)
+
+    let eu = []
+    let ev = []
+    let ew = []
+
+    for i in 0..m {
+      if !in_set[i] {
+        let lp = edges[i].left_part
+        let rp = edges[i].right_part
+        if left_used[lp] < left_cap[lp] {
+          let eu = list_push(eu, src)
+          let ev = list_push(ev, i)
+          let ew = list_push(ew, 0.0 - edges[i].weight)
+        }
+        if right_used[rp] < right_cap[rp] {
+          let eu = list_push(eu, i)
+          let ev = list_push(ev, snk)
+          let ew = list_push(ew, 0.0)
+        }
+      }
+    }
+
+    for y in 0..m {
+      if in_set[y] {
+        for x in 0..m {
+          if !in_set[x] {
+            let y_lp = edges[y].left_part
+            let x_lp = edges[x].left_part
+            let can_m1 = if y_lp == x_lp {
+              left_used[x_lp] <= left_cap[x_lp]
+            } else {
+              left_used[x_lp] < left_cap[x_lp]
+            }
+            if can_m1 {
+              let eu = list_push(eu, y)
+              let ev = list_push(ev, x)
+              let ew = list_push(ew, 0.0 - edges[x].weight)
+            }
+
+            let y_rp = edges[y].right_part
+            let x_rp = edges[x].right_part
+            let can_m2 = if y_rp == x_rp {
+              right_used[x_rp] <= right_cap[x_rp]
+            } else {
+              right_used[x_rp] < right_cap[x_rp]
+            }
+            if can_m2 {
+              let eu = list_push(eu, x)
+              let ev = list_push(ev, y)
+              let ew = list_push(ew, edges[y].weight)
+            }
+          }
+        }
+      }
+    }
+
+    let n_arcs = eu.len()
+    let bf_iter = 0
+    let bf_active = true
+    while bf_iter < n_nodes && bf_active {
+      let changed = false
+      for a in 0..n_arcs {
+        let u = eu[a]
+        let v = ev[a]
+        let w = ew[a]
+        if dist[u] < inf * 0.5 {
+          let cand = dist[u] + w
+          let cand_hops = hop_cnt[u] + 1
+          if cand < dist[v] - eps {
+            let dist = list_set(dist, v, cand)
+            let hop_cnt = list_set(hop_cnt, v, cand_hops)
+            let parent = list_set(parent, v, u)
+            let changed = true
+          } else {
+            if abs(cand - dist[v]) <= eps {
+              if cand_hops < hop_cnt[v] {
+                let dist = list_set(dist, v, cand)
+                let hop_cnt = list_set(hop_cnt, v, cand_hops)
+                let parent = list_set(parent, v, u)
+                let changed = true
+              }
+            }
+          }
+        }
+      }
+      if !changed {
+        let bf_active = false
+      }
+      let bf_iter = bf_iter + 1
+    }
+
+    if parent[snk] == -1 {
+      let keep_augmenting = false
+    } else {
+      if dist[snk] >= 0.0 - eps {
+        let keep_augmenting = false
+      } else {
+        let cur = parent[snk]
+        while cur != src {
+          if cur < m {
+            let in_set = list_set(in_set, cur, !in_set[cur])
+          }
+          let cur = parent[cur]
+        }
+      }
+    }
+  }
+
+  let selected = []
+  let total_w = 0.0
+  for i in 0..m {
+    if in_set[i] {
+      let selected = list_push(selected, edges[i].id)
+      let total_w = total_w + edges[i].weight
+    }
+  }
+  return MatroidIntersectionResult {
+    selected_ids: selected,
+    total_weight: total_w,
+    cardinality: selected.len(),
+  }
+}

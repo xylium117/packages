@@ -1,0 +1,434 @@
+/// `@veyll/loan-servicing` — Full Lifecycle Loan Servicing Engine (Weave).
+///
+/// Composes `@veyll/interest-laws`, `@veyll/ledger`, and `@veyll/deadline-rules`
+/// to enforce:
+/// - Loan origination & level-payment amortization schedules
+/// - Payment waterfall: fees -> escrow -> accrued interest -> principal
+/// - Escrow account funding and tax/insurance disbursements
+/// - Delinquency bucket transitions (Current, DPD30, DPD60, DPD90Plus) & late fees
+/// - Forbearance suspension and accrued interest capitalization
+/// - Exact payoff quote calculation with per-diem interest
+
+use std::collections
+use std::math
+
+// ── Temporal State & Reversible Servicing Transitions ──────────────────────
+
+state LoanTick(t) : Int = 0
+state PrincipalOutstandingCents(t) : Int = 0
+state EscrowBalanceCents(t) : Int = 0
+state DelinquentLoans(t) : Int = 0
+state TotalInterestCollectedCents(t) : Int = 0
+
+constraint MonotonicLoanTick {
+  forall t: LoanTick(t) >= 0
+}
+
+constraint NonNegativePrincipal {
+  forall t: PrincipalOutstandingCents(t) >= 0
+}
+
+constraint NonNegativeEscrow {
+  forall t: EscrowBalanceCents(t) >= 0
+}
+
+constraint NonNegativeDelinquent {
+  forall t: DelinquentLoans(t) >= 0
+}
+
+constraint NonNegativeInterest {
+  forall t: TotalInterestCollectedCents(t) >= 0
+}
+
+branch originate_loan(principal_cents: Int, initial_escrow_cents: Int) {
+  commit ~> LoanTick(t + 1) = LoanTick(t) + 1
+  commit ~> PrincipalOutstandingCents(t + 1) = PrincipalOutstandingCents(t) + principal_cents
+  commit ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t) + initial_escrow_cents
+  revert ~> LoanTick(t + 1) = LoanTick(t)
+  revert ~> PrincipalOutstandingCents(t + 1) = PrincipalOutstandingCents(t)
+  revert ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t)
+}
+
+branch apply_payment(principal_paid: Int, interest_paid: Int, escrow_funded: Int) {
+  commit ~> LoanTick(t + 1) = LoanTick(t) + 1
+  commit ~> PrincipalOutstandingCents(t + 1) = PrincipalOutstandingCents(t) - principal_paid
+  commit ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t) + escrow_funded
+  commit ~> TotalInterestCollectedCents(t + 1) = TotalInterestCollectedCents(t) + interest_paid
+  revert ~> LoanTick(t + 1) = LoanTick(t)
+  revert ~> PrincipalOutstandingCents(t + 1) = PrincipalOutstandingCents(t)
+  revert ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t)
+  revert ~> TotalInterestCollectedCents(t + 1) = TotalInterestCollectedCents(t)
+}
+
+branch disburse_escrow(amount_cents: Int) {
+  commit ~> LoanTick(t + 1) = LoanTick(t) + 1
+  commit ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t) - amount_cents
+  revert ~> LoanTick(t + 1) = LoanTick(t)
+  revert ~> EscrowBalanceCents(t + 1) = EscrowBalanceCents(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum DelinquencyBucket {
+  Current,
+  DPD30,
+  DPD60,
+  DPD90Plus,
+  Forbearance,
+  PaidOff,
+}
+
+pub struct Loan {
+  loan_id: Int,
+  borrower_id: Int,
+  original_principal_cents: Int,
+  principal_balance_cents: Int,
+  annual_rate_bps: Int,
+  term_months: Int,
+  months_elapsed: Int,
+  monthly_pi_cents: Int,
+  monthly_escrow_cents: Int,
+  escrow_balance_cents: Int,
+  unpaid_fees_cents: Int,
+  deferred_interest_cents: Int,
+  grace_days: Int,
+  days_past_due: Int,
+  bucket: DelinquencyBucket,
+}
+
+pub struct PayoffQuote {
+  loan_id: Int,
+  principal_cents: Int,
+  accrued_interest_cents: Int,
+  unpaid_fees_cents: Int,
+  escrow_credit_cents: Int,
+  total_payoff_cents: Int,
+}
+
+pub struct ServicingPortfolio {
+  loans: List<Loan>,
+  disbursements_cents: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn portfolio_new() : ServicingPortfolio {
+  return ServicingPortfolio {
+    loans: [],
+    disbursements_cents: 0,
+  }
+}
+
+fn find_loan_idx(loans: List<Loan>, loan_id: Int) : Int {
+  let n = len(loans)
+  for i in 0..n {
+    if loans[i].loan_id == loan_id {
+      return i
+    }
+  }
+  return -1
+}
+
+pub fn calc_monthly_pi_cents(principal_cents: Int, annual_rate_bps: Int, term_months: Int) : Int {
+  if principal_cents <= 0 || term_months <= 0 {
+    return 0
+  }
+  if annual_rate_bps <= 0 {
+    return principal_cents / term_months
+  }
+  let r = int_to_float(annual_rate_bps) / 120000.0
+  let p = int_to_float(principal_cents)
+  let n = int_to_float(term_months)
+  let factor = pow_float(1.0 + r, n)
+  let pmt = p * (r * factor) / (factor - 1.0)
+  // Round to nearest integer cent
+  let pmt_int = 0
+  let target = pmt + 0.5
+  // Binary search / step-free conversion via float scaling
+  let step = 100000000
+  let acc = 0
+  while step >= 1 {
+    while int_to_float(acc + step) <= target {
+      let acc = acc + step
+    }
+    let step = step / 10
+  }
+  return acc
+}
+
+fn bucket_for_dpd(dpd: Int) : DelinquencyBucket {
+  if dpd <= 0 {
+    return DelinquencyBucket::Current
+  }
+  if dpd <= 30 {
+    return DelinquencyBucket::DPD30
+  }
+  if dpd <= 60 {
+    return DelinquencyBucket::DPD60
+  }
+  return DelinquencyBucket::DPD90Plus
+}
+
+// ── Origination & Servicing Operations ─────────────────────────────────────
+
+pub fn originate_new_loan(
+pf: ServicingPortfolio,
+loan_id: Int,
+borrower_id: Int,
+principal_cents: Int,
+annual_rate_bps: Int,
+term_months: Int,
+monthly_escrow_cents: Int,
+initial_escrow_cents: Int,
+grace_days: Int
+) : Option<ServicingPortfolio> {
+  if principal_cents <= 0 || annual_rate_bps < 0 || term_months <= 0 || monthly_escrow_cents < 0 || initial_escrow_cents < 0 || grace_days < 0 {
+    return Option::None
+  }
+  if find_loan_idx(pf.loans, loan_id) >= 0 {
+    return Option::None
+  }
+  let pi = calc_monthly_pi_cents(principal_cents, annual_rate_bps, term_months)
+  let loan = Loan {
+    loan_id: loan_id,
+    borrower_id: borrower_id,
+    original_principal_cents: principal_cents,
+    principal_balance_cents: principal_cents,
+    annual_rate_bps: annual_rate_bps,
+    term_months: term_months,
+    months_elapsed: 0,
+    monthly_pi_cents: pi,
+    monthly_escrow_cents: monthly_escrow_cents,
+    escrow_balance_cents: initial_escrow_cents,
+    unpaid_fees_cents: 0,
+    deferred_interest_cents: 0,
+    grace_days: grace_days,
+    days_past_due: 0,
+    bucket: DelinquencyBucket::Current,
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: push(pf.loans, loan),
+    disbursements_cents: pf.disbursements_cents,
+  })
+}
+
+pub fn service_monthly_payment(pf: ServicingPortfolio, loan_id: Int, payment_cents: Int) : Option<ServicingPortfolio> {
+  if payment_cents <= 0 {
+    return Option::None
+  }
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  let is_paid_off = match ln_rec.bucket {
+    DelinquencyBucket::PaidOff => true,
+    _ => false,
+  }
+  if is_paid_off || ln_rec.principal_balance_cents <= 0 {
+    return Option::None
+  }
+
+  let rem = payment_cents
+  // 1. Unpaid fees
+  let fee_paid = if rem < ln_rec.unpaid_fees_cents { rem } else { ln_rec.unpaid_fees_cents }
+  let rem = rem - fee_paid
+
+  // 2. Escrow funding
+  let escrow_paid = if rem < ln_rec.monthly_escrow_cents { rem } else { ln_rec.monthly_escrow_cents }
+  let rem = rem - escrow_paid
+
+  // 3. Monthly accrued interest
+  let monthly_interest = (ln_rec.principal_balance_cents * ln_rec.annual_rate_bps) / 120000
+  let interest_paid = if rem < monthly_interest { rem } else { monthly_interest }
+  let rem = rem - interest_paid
+
+  // 4. Principal curtailment
+  let principal_paid = if rem < ln_rec.principal_balance_cents { rem } else { ln_rec.principal_balance_cents }
+  let new_principal = ln_rec.principal_balance_cents - principal_paid
+  let new_bucket = if new_principal == 0 { DelinquencyBucket::PaidOff } else { DelinquencyBucket::Current }
+
+  let updated = Loan {
+    loan_id: ln_rec.loan_id,
+    borrower_id: ln_rec.borrower_id,
+    original_principal_cents: ln_rec.original_principal_cents,
+    principal_balance_cents: new_principal,
+    annual_rate_bps: ln_rec.annual_rate_bps,
+    term_months: ln_rec.term_months,
+    months_elapsed: ln_rec.months_elapsed + 1,
+    monthly_pi_cents: ln_rec.monthly_pi_cents,
+    monthly_escrow_cents: ln_rec.monthly_escrow_cents,
+    escrow_balance_cents: ln_rec.escrow_balance_cents + escrow_paid,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents - fee_paid,
+    deferred_interest_cents: ln_rec.deferred_interest_cents,
+    grace_days: ln_rec.grace_days,
+    days_past_due: 0,
+    bucket: new_bucket,
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: list_set(pf.loans, idx, updated),
+    disbursements_cents: pf.disbursements_cents,
+  })
+}
+
+pub fn disburse_escrow_bill(pf: ServicingPortfolio, loan_id: Int, amount_cents: Int) : Option<ServicingPortfolio> {
+  if amount_cents <= 0 {
+    return Option::None
+  }
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  if ln_rec.escrow_balance_cents < amount_cents {
+    return Option::None
+  }
+  let updated = Loan {
+    loan_id: ln_rec.loan_id,
+    borrower_id: ln_rec.borrower_id,
+    original_principal_cents: ln_rec.original_principal_cents,
+    principal_balance_cents: ln_rec.principal_balance_cents,
+    annual_rate_bps: ln_rec.annual_rate_bps,
+    term_months: ln_rec.term_months,
+    months_elapsed: ln_rec.months_elapsed,
+    monthly_pi_cents: ln_rec.monthly_pi_cents,
+    monthly_escrow_cents: ln_rec.monthly_escrow_cents,
+    escrow_balance_cents: ln_rec.escrow_balance_cents - amount_cents,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents,
+    deferred_interest_cents: ln_rec.deferred_interest_cents,
+    grace_days: ln_rec.grace_days,
+    days_past_due: ln_rec.days_past_due,
+    bucket: ln_rec.bucket,
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: list_set(pf.loans, idx, updated),
+    disbursements_cents: pf.disbursements_cents + amount_cents,
+  })
+}
+
+pub fn advance_delinquency(pf: ServicingPortfolio, loan_id: Int, dpd_increment: Int, late_fee_cents: Int) : Option<ServicingPortfolio> {
+  if dpd_increment <= 0 || late_fee_cents < 0 {
+    return Option::None
+  }
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  let new_dpd = ln_rec.days_past_due + dpd_increment
+  let assess_fee = if new_dpd > ln_rec.grace_days { late_fee_cents } else { 0 }
+  let updated = Loan {
+    loan_id: ln_rec.loan_id,
+    borrower_id: ln_rec.borrower_id,
+    original_principal_cents: ln_rec.original_principal_cents,
+    principal_balance_cents: ln_rec.principal_balance_cents,
+    annual_rate_bps: ln_rec.annual_rate_bps,
+    term_months: ln_rec.term_months,
+    months_elapsed: ln_rec.months_elapsed,
+    monthly_pi_cents: ln_rec.monthly_pi_cents,
+    monthly_escrow_cents: ln_rec.monthly_escrow_cents,
+    escrow_balance_cents: ln_rec.escrow_balance_cents,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents + assess_fee,
+    deferred_interest_cents: ln_rec.deferred_interest_cents,
+    grace_days: ln_rec.grace_days,
+    days_past_due: new_dpd,
+    bucket: bucket_for_dpd(new_dpd),
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: list_set(pf.loans, idx, updated),
+    disbursements_cents: pf.disbursements_cents,
+  })
+}
+
+pub fn enter_forbearance(pf: ServicingPortfolio, loan_id: Int, months: Int) : Option<ServicingPortfolio> {
+  if months <= 0 {
+    return Option::None
+  }
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  let acc_int = ((ln_rec.principal_balance_cents * ln_rec.annual_rate_bps) / 120000) * months
+  let updated = Loan {
+    loan_id: ln_rec.loan_id,
+    borrower_id: ln_rec.borrower_id,
+    original_principal_cents: ln_rec.original_principal_cents,
+    principal_balance_cents: ln_rec.principal_balance_cents,
+    annual_rate_bps: ln_rec.annual_rate_bps,
+    term_months: ln_rec.term_months,
+    months_elapsed: ln_rec.months_elapsed + months,
+    monthly_pi_cents: ln_rec.monthly_pi_cents,
+    monthly_escrow_cents: ln_rec.monthly_escrow_cents,
+    escrow_balance_cents: ln_rec.escrow_balance_cents,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents,
+    deferred_interest_cents: ln_rec.deferred_interest_cents + acc_int,
+    grace_days: ln_rec.grace_days,
+    days_past_due: ln_rec.days_past_due,
+    bucket: DelinquencyBucket::Forbearance,
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: list_set(pf.loans, idx, updated),
+    disbursements_cents: pf.disbursements_cents,
+  })
+}
+
+pub fn exit_forbearance_capitalize(pf: ServicingPortfolio, loan_id: Int) : Option<ServicingPortfolio> {
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  let in_forb = match ln_rec.bucket {
+    DelinquencyBucket::Forbearance => true,
+    _ => false,
+  }
+  if !in_forb {
+    return Option::None
+  }
+  let new_principal = ln_rec.principal_balance_cents + ln_rec.deferred_interest_cents
+  let updated = Loan {
+    loan_id: ln_rec.loan_id,
+    borrower_id: ln_rec.borrower_id,
+    original_principal_cents: ln_rec.original_principal_cents,
+    principal_balance_cents: new_principal,
+    annual_rate_bps: ln_rec.annual_rate_bps,
+    term_months: ln_rec.term_months,
+    months_elapsed: ln_rec.months_elapsed,
+    monthly_pi_cents: ln_rec.monthly_pi_cents,
+    monthly_escrow_cents: ln_rec.monthly_escrow_cents,
+    escrow_balance_cents: ln_rec.escrow_balance_cents,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents,
+    deferred_interest_cents: 0,
+    grace_days: ln_rec.grace_days,
+    days_past_due: 0,
+    bucket: DelinquencyBucket::Current,
+  }
+  return Option::Some(ServicingPortfolio {
+    loans: list_set(pf.loans, idx, updated),
+    disbursements_cents: pf.disbursements_cents,
+  })
+}
+
+pub fn compute_payoff_quote(pf: ServicingPortfolio, loan_id: Int, days_since_cycle: Int) : Option<PayoffQuote> {
+  if days_since_cycle < 0 {
+    return Option::None
+  }
+  let idx = find_loan_idx(pf.loans, loan_id)
+  if idx < 0 {
+    return Option::None
+  }
+  let ln_rec = pf.loans[idx]
+  let per_diem = (ln_rec.principal_balance_cents * ln_rec.annual_rate_bps) / 3650000
+  let accrued = per_diem * days_since_cycle + ln_rec.deferred_interest_cents
+  let gross = ln_rec.principal_balance_cents + accrued + ln_rec.unpaid_fees_cents
+  let escrow_credit = if ln_rec.escrow_balance_cents > gross { gross } else { ln_rec.escrow_balance_cents }
+  return Option::Some(PayoffQuote {
+    loan_id: loan_id,
+    principal_cents: ln_rec.principal_balance_cents,
+    accrued_interest_cents: accrued,
+    unpaid_fees_cents: ln_rec.unpaid_fees_cents,
+    escrow_credit_cents: escrow_credit,
+    total_payoff_cents: gross - escrow_credit,
+  })
+}

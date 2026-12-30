@@ -1,0 +1,52 @@
+use src::lib
+
+test pruned_over_flush_and_negative_bytes {
+  flush_batch(5, 100)
+  assert PendingCount(1) == 0
+  enqueue_item(-10)
+  assert PendingBytes(2) == 0
+}
+
+test adversarial_hard_queue_limit_triggers_hard_pause {
+  let cfg = new_coalescer_config(4, 6, 10000, 1000, 2, 3)
+  let c0 = new_coalescer(cfg)
+  let r1 = enqueue(c0, 0, 10, "0", 1)
+  let r2 = enqueue(r1[0], 1, 10, "1", 2)
+  let r3 = enqueue(r2[0], 2, 10, "2", 3)
+  let r4 = enqueue(r3[0], 3, 10, "3_rejected", 4)
+
+  assert r4[1].is_none()
+  assert r4[0].pending.len() == 3
+  let bp4 = r4[2]
+  assert match bp4 { BackpressureSignal::Open => false, BackpressureSignal::SoftThrottle => false, BackpressureSignal::HardPause => true }
+}
+
+test adversarial_empty_tick_drain_and_bad_ordering {
+  let cfg = new_coalescer_config(2, 4, 256, 10, 4, 8)
+  let c0 = new_coalescer(cfg)
+  let t1 = tick(c0, 999)
+  assert t1[1].is_none()
+  let d1 = drain(t1[0], 1000)
+  assert d1[1].is_none()
+  assert d1[0].flushed_history.len() == 0
+
+  let bad_batch_0 = FlushedBatch {
+    batch_id: 0,
+    items: [BatchItem { seq_id: 5, byte_size: 10, enqueued_tick: 1, payload: "a" }],
+    total_bytes: 10,
+    reason: FlushReason::ManualDrain,
+    flushed_tick: 2,
+    min_seq_id: 5,
+    max_seq_id: 5,
+  }
+  let bad_batch_1 = FlushedBatch {
+    batch_id: 1,
+    items: [BatchItem { seq_id: 4, byte_size: 10, enqueued_tick: 3, payload: "b" }],
+    total_bytes: 10,
+    reason: FlushReason::ManualDrain,
+    flushed_tick: 4,
+    min_seq_id: 4,
+    max_seq_id: 4,
+  }
+  assert !verify_flush_ordering([bad_batch_0, bad_batch_1])
+}

@@ -1,0 +1,64 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/outbox-laws`.
+
+use std::collections
+use std::temporal
+use src::lib
+
+branch valid_outbox_publish(batch: Int) {
+  commit ~> DbCommitted(t + 1) = DbCommitted(t) + batch
+  commit ~> OutboxStaged(t + 1) = OutboxStaged(t) + batch
+  commit ~> DeliveryAttempts(t + 1) = 1
+  commit ~> DuplicateProcessed(t + 1) = 0
+  commit ~> OutOfOrderCount(t + 1) = 0
+  commit ~> DlqLostMessages(t + 1) = 0
+  revert ~> DbCommitted(t + 1) = DbCommitted(t)
+  revert ~> OutboxStaged(t + 1) = OutboxStaged(t)
+  revert ~> DeliveryAttempts(t + 1) = DeliveryAttempts(t)
+  revert ~> DuplicateProcessed(t + 1) = DuplicateProcessed(t)
+  revert ~> OutOfOrderCount(t + 1) = OutOfOrderCount(t)
+  revert ~> DlqLostMessages(t + 1) = DlqLostMessages(t)
+}
+
+test witness_temporal_outbox_publish {
+  valid_outbox_publish(4)
+  assert DbCommitted(1) == 14
+  assert OutboxStaged(1) == 14
+  assert DuplicateProcessed(1) == 0
+}
+
+test witness_outbox_inbox_and_dlq {
+  let ev = OutboxEvent {
+    event_id: 101,
+    ordering_key: "acct-7",
+    seq_no: 1,
+    db_committed: true,
+    outbox_written: true,
+    attempts: 2,
+    max_attempts: 5,
+    routed_to_dlq: false,
+  }
+  assert outbox_atomicity_valid(ev)
+  assert at_least_once_within_bound(ev)
+  assert dlq_routing_valid(ev)
+
+  let dlq_ev = OutboxEvent {
+    event_id: 102,
+    ordering_key: "acct-7",
+    seq_no: 2,
+    db_committed: true,
+    outbox_written: true,
+    attempts: 6,
+    max_attempts: 5,
+    routed_to_dlq: true,
+  }
+  assert at_least_once_within_bound(dlq_ev)
+  assert dlq_routing_valid(dlq_ev)
+
+  let r1 = inbox_dedup_process(set_new(), 101)
+  let r2 = inbox_dedup_process(r1.next_seen, 101)
+  assert r1.should_apply
+  assert !r2.should_apply
+  assert set_len(r2.next_seen) == 1
+
+  assert ordering_key_monotonic([1, 2, 3, 4, 5])
+}

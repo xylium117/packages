@@ -1,0 +1,65 @@
+/// Adversarial tests for `@veyll/audit-trail`.
+
+use src::lib
+
+test tampered_chain_detected_and_export_blocked {
+  let a0 = audit_new()
+  let ap = match audit_append(a0, "admin", "GRANT", "vault", 0, 10, 100) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a0, 0),
+  }
+  let a1 = ap[0]
+  let tampered_entry = AuditEntry {
+    seq: a1.entries[0].seq,
+    actor: "attacker",
+    action: a1.entries[0].action,
+    resource: a1.entries[0].resource,
+    causal_parent: a1.entries[0].causal_parent,
+    ts: a1.entries[0].ts,
+    prev_hash: a1.entries[0].prev_hash,
+    entry_hash: a1.entries[0].entry_hash,
+    retention_until: a1.entries[0].retention_until,
+    purged: false,
+  }
+  let tampered = AuditTrail {
+    entries: list_set(a1.entries, 0, tampered_entry),
+    holds: a1.holds,
+    last_hash: a1.last_hash,
+    next_seq: a1.next_seq,
+    swept_count: a1.swept_count,
+  }
+  assert !audit_verify_chain(tampered)
+  let export_blocked = match audit_export_bundle(tampered, "bad-bundle") {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      AuditError::TamperedChain => true,
+      _ => false,
+    },
+  }
+  assert export_blocked
+}
+
+test invalid_causal_parent_and_duplicate_hold_rejected {
+  let a0 = audit_new()
+  let bad_causal = match audit_append(a0, "u", "OP", "res", 99, 10, 50) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      AuditError::InvalidCausalParent => true,
+      _ => false,
+    },
+  }
+  assert bad_causal
+
+  let a1 = match audit_place_hold(a0, "h1", "db/", "Audit") {
+    Result::Ok(t) => t,
+    Result::Err(_) => a0,
+  }
+  let dup_hold = match audit_place_hold(a1, "h1", "db/", "Dup") {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      AuditError::DuplicateHoldId => true,
+      _ => false,
+    },
+  }
+  assert dup_hold
+}

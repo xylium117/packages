@@ -1,0 +1,26 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/crdt-maps`.
+
+use std::json
+use src::lib
+
+test pruned_invalid_entry_and_gc_counts {
+  apply_map_mutation(-1, 0)
+  assert LiveEntries(1) == 0
+
+  run_gc_cycle(5)
+  assert TombstoneCount(2) == 0
+}
+
+test adversarial_stale_lww_and_missing_paths {
+  let m = lwwmap_put(lwwmap_new(), "k", json_str("fresh"), 50, "r2")
+  let m2 = lwwmap_remove(m, "k", 40, "r1")
+  assert match lwwmap_get(m2, "k") {
+    Option::Some(v) => match json_as_str(v) { Option::Some(s) => s == "fresh", Option::None => false },
+    Option::None => false,
+  }
+
+  // Removing non-existent nested path in AWORMap is a safe no-op
+  let am = awormap_new()
+  let am2 = awormap_remove(am, ["does", "not", "exist"], "k")
+  assert json_eq_canonical(awormap_to_json(am), awormap_to_json(am2))
+}

@@ -1,0 +1,175 @@
+/// `@veyll/backpressure-laws` — Formal Backpressure & Flow-Control Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal`.
+/// Covers:
+/// - Bounded buffer non-overflow
+/// - High/Low watermark hysteresis
+/// - Priority drop ordering
+/// - Weighted fair queuing bounds
+/// - Producer/consumer flow-credit conservation
+
+use std::temporal
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum Priority {
+  Critical,
+  High,
+  Normal,
+  Low,
+  BestEffort,
+}
+
+pub struct WatermarkConfig {
+  capacity: Int,
+  high_watermark: Int,
+  low_watermark: Int,
+}
+
+pub struct QueueWeights {
+  class_a_weight: Int,
+  class_b_weight: Int,
+  class_a_served: Int,
+  class_b_served: Int,
+}
+
+pub struct FlowState {
+  occupancy: Int,
+  capacity: Int,
+  credits_remaining: Int,
+  in_flight: Int,
+  backpressure_active: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state BufferOccupancy(t) : Int = 0
+state BufferCapacity(t) : Int = 100
+state HighWatermark(t) : Int = 80
+state LowWatermark(t) : Int = 40
+state BackpressureActive(t) : Int = 0
+state PrevBackpressureActive(t) : Int = 0
+state FlowCredits(t) : Int = 100
+state InFlightItems(t) : Int = 0
+state DroppedPriority(t) : Int = 0
+state MinQueuedPriority(t) : Int = 1
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Buffer occupancy must stay within `[0, BufferCapacity]`.
+constraint BufferNonOverflow {
+  forall t: BufferOccupancy(t) >= 0 && BufferOccupancy(t) <= BufferCapacity(t)
+}
+
+/// Watermarks must satisfy `0 <= LowWatermark < HighWatermark <= BufferCapacity`.
+constraint WatermarkOrdering {
+  forall t: LowWatermark(t) >= 0 && LowWatermark(t) < HighWatermark(t) && HighWatermark(t) <= BufferCapacity(t)
+}
+
+/// Reaching or exceeding HighWatermark must activate backpressure.
+constraint HighWatermarkTriggersBackpressure {
+  forall t: !(BufferOccupancy(t) >= HighWatermark(t) && BackpressureActive(t) == 0)
+}
+
+/// Draining to or below LowWatermark must release backpressure.
+constraint LowWatermarkReleasesBackpressure {
+  forall t: !(BufferOccupancy(t) <= LowWatermark(t) && BackpressureActive(t) == 1)
+}
+
+/// Inside the hysteresis band `(LowWatermark, HighWatermark)`, backpressure state must persist.
+constraint HysteresisBandPreserved {
+  forall t: !(BufferOccupancy(t) > LowWatermark(t) && BufferOccupancy(t) < HighWatermark(t) && BackpressureActive(t) != PrevBackpressureActive(t))
+}
+
+/// Producer flow credits plus in-flight items must never exceed buffer capacity.
+constraint FlowCreditConservation {
+  forall t: FlowCredits(t) >= 0 && FlowCredits(t) + InFlightItems(t) <= BufferCapacity(t)
+}
+
+/// Dropped item priority must never exceed the lowest priority retained in the queue.
+constraint PriorityDropOrdering {
+  forall t: !(DroppedPriority(t) > MinQueuedPriority(t))
+}
+
+// ── Pure Domain Validators & Calculators ───────────────────────────────────
+
+/// Map `Priority` to integer rank (`BestEffort=0` .. `Critical=4`).
+pub fn priority_rank(p: Priority) : Int {
+  return match p {
+    Priority::BestEffort => 0,
+    Priority::Low => 1,
+    Priority::Normal => 2,
+    Priority::High => 3,
+    Priority::Critical => 4,
+  }
+}
+
+/// Validate `WatermarkConfig` ordering and positivity.
+pub fn watermark_config_valid(cfg: WatermarkConfig) : Bool {
+  return cfg.capacity > 0 && cfg.low_watermark >= 0 && cfg.low_watermark < cfg.high_watermark && cfg.high_watermark <= cfg.capacity
+}
+
+/// Compute the next backpressure boolean state using Schmitt-trigger hysteresis.
+pub fn next_backpressure_state(occupancy: Int, prev_active: Bool, cfg: WatermarkConfig) : Bool {
+  if occupancy >= cfg.high_watermark {
+    return true
+  }
+  if occupancy <= cfg.low_watermark {
+    return false
+  }
+  return prev_active
+}
+
+/// Return `true` if dropping `dropped` while keeping `min_kept` respects priority ordering.
+pub fn priority_drop_legal(dropped: Priority, min_kept: Priority) : Bool {
+  return priority_rank(dropped) <= priority_rank(min_kept)
+}
+
+/// Return `true` if weighted fair queuing service counts are within `tolerance` of exact weight ratio.
+pub fn fair_queue_within_bound(w: QueueWeights, tolerance: Int) : Bool {
+  if w.class_a_weight <= 0 || w.class_b_weight <= 0 || tolerance < 0 {
+    return false
+  }
+  if w.class_a_served < 0 || w.class_b_served < 0 {
+    return false
+  }
+  let lhs = w.class_a_served * w.class_b_weight
+  let rhs = w.class_b_served * w.class_a_weight
+  let diff = abs(lhs - rhs)
+  let bound = tolerance * (w.class_a_weight + w.class_b_weight)
+  return diff <= bound
+}
+
+/// Validate `FlowState` non-overflow and credit conservation.
+pub fn flow_credits_valid(fs: FlowState) : Bool {
+  if fs.capacity <= 0 || fs.occupancy < 0 || fs.occupancy > fs.capacity {
+    return false
+  }
+  if fs.credits_remaining < 0 || fs.in_flight < 0 {
+    return false
+  }
+  return fs.credits_remaining + fs.in_flight <= fs.capacity
+}
+
+/// Verify an occupancy trace never drops below 0 or exceeds `capacity`.
+pub fn trace_non_overflow(occupancies: List<Int>, capacity: Int) : Bool {
+  let n = occupancies.len()
+  if n == 0 {
+    return true
+  }
+  return match window_max_int(occupancies, 0, n) {
+    Option::Some(mx) => match window_min_int(occupancies, 0, n) {
+      Option::Some(mn) => mn >= 0 && mx <= capacity,
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}
+
+/// Verify an occupancy trace changes by at most `max_step` per tick.
+pub fn trace_smooth_drain(occupancies: List<Int>, max_step: Int) : Bool {
+  if max_step < 0 {
+    return false
+  }
+  return bounded_delta(occupancies, max_step)
+}

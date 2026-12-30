@@ -1,0 +1,62 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/crdt-laws`.
+
+use std::time
+use src::lib
+
+// Adversarial branch: non-commutative join must be PRUNED by SemilatticeCommutative.
+branch adversarial_non_commutative_join(bad_val: Int) {
+  commit ~> JoinAB(t + 1) = bad_val
+  revert ~> JoinAB(t + 1) = JoinAB(t)
+}
+
+// Adversarial branch: shrinking state size must be PRUNED by InflationaryGrowth.
+branch adversarial_state_shrink(drop: Int) {
+  commit ~> PrevStateSize(t + 1) = StateSize(t)
+  commit ~> StateSize(t + 1) = StateSize(t) - drop
+  commit ~> SelfJoin(t + 1) = StateSize(t) - drop
+  revert ~> PrevStateSize(t + 1) = PrevStateSize(t)
+  revert ~> StateSize(t + 1) = StateSize(t)
+  revert ~> SelfJoin(t + 1) = SelfJoin(t)
+}
+
+// Adversarial branch: deleting a tombstone must be PRUNED by TombstoneMonotonicity.
+branch adversarial_tombstone_purge() {
+  commit ~> PrevTombstoneCount(t + 1) = TombstoneCount(t)
+  commit ~> TombstoneCount(t + 1) = TombstoneCount(t) - 1
+  revert ~> PrevTombstoneCount(t + 1) = PrevTombstoneCount(t)
+  revert ~> TombstoneCount(t + 1) = TombstoneCount(t)
+}
+
+// Adversarial branch: delta diverging from full merge must be PRUNED by DeltaMutatorEquivalence.
+branch adversarial_delta_divergence(skew: Int) {
+  commit ~> DeltaApplied(t + 1) = DeltaApplied(t) + skew
+  revert ~> DeltaApplied(t + 1) = DeltaApplied(t)
+}
+
+test pruned_adversarial_crdt_branches {
+  adversarial_non_commutative_join(999)
+  assert JoinAB(1) == 42
+  adversarial_state_shrink(3)
+  assert StateSize(2) == 10
+  adversarial_tombstone_purge()
+  assert TombstoneCount(3) == 2
+  adversarial_delta_divergence(7)
+  assert DeltaApplied(4) == 15
+}
+
+test counterexamples_invalid_deltas_and_clocks {
+  let base = gcounter_inc(gcounter_new(3), 0, 5)
+  for k in 1..21 {
+    // Negative delta is rejected by delta equivalence
+    assert !gcounter_delta_equivalent(base, 0, -k)
+    // Out-of-bounds replica is rejected
+    assert !gcounter_delta_equivalent(base, 3 + k, 1)
+  }
+
+  // Concurrent vector clocks neither dominates the other
+  let va = vclock_tick(vclock_new(), "node_a")
+  let vb = vclock_tick(vclock_new(), "node_b")
+  assert !vclock_dominates(va, vb)
+  assert !vclock_dominates(vb, va)
+  assert !vclock_happens_before(va, vb)
+}

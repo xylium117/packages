@@ -1,0 +1,28 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/btree-cow`.
+
+use src::lib
+
+test pruned_invalid_key_count_and_height_branches {
+  // Removing 1 key from 0 active keys violates NonNegativeKeys -> pruned, revert survives
+  cow_write(1, -1, 0)
+  assert ActiveKeyCount(1) == 0
+  assert TreeTx(1) == 0
+
+  // Dropping height by 1 from height 1 violates PositiveHeight -> pruned, revert survives
+  cow_write(1, 1, -1)
+  assert TreeHeight(2) == 1
+  assert NodeCount(2) == 1
+}
+
+test adversarial_missing_snapshot_and_inverted_range {
+  let s0 = btree_new(3)
+  let s1 = btree_put(s0, "alpha", 10)
+  // Non-existent snapshot tx_id
+  assert btree_get_at(s1, 99, "alpha").is_none()
+  assert !btree_invariants_hold(s1, 99)
+  // Inverted range returns empty
+  assert btree_range_at(s1, 1, "z", "a").len() == 0
+  // Deleting non-existent key is a no-op
+  let s2 = btree_delete(s1, "missing")
+  assert btree_latest_tx(s2) == 1
+}

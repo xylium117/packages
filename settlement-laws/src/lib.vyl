@@ -1,0 +1,224 @@
+/// `@veyll/settlement-laws` — Formal Clearing & Settlement Finality Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::temporal` and `std::time`.
+/// Covers:
+/// - T+0 / T+1 / T+2 DvP and PvP settlement finality windows
+/// - Fail-to-deliver (FTD) penalty accrual invariants
+/// - Corporate action quantity & cash adjustments (splits, dividends)
+/// - Cutoff calendar enforcement
+/// - Irrevocable finality monotonicity & Lamport causal ordering
+
+use std::temporal
+use std::time
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum SettlementCycleKind {
+  T0,
+  T1,
+  T2,
+}
+
+pub enum SettlementStatus {
+  Pending,
+  Matched,
+  Settled,
+  Failed,
+  Cancelled,
+}
+
+pub enum CorpActionKind {
+  CashDividend,
+  StockSplit,
+  ReverseSplit,
+  SpinOff,
+}
+
+pub struct SettlementInstruction {
+  trade_tick: Int,
+  settle_tick: Int,
+  cycle: SettlementCycleKind,
+  cash_units: Int,
+  asset_units: Int,
+  status: SettlementStatus,
+  cutoff_tick: Int,
+  submit_tick: Int,
+}
+
+pub struct FtdRecord {
+  notional_cents: Int,
+  fail_days: Int,
+  daily_penalty_bps: Int,
+  accrued_penalty_cents: Int,
+}
+
+pub struct CorpActionEvent {
+  kind: CorpActionKind,
+  ex_date_tick: Int,
+  record_date_tick: Int,
+  ratio_num: Int,
+  ratio_den: Int,
+  cash_per_share_cents: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state TradeTick(t) : Int = 10
+state SettlementTick(t) : Int = 11
+state SettlementCycle(t) : Int = 1
+state CashDelivered(t) : Int = 1000
+state AssetDelivered(t) : Int = 1000
+state DvPMatched(t) : Int = 1
+state Finalized(t) : Int = 0
+state FtdPenaltyAccrued(t) : Int = 0
+state FailDays(t) : Int = 0
+state CorpActionAdj(t) : Int = 0
+state CutoffTick(t) : Int = 100
+state SubmissionTick(t) : Int = 90
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Settlement tick cannot precede trade execution tick.
+constraint SettlementAfterTrade {
+  forall t: SettlementTick(t) >= TradeTick(t)
+}
+
+/// Standard settlement cycles are bounded to T+0, T+1, or T+2.
+constraint SettlementCycleBounded {
+  forall t: SettlementCycle(t) >= 0 && SettlementCycle(t) <= 2
+}
+
+/// Matched DvP settlement requires atomic parity between cash and asset legs.
+constraint DvPAtomicParity {
+  forall t: DvPMatched(t) == 0 || CashDelivered(t) == AssetDelivered(t)
+}
+
+/// Finality state flag is binary (0 = unfinalized, 1 = irrevocable).
+constraint FinalityIrrevocable {
+  forall t: Finalized(t) == 0 || Finalized(t) == 1
+}
+
+/// Fail-to-deliver penalty and fail day counts must remain non-negative.
+constraint FtdPenaltyNonNegative {
+  forall t: FtdPenaltyAccrued(t) >= 0 && FailDays(t) >= 0
+}
+
+/// Settlement instruction submission must occur on or before the cutoff tick.
+constraint CutoffWindowRespected {
+  forall t: SubmissionTick(t) <= CutoffTick(t)
+}
+
+/// Delivered cash and asset quantities must be non-negative.
+constraint NonNegativeDelivered {
+  forall t: CashDelivered(t) >= 0 && AssetDelivered(t) >= 0
+}
+
+/// Corporate action adjustments remain within bounded sanity limits.
+constraint CorpActionBounded {
+  forall t: CorpActionAdj(t) >= -1000000
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Map `SettlementCycleKind` to integer days (0, 1, or 2).
+pub fn cycle_days(c: SettlementCycleKind) : Int {
+  return match c {
+    SettlementCycleKind::T0 => 0,
+    SettlementCycleKind::T1 => 1,
+    SettlementCycleKind::T2 => 2,
+  }
+}
+
+/// Construct the valid `[trade_tick, trade_tick + cycle + 1)` settlement `TimeRange`.
+pub fn settlement_window(trade_tick: Int, cycle: SettlementCycleKind) : TimeRange {
+  let d = cycle_days(cycle)
+  return time_range_new(trade_tick, trade_tick + d + 1)
+}
+
+/// Validate a DvP settlement instruction against cycle window, cutoff, and leg positivity.
+pub fn dvp_instruction_valid(inst: SettlementInstruction) : Bool {
+  if inst.cash_units <= 0 || inst.asset_units <= 0 {
+    return false
+  }
+  if inst.submit_tick > inst.cutoff_tick {
+    return false
+  }
+  let win = settlement_window(inst.trade_tick, inst.cycle)
+  return time_range_contains(win, inst.settle_tick)
+}
+
+/// Verify PvP (Payment-versus-Payment) atomicity: both legs settle together or neither does.
+pub fn pvp_legs_atomic(leg_a_settled: Bool, leg_b_settled: Bool) : Bool {
+  return leg_a_settled == leg_b_settled
+}
+
+/// Verify irrevocable finality over a trace of binary finality flags (0 -> 1, never 1 -> 0).
+pub fn finality_irrevocable_trace(flags: List<Int>) : Bool {
+  let n = flags.len()
+  for i in 0..n {
+    if flags[i] != 0 && flags[i] != 1 {
+      return false
+    }
+  }
+  return monotonic_inc(flags)
+}
+
+/// Compute expected fail-to-deliver penalty in cents: `notional * fail_days * daily_bps / 10000`.
+pub fn ftd_penalty_expected(notional_cents: Int, fail_days: Int, daily_bps: Int) : Int {
+  if notional_cents <= 0 || fail_days <= 0 || daily_bps <= 0 {
+    return 0
+  }
+  return (notional_cents * fail_days * daily_bps) / 10000
+}
+
+/// Validate an FTD penalty record.
+pub fn ftd_penalty_valid(rec: FtdRecord) : Bool {
+  if rec.notional_cents < 0 || rec.fail_days < 0 || rec.daily_penalty_bps < 0 {
+    return false
+  }
+  let expected = ftd_penalty_expected(rec.notional_cents, rec.fail_days, rec.daily_penalty_bps)
+  return rec.accrued_penalty_cents == expected
+}
+
+/// Compute adjusted share quantity for a corporate action event.
+pub fn corp_action_adjusted_qty(qty: Int, ev: CorpActionEvent) : Int {
+  if qty < 0 || ev.ratio_den <= 0 || ev.ratio_num <= 0 {
+    return 0
+  }
+  return match ev.kind {
+    CorpActionKind::CashDividend => qty,
+    CorpActionKind::StockSplit => (qty * ev.ratio_num) / ev.ratio_den,
+    CorpActionKind::ReverseSplit => (qty * ev.ratio_num) / ev.ratio_den,
+    CorpActionKind::SpinOff => qty,
+  }
+}
+
+/// Validate corporate action date ordering (`ex_date_tick <= record_date_tick`) and ratios.
+pub fn corp_action_dates_valid(ev: CorpActionEvent) : Bool {
+  if ev.ex_date_tick < 0 || ev.record_date_tick < ev.ex_date_tick {
+    return false
+  }
+  if ev.ratio_num <= 0 || ev.ratio_den <= 0 || ev.cash_per_share_cents < 0 {
+    return false
+  }
+  return true
+}
+
+/// Check cutoff calendar: submission must be <= cutoff and settle_tick not on a holiday.
+pub fn cutoff_calendar_valid(submit_tick: Int, cutoff_tick: Int, settle_tick: Int, holiday_ticks: List<Int>) : Bool {
+  if submit_tick > cutoff_tick {
+    return false
+  }
+  let n = holiday_ticks.len()
+  for i in 0..n {
+    if holiday_ticks[i] == settle_tick {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify causal Lamport ordering between trade execution and settlement finality.
+pub fn causal_settlement_order(t_trade: LamportClock, t_settle: LamportClock) : Bool {
+  return lamport_happens_before(t_trade, t_settle)
+}

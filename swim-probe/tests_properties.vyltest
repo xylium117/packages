@@ -1,0 +1,86 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/swim-probe`.
+
+use std::hash
+use src::lib
+
+test property_probe_indirect_and_suspicion_lifecycle {
+  let d0 = swim_new("n1", 4, 2)
+  let d0 = swim_add_member(d0, "n2", 0)
+  let d0 = swim_add_member(d0, "n3", 0)
+  assert swim_count_health(d0, MemberHealth::Alive) == 3
+
+  // IndirectAck keeps n2 Alive
+  let d1 = swim_probe_step(d0, "n2", ProbeOutcome::IndirectAck, ["n3"])
+  assert swim_count_health(d1, MemberHealth::Alive) == 3
+
+  // TimedOut marks n2 Suspect and increments LHM
+  let d2 = swim_probe_step(d1, "n2", ProbeOutcome::TimedOut, ["n3"])
+  assert d2.lhm == 1
+  assert swim_count_health(d2, MemberHealth::Suspect) == 1
+
+  // Timeout is scaled by LHM (base=4 * (1+1) / 2 = 4)
+  let to = swim_lifeguard_timeout(d2, 1)
+  assert to == 4
+
+  // Advance 4 ticks -> n2 transitions to Dead
+  let d3 = swim_tick(d2, 4)
+  assert swim_count_health(d3, MemberHealth::Dead) == 1
+  assert swim_invariants_hold(d3)
+}
+
+test property_self_refutation_and_piggyback_drain {
+  let d0 = swim_new("n1", 4, 2)
+  let d0 = swim_add_member(d0, "n2", 0)
+
+  // Gossip accusing n1 of being Suspect at incarnation 0 -> n1 refutes with incarnation 1 Alive
+  let d1 = swim_apply_gossip(d0, GossipUpdate {
+    target_id: "n1",
+    health: MemberHealth::Suspect,
+    incarnation: 0,
+    tx_count: 0,
+  })
+  assert swim_count_health(d1, MemberHealth::Alive) == 2
+
+  let drained = swim_drain_piggyback(d1, 2)
+  let d2 = drained[0]
+  let batch = drained[1]
+  assert batch.len() == 1
+  assert batch[0].target_id == "n1"
+  assert batch[0].incarnation == 1
+  assert swim_invariants_hold(d2)
+}
+
+fn simulate_swim_probes(seed: Int, steps: Int) : SwimDetector {
+  let rng = rng_from_seed(seed)
+  let d = swim_new("n0", 4, 2)
+  let d = swim_add_member(d, "n1", 0)
+  let d = swim_add_member(d, "n2", 0)
+  for i in 0..steps {
+    let s = rng_next_range(rng, 0, 3)
+    let rng = s[0]
+    let out = if s[1] == 0 {
+      ProbeOutcome::DirectAck
+    } else {
+      if s[1] == 1 { ProbeOutcome::IndirectAck } else { ProbeOutcome::TimedOut }
+    }
+    let d = swim_probe_step(d, "n1", out, ["n2"])
+    let d = swim_tick(d, 1)
+  }
+  return d
+}
+
+test property_seeded_swim_replay {
+  let d = simulate_swim_probes(77, 15)
+  assert d.tick == 15
+  assert swim_invariants_hold(d)
+}
+
+test witness_reversible_strand_branches {
+  add_alive_member()
+  add_alive_member()
+  suspect_member(1)
+  refute_suspicion()
+  assert AliveCount(4) == 2
+  assert SuspectCount(4) == 0
+  assert LocalHealthMultiplier(4) == 1
+}

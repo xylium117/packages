@@ -1,0 +1,38 @@
+/// End-to-end demonstration of `@veyll/epidemic-sir`.
+
+use src::lib
+
+fn run_epidemic_demo() : Bool {
+  let regions = [
+  RegionCompartments { region_id: 0, s: 990.0, e: 0.0, i: 10.0, r: 0.0, v: 0.0 },
+  RegionCompartments { region_id: 1, s: 1000.0, e: 0.0, i: 0.0, r: 0.0, v: 0.0 },
+  ]
+  let mobility = [
+  [1.0, 0.05],
+  [0.05, 1.0],
+  ]
+  let params = EpidemicParams {
+    model: EpidemicModel::SEIR,
+    beta: 0.45,
+    sigma: 0.2,
+    gamma: 0.1,
+    omega_waning: 0.0,
+    dt: 0.5,
+  }
+  let npi = NpiPolicy {
+    contact_reduction: 0.2,
+    vax_rate_per_day: 0.005,
+    quarantine_efficacy: 0.1,
+  }
+  let res_opt = run_epidemic_simulation(regions, mobility, params, npi, 120)
+  return match res_opt {
+    Option::Some(a) => {
+      a.max_population_drift < 0.0001 && a.final_regions[1].i + a.final_regions[1].r > 1.0 && a.peak_infected > 10.0
+    },
+    Option::None => false,
+  }
+}
+
+test demo_spatial_epidemic_seir {
+  assert run_epidemic_demo()
+}

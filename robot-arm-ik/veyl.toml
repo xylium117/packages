@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/robot-arm-ik"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "6-DOF and 7-DOF serial manipulator forward/inverse kinematics, Jacobian singularities, RRT* path planning, and torque envelope checks."
+license = "MIT OR Apache-2.0"
+keywords = ["robotics", "kinematics", "ik", "jacobian", "singularity", "rrt-star", "torque"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/robotics-bounds" = { version = "1.0.0", path = "../robotics-bounds" }
+"@veyll/quaternion" = { version = "1.0.0", path = "../quaternion" }
+"@veyll/linalg-dense" = { version = "1.0.0", path = "../linalg-dense" }
+
+[constraints]
+KinematicsStepsNonNeg = "forall t: KinematicsSteps(t) >= 0"
+JointLimitsValid = "forall t: JointOutOfRange(t) == 0"
+SingularityMarginOk = "forall t: ManipulabilityMicro(t) >= MinManipulabilityMicro(t)"
+TorqueEnvelopeOk = "forall t: PeakTorqueMnm(t) <= MaxTorqueMnm(t)"

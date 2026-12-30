@@ -1,0 +1,75 @@
+use src::lib
+
+test branch_abac_deny_and_audit {
+  abac_deny_override_branch(0)
+  assert ExplicitDenyMatched(1) == 1
+  assert PermitDecision(1) == 0
+  abac_audit_append_branch(1)
+  assert AuditEntryCount(2) == 1
+}
+
+test integration_abac_eval_partial_and_conflicts {
+  let eng = new_abac_engine(["dept"])
+  let r_allow = AbacRule {
+    rule_id: "permit-finance",
+    effect: "PERMIT",
+    priority: 10,
+    actions: ["approve"],
+    resource_types: ["invoice"],
+    predicates: [
+      pred_str("subject", "dept", "eq", "finance"),
+      pred_int("resource", "amount", "lte_int", 5000),
+    ],
+  }
+  let r_deny = AbacRule {
+    rule_id: "deny-holiday",
+    effect: "DENY",
+    priority: 50,
+    actions: ["approve"],
+    resource_types: ["invoice"],
+    predicates: [
+      pred_str("env", "freeze", "eq", "true"),
+    ],
+  }
+  let eng = add_rule(eng, r_allow)
+  let eng = add_rule(eng, r_deny)
+
+  let conflicts = detect_policy_conflicts(eng)
+  assert conflicts.len() == 1
+  assert conflicts[0].permit_rule_id == "permit-finance"
+  assert conflicts[0].deny_rule_id == "deny-holiday"
+
+  let full_req = AbacRequest {
+    subject_id: "bob",
+    action: "approve",
+    resource_id: "inv-9",
+    resource_type: "invoice",
+    subject_str: map_set(map_new(), "dept", "finance"),
+    subject_int: map_new(),
+    resource_str: map_new(),
+    resource_int: map_set(map_new(), "amount", 1200),
+    env_str: map_set(map_new(), "freeze", "false"),
+    env_int: map_new(),
+  }
+  let res1 = evaluate(eng, full_req, 100)
+  assert res1.allowed
+  assert res1.decision == "PERMIT"
+  let eng = res1.engine
+  assert eng.audit_log.len() == 1
+
+  let partial_req = AbacRequest {
+    subject_id: "bob",
+    action: "approve",
+    resource_id: "inv-unknown",
+    resource_type: "invoice",
+    subject_str: map_set(map_new(), "dept", "finance"),
+    subject_int: map_new(),
+    resource_str: map_new(),
+    resource_int: map_new(),
+    env_str: map_new(),
+    env_int: map_new(),
+  }
+  let pe = partial_evaluate(eng, partial_req)
+  assert pe.decision == "INDETERMINATE"
+  assert pe.remaining_predicates.len() == 2
+}

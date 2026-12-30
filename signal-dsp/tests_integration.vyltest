@@ -1,0 +1,21 @@
+use src::lib
+
+test integration_parseval_and_resampling {
+  let sig = [1.0, 0.5, -0.5, -1.0, -0.5, 0.5, 1.0, 0.5]
+  let metrics = compute_spectral_metrics(sig)
+  assert metrics.parseval_rel_err < 0.0001
+  assert metrics.peak_bin >= 0
+
+  let resampled = resample_linear(sig, 15)
+  assert resampled.len() == 15
+  assert resampled[0] == 1.0
+  assert resampled[14] == 0.5
+
+  let fir = design_fir_lowpass(9, 0.25, WindowType::Blackman)
+  let f_sig = apply_fir(resampled, fir)
+  assert f_sig.len() == 15
+
+  record_dsp_frame(2, 15, 50)
+  assert DspFrameCount(1) == 2
+  assert RingBuffered(1) <= RingCapacity(1)
+}

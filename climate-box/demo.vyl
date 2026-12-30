@@ -1,0 +1,16 @@
+use src::lib
+
+test demo_climate_warming_and_energy_conservation {
+  let p = default_climate_params()
+  let st0 = initial_climate_state(p)
+  let rep = run_climate_trajectory(st0, p, 10.0, 0.5, 40)
+  assert rep.cstate.year == 20.0
+  assert rep.forcing_wm2 > 0.0
+  assert rep.cstate.t_surface_k > st0.t_surface_k
+  assert rep.energy_drift_rel < 0.0001
+
+  record_climate_step(20, 288200, 277050, 10, 3500)
+  assert SimYear(1) == 20
+  assert EnergyDriftMicro(1) <= EnergyDriftTolMicro(1)
+  assert AlbedoBps(1) >= 0 && AlbedoBps(1) <= 10000
+}

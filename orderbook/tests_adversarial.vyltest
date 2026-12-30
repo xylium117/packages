@@ -1,0 +1,27 @@
+use src::lib
+
+test adversarial_self_trade_prevention_blocks_wash_trade {
+  let book = ob_new("BTC-USD", 1, 1, 50000, 1000, StpMode::CancelNewest)
+  let maker = Order { order_id: "M1", trader_id: "WASH_TRADER", side: Side::Sell, otype: OrderType::Limit, price: 50000, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let taker = Order { order_id: "T1", trader_id: "WASH_TRADER", side: Side::Buy, otype: OrderType::Limit, price: 50000, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, maker)
+  let book = ob_submit_order(book, taker)
+
+  assert book.fills.len() == 0
+  assert book.asks.len() == 1
+  assert book.bids.len() == 0
+}
+
+test adversarial_halted_book_and_collar_violation_rejected {
+  let book = ob_new("BTC-USD", 10, 5, 50000, 500, StpMode::CancelBoth)
+  let bad_collar = Order { order_id: "C1", trader_id: "T1", side: Side::Buy, otype: OrderType::Limit, price: 60000, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let bad_tick = Order { order_id: "C2", trader_id: "T1", side: Side::Buy, otype: OrderType::Limit, price: 50005, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, bad_collar)
+  let book = ob_submit_order(book, bad_tick)
+  assert book.bids.len() == 0
+
+  let book = ob_set_phase(book, BookPhase::Halted)
+  let valid_o = Order { order_id: "V1", trader_id: "T1", side: Side::Buy, otype: OrderType::Limit, price: 50000, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, valid_o)
+  assert book.bids.len() == 0
+}

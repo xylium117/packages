@@ -1,0 +1,17 @@
+[package]
+name = "@core/fenwick-temporal"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Reversible Fenwick & segment-tree suite with lazy propagation, range min/max/sum/GCD, and persistent historical queries."
+license = "MIT OR Apache-2.0"
+keywords = ["fenwick", "bit", "segment-tree", "lazy-propagation", "persistent", "gcd", "rmq"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: FenwickTick(t) >= 0"
+NonNegativeSize = "forall t: SegTreeSize(t) >= 0"
+AtLeastOneSnapshot = "forall t: HistorySnapshots(t) >= 1"
+InvariantPreserved = "forall t: TreeInvariantValid(t) == 1"

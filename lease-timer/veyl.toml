@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/lease-timer"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Tick-bounded distributed lease engine with monotonic fencing tokens, renewal grace windows, clock-skew safety margins, and auto-expiry."
+license = "MIT OR Apache-2.0"
+keywords = ["lease", "fencing", "distributed", "timer", "clock-skew", "expiry"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: LeaseTick(t) >= 0"
+NonNegativeLeases = "forall t: ActiveLeases(t) >= 0"
+MonotonicFencingToken = "forall t: FencingToken(t) >= 0"
+PositiveSkewMargin = "forall t: SkewMargin(t) >= 0"
+NonNegativeGraceWindow = "forall t: GraceWindow(t) >= 0"
+NonNegativeExpired = "forall t: ExpiredCount(t) >= 0"

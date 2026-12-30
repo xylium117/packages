@@ -1,0 +1,429 @@
+/// `@veyll/gossip-ring` — Deterministic anti-entropy & Plumtree gossip (Strand).
+///
+/// Implements:
+/// - Anti-entropy push/pull LWW state reconciliation
+/// - Merkle-tree root and bucket-level divergence isolation via `std::hash`
+/// - Epidemic broadcast trees (Plumtree): `eager_peers` push + `lazy_peers` IHAVE/graft/prune
+/// - Deterministic seeded fanout peer selection
+/// - Reversible `~>` strand state transitions
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state Round(t) : Int = 0
+state EagerPeers(t) : Int = 0
+state LazyPeers(t) : Int = 0
+state DivergentKeys(t) : Int = 0
+state Fanout(t) : Int = 3
+
+constraint NonNegativeRound {
+  forall t: Round(t) >= 0
+}
+
+constraint NonNegativeEager {
+  forall t: EagerPeers(t) >= 0
+}
+
+constraint NonNegativeLazy {
+  forall t: LazyPeers(t) >= 0
+}
+
+constraint NonNegativeDivergent {
+  forall t: DivergentKeys(t) >= 0
+}
+
+constraint PositiveFanout {
+  forall t: Fanout(t) >= 1
+}
+
+branch add_eager_peer() {
+  commit ~> EagerPeers(t + 1) = EagerPeers(t) + 1
+  revert ~> EagerPeers(t + 1) = EagerPeers(t)
+}
+
+branch prune_peer() {
+  commit ~> EagerPeers(t + 1) = EagerPeers(t) - 1
+  commit ~> LazyPeers(t + 1) = LazyPeers(t) + 1
+  revert ~> EagerPeers(t + 1) = EagerPeers(t)
+  revert ~> LazyPeers(t + 1) = LazyPeers(t)
+}
+
+branch graft_peer() {
+  commit ~> LazyPeers(t + 1) = LazyPeers(t) - 1
+  commit ~> EagerPeers(t + 1) = EagerPeers(t) + 1
+  revert ~> LazyPeers(t + 1) = LazyPeers(t)
+  revert ~> EagerPeers(t + 1) = EagerPeers(t)
+}
+
+branch sync_divergent(resolved: Int) {
+  commit ~> Round(t + 1) = Round(t) + 1
+  commit ~> DivergentKeys(t + 1) = DivergentKeys(t) - resolved
+  revert ~> Round(t + 1) = Round(t)
+  revert ~> DivergentKeys(t + 1) = DivergentKeys(t)
+}
+
+branch set_fanout(f: Int) {
+  commit ~> Fanout(t + 1) = f
+  revert ~> Fanout(t + 1) = Fanout(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub struct GossipEntry {
+  key: String,
+  val: Int,
+  version: Int,
+  digest: String,
+}
+
+pub struct AntiEntropyNode {
+  node_id: String,
+  round: Int,
+  fanout: Int,
+  entries: Map<String, GossipEntry>,
+  eager_peers: StringSet,
+  lazy_peers: StringSet,
+  seen_msgs: StringSet,
+}
+
+pub struct SyncDelta {
+  pushed: Int,
+  pulled: Int,
+  merkle_matched: Bool,
+}
+
+// ── Constructors & State Updates ───────────────────────────────────────────
+
+/// Construct a new `AntiEntropyNode` with `fanout >= 1`.
+pub fn gossip_node_new(node_id: String, fanout: Int) : AntiEntropyNode {
+  return AntiEntropyNode {
+    node_id: node_id,
+    round: 0,
+    fanout: max(1, fanout),
+    entries: map_empty(),
+    eager_peers: strset_new(),
+    lazy_peers: strset_new(),
+    seen_msgs: strset_new(),
+  }
+}
+
+/// Insert or update `(key -> val)` at `version` if `version` is newer than existing.
+pub fn gossip_put(n: AntiEntropyNode, key: String, val: Int, version: Int) : AntiEntropyNode {
+  let existing = map_lookup(n.entries, key)
+  let accept = match existing {
+    Option::Some(e) => version > e.version || (version == e.version && val > e.val),
+    Option::None => true,
+  }
+  if !accept {
+    return n
+  }
+  let entry = GossipEntry {
+    key: key,
+    val: val,
+    version: version,
+    digest: hash_state((key, val, version)),
+  }
+  return AntiEntropyNode {
+    node_id: n.node_id,
+    round: n.round,
+    fanout: n.fanout,
+    entries: map_insert(n.entries, key, entry),
+    eager_peers: n.eager_peers,
+    lazy_peers: n.lazy_peers,
+    seen_msgs: n.seen_msgs,
+  }
+}
+
+// ── Merkle Tree & Anti-Entropy Push/Pull ───────────────────────────────────
+
+/// Compute the deterministic Merkle root over all sorted KV entries in `n`.
+pub fn gossip_merkle_root(n: AntiEntropyNode) : String {
+  let keys = map_keys(n.entries)
+  let len = keys.len()
+  let leaves : List<String> = []
+  for i in 0..len {
+    let k = keys[i]
+    let maybe = map_lookup(n.entries, k)
+    if maybe.is_some() {
+      let e = match maybe {
+        Option::Some(v) => v,
+        Option::None => GossipEntry { key: "", val: 0, version: 0, digest: "" },
+      }
+      let leaves = list_push(leaves, e.digest)
+    }
+  }
+  return merkle_root(leaves)
+}
+
+fn key_bucket(key: String, num_buckets: Int) : Int {
+  let b = max(1, num_buckets)
+  let h = blake3_str(key)
+  let bounds = [
+  "0x1", "0x2", "0x3", "0x4", "0x5", "0x6", "0x7", "0x8",
+  "0x9", "0xa", "0xb", "0xc", "0xd", "0xe", "0xf"
+  ]
+  let nibble = 15
+  let found = false
+  for i in 0..15 {
+    if !found {
+      if h < bounds[i] {
+        let nibble = i
+        let found = true
+      }
+    }
+  }
+  return nibble % b
+}
+
+/// Compute `num_buckets` independent Merkle roots for fast divergence localization.
+pub fn gossip_bucket_roots(n: AntiEntropyNode, num_buckets: Int) : List<String> {
+  let nb = max(1, num_buckets)
+  let keys = map_keys(n.entries)
+  let klen = keys.len()
+  let roots : List<String> = []
+  for b in 0..nb {
+    let leaves : List<String> = []
+    for i in 0..klen {
+      let k = keys[i]
+      if key_bucket(k, nb) == b {
+        let maybe = map_lookup(n.entries, k)
+        if maybe.is_some() {
+          let e = match maybe {
+            Option::Some(v) => v,
+            Option::None => GossipEntry { key: "", val: 0, version: 0, digest: "" },
+          }
+          let leaves = list_push(leaves, e.digest)
+        }
+      }
+    }
+    let roots = list_push(roots, merkle_root(leaves))
+  }
+  return roots
+}
+
+/// Perform bidirectional anti-entropy push/pull sync between `a` and `b` using Merkle bucket comparison.
+pub fn gossip_anti_entropy_sync(
+a: AntiEntropyNode,
+b: AntiEntropyNode,
+num_buckets: Int,
+) : (AntiEntropyNode, AntiEntropyNode, SyncDelta) {
+  if gossip_merkle_root(a) == gossip_merkle_root(b) {
+    return (
+    AntiEntropyNode {
+      node_id: a.node_id,
+      round: a.round + 1,
+      fanout: a.fanout,
+      entries: a.entries,
+      eager_peers: a.eager_peers,
+      lazy_peers: a.lazy_peers,
+      seen_msgs: a.seen_msgs,
+    },
+    AntiEntropyNode {
+      node_id: b.node_id,
+      round: b.round + 1,
+      fanout: b.fanout,
+      entries: b.entries,
+      eager_peers: b.eager_peers,
+      lazy_peers: b.lazy_peers,
+      seen_msgs: b.seen_msgs,
+    },
+    SyncDelta { pushed: 0, pulled: 0, merkle_matched: true },
+    )
+  }
+
+  let nb = max(1, num_buckets)
+  let ra = gossip_bucket_roots(a, nb)
+  let rb = gossip_bucket_roots(b, nb)
+  let next_a = a
+  let next_b = b
+  let pushed = 0
+  let pulled = 0
+
+  let a_keys = map_keys(a.entries)
+  let b_keys = map_keys(b.entries)
+
+  for i in 0..a_keys.len() {
+    let k = a_keys[i]
+    let bk = key_bucket(k, nb)
+    if ra[bk] != rb[bk] {
+      let maybe_a = map_lookup(a.entries, k)
+      if maybe_a.is_some() {
+        let ea = match maybe_a {
+          Option::Some(v) => v,
+          Option::None => GossipEntry { key: "", val: 0, version: 0, digest: "" },
+        }
+        let before_b = map_lookup(next_b.entries, k)
+        let after_b = gossip_put(next_b, ea.key, ea.val, ea.version)
+        let changed = match before_b {
+          Option::Some(eb) => ea.version > eb.version || (ea.version == eb.version && ea.val > eb.val),
+          Option::None => true,
+        }
+        if changed {
+          let pushed = pushed + 1
+        }
+        let next_b = after_b
+      }
+    }
+  }
+
+  for j in 0..b_keys.len() {
+    let k = b_keys[j]
+    let bk = key_bucket(k, nb)
+    if ra[bk] != rb[bk] {
+      let maybe_b = map_lookup(b.entries, k)
+      if maybe_b.is_some() {
+        let eb = match maybe_b {
+          Option::Some(v) => v,
+          Option::None => GossipEntry { key: "", val: 0, version: 0, digest: "" },
+        }
+        let before_a = map_lookup(next_a.entries, k)
+        let after_a = gossip_put(next_a, eb.key, eb.val, eb.version)
+        let changed = match before_a {
+          Option::Some(ea) => eb.version > ea.version || (eb.version == ea.version && eb.val > ea.val),
+          Option::None => true,
+        }
+        if changed {
+          let pulled = pulled + 1
+        }
+        let next_a = after_a
+      }
+    }
+  }
+
+  return (
+  AntiEntropyNode {
+    node_id: next_a.node_id,
+    round: next_a.round + 1,
+    fanout: next_a.fanout,
+    entries: next_a.entries,
+    eager_peers: next_a.eager_peers,
+    lazy_peers: next_a.lazy_peers,
+    seen_msgs: next_a.seen_msgs,
+  },
+  AntiEntropyNode {
+    node_id: next_b.node_id,
+    round: next_b.round + 1,
+    fanout: next_b.fanout,
+    entries: next_b.entries,
+    eager_peers: next_b.eager_peers,
+    lazy_peers: next_b.lazy_peers,
+    seen_msgs: next_b.seen_msgs,
+  },
+  SyncDelta { pushed: pushed, pulled: pulled, merkle_matched: false },
+  )
+}
+
+// ── Plumtree Epidemic Broadcast Tree & Fanout Control ──────────────────────
+
+/// Add `peer_id` to `eager_peers` (removing from `lazy_peers` if present).
+pub fn plumtree_add_eager(n: AntiEntropyNode, peer_id: String) : AntiEntropyNode {
+  if peer_id == n.node_id {
+    return n
+  }
+  return AntiEntropyNode {
+    node_id: n.node_id,
+    round: n.round,
+    fanout: n.fanout,
+    entries: n.entries,
+    eager_peers: strset_insert(n.eager_peers, peer_id),
+    lazy_peers: strset_remove(n.lazy_peers, peer_id),
+    seen_msgs: n.seen_msgs,
+  }
+}
+
+/// Prune `peer_id` from `eager_peers` to `lazy_peers` upon duplicate broadcast.
+pub fn plumtree_prune(n: AntiEntropyNode, peer_id: String) : AntiEntropyNode {
+  if !strset_contains(n.eager_peers, peer_id) {
+    return n
+  }
+  return AntiEntropyNode {
+    node_id: n.node_id,
+    round: n.round,
+    fanout: n.fanout,
+    entries: n.entries,
+    eager_peers: strset_remove(n.eager_peers, peer_id),
+    lazy_peers: strset_insert(n.lazy_peers, peer_id),
+    seen_msgs: n.seen_msgs,
+  }
+}
+
+/// Graft `peer_id` from `lazy_peers` back to `eager_peers` upon missing-message IHAVE.
+pub fn plumtree_graft(n: AntiEntropyNode, peer_id: String) : AntiEntropyNode {
+  if !strset_contains(n.lazy_peers, peer_id) {
+    return n
+  }
+  return AntiEntropyNode {
+    node_id: n.node_id,
+    round: n.round,
+    fanout: n.fanout,
+    entries: n.entries,
+    eager_peers: strset_insert(n.eager_peers, peer_id),
+    lazy_peers: strset_remove(n.lazy_peers, peer_id),
+    seen_msgs: n.seen_msgs,
+  }
+}
+
+/// Process a Plumtree broadcast message `(msg_id, from_peer)`:
+/// Returns `(updated_node, eager_forward_targets, should_prune_sender)`.
+pub fn plumtree_receive_gossip(
+n: AntiEntropyNode,
+msg_id: String,
+from_peer: String,
+) : (AntiEntropyNode, List<String>, Bool) {
+  if strset_contains(n.seen_msgs, msg_id) {
+    let pruned = plumtree_prune(n, from_peer)
+    return (pruned, [], true)
+  }
+  let next_seen = strset_insert(n.seen_msgs, msg_id)
+  let eager_list = strset_to_list(n.eager_peers)
+  let targets : List<String> = []
+  let len = eager_list.len()
+  for i in 0..len {
+    if eager_list[i] != from_peer {
+      let targets = list_push(targets, eager_list[i])
+    }
+  }
+  let updated = AntiEntropyNode {
+    node_id: n.node_id,
+    round: n.round,
+    fanout: n.fanout,
+    entries: n.entries,
+    eager_peers: n.eager_peers,
+    lazy_peers: n.lazy_peers,
+    seen_msgs: next_seen,
+  }
+  return (updated, targets, false)
+}
+
+/// Deterministically select up to `n.fanout` peers from all known peers using `seed`.
+pub fn gossip_select_fanout_peers(n: AntiEntropyNode, seed: Int) : List<String> {
+  let all = strset_to_list(strset_union(n.eager_peers, n.lazy_peers))
+  let total = all.len()
+  if total <= n.fanout {
+    return all
+  }
+  let rng = rng_from_seed(seed)
+  let pool = all
+  let picked : List<String> = []
+  for step in 0..n.fanout {
+    let rem = pool.len()
+    if rem > 0 {
+      let r = rng_next_range(rng, 0, rem)
+      let rng = r[0]
+      let idx = r[1]
+      let picked = list_push(picked, pool[idx])
+      let left = list_slice(pool, 0, idx)
+      let right = list_slice(pool, idx + 1, rem)
+      let pool = list_concat(left, right)
+    }
+  }
+  return picked
+}
+
+/// Verify structural invariants of `AntiEntropyNode`.
+pub fn gossip_invariants_hold(n: AntiEntropyNode) : Bool {
+  let overlap = strset_intersect(n.eager_peers, n.lazy_peers)
+  return n.round >= 0 && n.fanout >= 1 && strset_len(overlap) == 0
+}

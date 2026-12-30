@@ -1,0 +1,35 @@
+/// Demonstration of `@veyll/service-mesh` mTLS, L7 routing, outlier ejection & shadowing.
+
+use std::collections
+use src::lib
+
+test demo_service_mesh {
+  let cp = new_control_plane("spiffe://prod.cluster", 2, 10000)
+  let cp = add_route_rule(cp, L7RouteRule {
+    path_prefix: "/v1/checkout",
+    target_service: "checkout-svc",
+    timeout_ms: 1500,
+    max_retries: 2,
+    shadow_service: "checkout-canary",
+    shadow_pct: 100,
+  })
+  let cp = add_endpoint(cp, MeshEndpoint {
+    endpoint_id: "ep-1",
+    service_name: "checkout-svc",
+    address: "10.0.1.10:8080",
+    weight: 100,
+    consecutive_5xx: 0,
+    ejected_until_ms: 0,
+    breaker_open: false,
+  })
+  let cert = MtlsCert {
+    spiffe_id: "spiffe://prod.cluster/ns/web/sa/frontend",
+    issuer: "spiffe://prod.cluster",
+    not_after_ms: 999999,
+    revoked: false,
+  }
+  let dec = simulate_request(cp, cert, "/v1/checkout", "req-101", 1000)
+  assert dec.allowed
+  assert dec.endpoint_id == "ep-1"
+  assert dec.shadow_target == "checkout-canary"
+}

@@ -1,0 +1,47 @@
+/// Adversarial tests for `@veyll/feature-flags`.
+
+use src::lib
+
+test cyclic_prerequisite_dag_terminates_safely {
+  let eng = new_flag_engine()
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "flag-a",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "off",
+    treatment_variant: "on",
+    prerequisites: [FlagPrerequisite { flag_key: "flag-b", required_variant: "on" }],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 100, max_p99_ms: 500 },
+    rolled_back: false,
+  })
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "flag-b",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "off",
+    treatment_variant: "on",
+    prerequisites: [FlagPrerequisite { flag_key: "flag-a", required_variant: "on" }],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 100, max_p99_ms: 500 },
+    rolled_back: false,
+  })
+
+  let res = evaluate_flag(eng, "flag-a", "user-9")
+  assert res.variant == "off"
+  assert res.reason == "prerequisite_unmet"
+}
+
+test missing_flag_and_zero_sample_guardrail_are_safe {
+  let eng = new_flag_engine()
+  let res = evaluate_flag(eng, "unknown-flag", "u1")
+  assert res.variant == "off"
+  assert res.reason == "flag_not_found"
+
+  let eng = check_guardrail_and_rollback(eng, "unknown-flag", GuardrailSample {
+    error_bps: 9999,
+    p99_ms: 9999,
+    sample_size: 0,
+  })
+  assert len(eng.flag_keys) == 0
+}

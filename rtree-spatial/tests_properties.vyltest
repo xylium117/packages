@@ -1,0 +1,85 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/rtree-spatial`.
+
+use src::lib
+
+fn insert_grid_entries(tree: RTree, count: Int) : RTree {
+  let cur = tree
+  for i in 0..count {
+    let fx = int_to_float((i % 5) * 10)
+    let fy = int_to_float((i / 5) * 10)
+    let fz = int_to_float(i % 3)
+    let b = bbox3(fx, fy, fz, fx + 4.0, fy + 4.0, fz + 2.0)
+    let cur = match rtree_insert(cur, b, i * 100) {
+      Option::Some(r) => r[0],
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_rstar_insert_split_update_and_delete {
+  let t0 = rtree_new(4)
+  // Insert 15 3D boxes -> forces multiple R*-tree splits across levels
+  let t1 = insert_grid_entries(t0, 15)
+  assert rtree_invariants_hold(t1)
+  assert t1.count == 15
+
+  // Query [0, 15] x [0, 15] x [0, 5] matches (0,0), (10,0), (0,10), (10,10) -> indices 0, 1, 5, 6
+  let hits = rtree_query_bbox(t1, bbox3(0.0, 0.0, 0.0, 15.0, 15.0, 5.0))
+  assert hits.len() == 4
+
+  // Update entry id=1 to a far-away box
+  let t2 = match rtree_update(t1, 1, bbox3(500.0, 500.0, 0.0, 505.0, 505.0, 1.0), 999) {
+    Option::Some(nt) => nt,
+    Option::None => t1,
+  }
+  assert rtree_invariants_hold(t2)
+  assert rtree_query_bbox(t2, bbox3(0.0, 0.0, 0.0, 15.0, 15.0, 5.0)).len() == 3
+
+  // Delete entry id=1
+  let t3 = match rtree_delete(t2, 1) { Option::Some(nt) => nt, Option::None => t2 }
+  assert rtree_invariants_hold(t3)
+  assert t3.count == 14
+}
+
+fn make_str_entries(n: Int) : List<SpatialEntry> {
+  let out : List<SpatialEntry> = []
+  for i in 0..n {
+    let fx = int_to_float((i * 7) % 100)
+    let fy = int_to_float((i * 13) % 100)
+    let out = list_push(out, SpatialEntry {
+      id: i + 1,
+      bbox: bbox2(fx, fy, fx + 2.0, fy + 2.0),
+      payload: i + 1,
+    })
+  }
+  return out
+}
+
+test property_str_bulk_load_knn_and_hilbert_ordering {
+  let entries = make_str_entries(20)
+  let world = bbox2(0.0, 0.0, 100.0, 100.0)
+  let sorted = rtree_sort_hilbert(entries, world, 4)
+  assert sorted.len() == 20
+
+  // Hilbert 2D and 3D indices are non-negative and distinct for distinct grid points
+  assert hilbert_index_2d(0, 0, 4) == 0
+  assert hilbert_index_2d(1, 0, 4) != hilbert_index_2d(0, 1, 4)
+  assert hilbert_index_3d(1, 2, 3, 3) != hilbert_index_3d(3, 2, 1, 3)
+
+  let bulk = rtree_bulk_load_str(sorted, 4)
+  assert rtree_invariants_hold(bulk)
+  assert bulk.count == 20
+
+  let knn = rtree_knn(bulk, 0.0, 0.0, 0.0, 3)
+  assert knn.len() == 3
+  assert knn[0].dist_sq <= knn[1].dist_sq
+  assert knn[1].dist_sq <= knn[2].dist_sq
+}
+
+test witness_strand_spatial_branches {
+  spatial_insert(4)
+  spatial_delete()
+  assert SpatialTick(2) == 2
+  assert SpatialCount(2) == 3
+}

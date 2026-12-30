@@ -1,0 +1,67 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/orbital-laws`.
+
+use std::math
+use std::physics
+use src::lib
+
+branch adversarial_atm_reentry() {
+  commit ~> PeriapsisAltKm(t + 1) = 80
+  revert ~> PeriapsisAltKm(t + 1) = PeriapsisAltKm(t)
+}
+
+branch adversarial_overbudget_burn(dv: Int) {
+  commit ~> DeltaVUsedMps(t + 1) = DeltaVUsedMps(t) + dv
+  revert ~> DeltaVUsedMps(t + 1) = DeltaVUsedMps(t)
+}
+
+branch adversarial_hyperbolic_energy() {
+  commit ~> SpecificEnergyJkg(t + 1) = 500000
+  revert ~> SpecificEnergyJkg(t + 1) = SpecificEnergyJkg(t)
+}
+
+test pruned_orbital_safety_violations {
+  adversarial_atm_reentry()
+  assert PeriapsisAltKm(1) == 400
+  adversarial_overbudget_burn(5000)
+  assert DeltaVUsedMps(2) == 0
+  adversarial_hyperbolic_energy()
+  assert SpecificEnergyJkg(3) == -29800000
+}
+
+test counterexamples_escape_and_vis_viva {
+  let mu_earth = 398600.4418
+  let r = 6778.0
+  let s_escape = OrbitalState {
+    pos_km: vec3(r, 0.0, 0.0),
+    vel_kms: vec3(0.0, 12.0, 0.0),
+    mu_km3_s2: mu_earth,
+  }
+  assert !is_bound_orbit(s_escape)
+  assert !vis_viva_valid(s_escape, r, 0.01)
+
+  let s_diff_h = OrbitalState {
+    pos_km: vec3(r, 0.0, 0.0),
+    vel_kms: vec3(0.0, 7.66, 0.0),
+    mu_km3_s2: mu_earth,
+  }
+  assert !kepler_area_law_holds(s_escape, s_diff_h, 0.1)
+}
+
+test counterexamples_low_periapsis_and_insufficient_dv {
+  let decaying = OrbitElements {
+    semi_major_axis_km: 6778.0,
+    eccentricity: 0.05,
+    body_radius_km: 6371.0,
+    min_atm_alt_km: 160.0,
+  }
+  // r_p = 6778 * 0.95 = 6439.1 < 6531.0
+  assert !safe_periapsis_corridor(decaying)
+
+  let underfueled = ManeuverBurn {
+    isp_s: 300.0,
+    dry_mass_kg: 1000.0,
+    propellant_mass_kg: 100.0,
+    planned_dv_mps: 2000.0,
+  }
+  assert !delta_v_budget_valid(underfueled)
+}

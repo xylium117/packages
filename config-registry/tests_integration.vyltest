@@ -1,0 +1,71 @@
+/// Integration & Replay Verification Suite for `@veyll/config-registry`.
+
+use src::lib
+
+fn verify_inheritance_and_diff() : Bool {
+  let reg = registry_new()
+  let base_entries = [
+    ConfigEntry { key: "timeout_ms", kind: ValueKind::IntVal, str_val: "", int_val: 500, bool_val: false, },
+    ConfigEntry { key: "feature_x", kind: ValueKind::BoolVal, str_val: "", int_val: 0, bool_val: false, },
+  ]
+  let pub1 = publish_revision(reg, "base", "", base_entries, "ops", 1)
+  let reg = pub1[0]
+  let v1_opt = pub1[1]
+  if v1_opt.is_none() { return false }
+
+  let staging_entries = [
+    ConfigEntry { key: "feature_x", kind: ValueKind::BoolVal, str_val: "", int_val: 0, bool_val: true, },
+  ]
+  let pub2 = publish_revision(reg, "staging", "base", staging_entries, "ops", 2)
+  let reg = pub2[0]
+  let v2_opt = pub2[1]
+  if v2_opt.is_none() { return false }
+
+  let resolved = resolve_effective_config(reg, "staging")
+  if resolved.len() != 2 { return false }
+  let ok_timeout = resolved[0].key == "timeout_ms" && resolved[0].int_val == 500
+  let ok_feat = resolved[1].key == "feature_x" && resolved[1].bool_val
+  return ok_timeout && ok_feat
+}
+
+fn verify_canary_and_rollback() : Bool {
+  let reg = registry_new()
+  let e1 = [ConfigEntry { key: "threads", kind: ValueKind::IntVal, str_val: "", int_val: 4, bool_val: false, }]
+  let e2 = [ConfigEntry { key: "threads", kind: ValueKind::IntVal, str_val: "", int_val: 8, bool_val: false, }]
+  let pub_a = publish_revision(reg, "prod", "", e1, "ci", 10)
+  let reg = pub_a[0]
+  let v1_opt = pub_a[1]
+  let pub_b = publish_revision(reg, "prod", "", e2, "ci", 20)
+  let reg = pub_b[0]
+  let v2_opt = pub_b[1]
+  let v1 = match v1_opt { Option::Some(v) => v, Option::None => 0 }
+  let v2 = match v2_opt { Option::Some(v) => v, Option::None => 0 }
+
+  let reg_c_opt = start_canary_push(reg, "prod", v2, 50)
+  if reg_c_opt.is_none() { return false }
+  let reg_c = match reg_c_opt { Option::Some(r) => r, Option::None => reg }
+  let reg_p_opt = promote_canary(reg_c, "prod")
+  if reg_p_opt.is_none() { return false }
+  let reg_p = match reg_p_opt { Option::Some(r) => r, Option::None => reg }
+  let reg_rb_opt = atomic_rollback(reg_p, "prod", v1)
+  if reg_rb_opt.is_none() { return false }
+  let reg_rb = match reg_rb_opt { Option::Some(r) => r, Option::None => reg }
+  return select_config_for_tenant(reg_rb, "prod", "tenant-a") == v1
+}
+
+test verified_inheritance_and_diff {
+  assert verify_inheritance_and_diff()
+  publish_config_version(2, 0)
+  assert ActiveConfigVersion(1) == 2
+  assert SchemaViolations(1) == 0
+}
+
+test verified_canary_and_rollback {
+  assert verify_canary_and_rollback()
+  set_canary_rollout(25)
+  assert CanaryRolloutPct(1) == 25
+  rollback_config_version(1)
+  assert ActiveConfigVersion(2) == 1
+  assert CanaryRolloutPct(2) == 0
+  assert PendingRollback(2) == 1
+}

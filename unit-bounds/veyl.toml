@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/unit-bounds"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Complete SI + imperial + CGS dimensional analysis algebra, unit-conversion exactness, physical non-negativity, and uncertainty-propagation bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["units", "si", "imperial", "cgs", "dimensional-analysis", "uncertainty", "physics"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+DimensionHomogeneous = "forall t: DimensionMismatchCount(t) == 0"
+ConversionScaleExact = "forall t: ConversionDriftBps(t) == 0"
+MassNonNegative = "forall t: MassMilligrams(t) >= 0"
+KelvinNonNegative = "forall t: TempMillikelvin(t) >= 0"
+LengthNonNegative = "forall t: LengthMicrometers(t) >= 0"
+PressureNonNegative = "forall t: PressurePascals(t) >= 0"
+UncertaintyNonNegative = "forall t: UncertaintyBoundMicro(t) >= 0"
+AdditiveUncertaintyBound = "forall t: PropagatedSumErr(t) <= ErrA(t) + ErrB(t)"
+MultiplicativeRelErrBound = "forall t: RelErrProdBps(t) <= RelErrABps(t) + RelErrBBps(t)"
+DimensionlessTranscendental = "forall t: NonDimensionlessTranscendental(t) == 0"

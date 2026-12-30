@@ -1,0 +1,630 @@
+/// `@veyll/job-scheduler` — Distributed DAG workflow & cron scheduler (Weave).
+///
+/// Implements:
+/// - DAG dependency resolution and topological ordering
+/// - Priority-based ready-queue selection
+/// - Worker lease acquisition, renewal, and expiry reaping
+/// - Cron & backfill window generation
+/// - Exponential retry backoff and Dead-Letter Queue (DLQ) routing
+/// - SLA deadline monitoring and reversible `~>` temporal state transitions
+
+use std::collections
+use std::math
+use std::time
+
+// ── Temporal State & Reversible Transitions ─────────────────────────────────
+
+state ActiveLeases(t) : Int = 0
+state MaxLeases(t) : Int = 8
+state QueuedJobs(t) : Int = 0
+state RunningJobs(t) : Int = 0
+state CompletedJobs(t) : Int = 0
+state DeadLetterCount(t) : Int = 0
+state BackfillActive(t) : Int = 0
+state SlaViolations(t) : Int = 0
+
+constraint NonNegativeLeases {
+  forall t: ActiveLeases(t) >= 0
+}
+
+constraint LeaseCapacity {
+  forall t: ActiveLeases(t) <= MaxLeases(t)
+}
+
+constraint NonNegativeQueued {
+  forall t: QueuedJobs(t) >= 0
+}
+
+constraint NonNegativeRunning {
+  forall t: RunningJobs(t) >= 0
+}
+
+constraint NonNegativeCompleted {
+  forall t: CompletedJobs(t) >= 0
+}
+
+constraint NonNegativeDlq {
+  forall t: DeadLetterCount(t) >= 0
+}
+
+constraint ValidBackfillFlag {
+  forall t: BackfillActive(t) >= 0
+}
+
+constraint MaxBackfillFlag {
+  forall t: BackfillActive(t) <= 1
+}
+
+constraint NonNegativeSlaViolations {
+  forall t: SlaViolations(t) >= 0
+}
+
+branch acquire_lease() {
+  commit ~> ActiveLeases(t + 1) = ActiveLeases(t) + 1
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+}
+
+branch release_lease() {
+  commit ~> ActiveLeases(t + 1) = ActiveLeases(t) - 1
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+}
+
+branch enqueue_job() {
+  commit ~> QueuedJobs(t + 1) = QueuedJobs(t) + 1
+  revert ~> QueuedJobs(t + 1) = QueuedJobs(t)
+}
+
+branch start_job() {
+  commit ~> QueuedJobs(t + 1) = QueuedJobs(t) - 1
+  commit ~> RunningJobs(t + 1) = RunningJobs(t) + 1
+  revert ~> QueuedJobs(t + 1) = QueuedJobs(t)
+  revert ~> RunningJobs(t + 1) = RunningJobs(t)
+}
+
+branch complete_job() {
+  commit ~> RunningJobs(t + 1) = RunningJobs(t) - 1
+  commit ~> CompletedJobs(t + 1) = CompletedJobs(t) + 1
+  revert ~> RunningJobs(t + 1) = RunningJobs(t)
+  revert ~> CompletedJobs(t + 1) = CompletedJobs(t)
+}
+
+branch send_to_dlq() {
+  commit ~> RunningJobs(t + 1) = RunningJobs(t) - 1
+  commit ~> DeadLetterCount(t + 1) = DeadLetterCount(t) + 1
+  revert ~> RunningJobs(t + 1) = RunningJobs(t)
+  revert ~> DeadLetterCount(t + 1) = DeadLetterCount(t)
+}
+
+branch start_backfill() {
+  commit ~> BackfillActive(t + 1) = 1
+  revert ~> BackfillActive(t + 1) = BackfillActive(t)
+}
+
+branch finish_backfill() {
+  commit ~> BackfillActive(t + 1) = 0
+  revert ~> BackfillActive(t + 1) = BackfillActive(t)
+}
+
+branch record_sla_violation() {
+  commit ~> SlaViolations(t + 1) = SlaViolations(t) + 1
+  revert ~> SlaViolations(t + 1) = SlaViolations(t)
+}
+
+// ── Domain Types ────────────────────────────────────────────────────────────
+
+pub struct RetryPolicy {
+  max_attempts: Int,
+  base_delay_ms: Int,
+  max_delay_ms: Int,
+  backoff_factor: Int,
+}
+
+pub struct JobSpec {
+  id: String,
+  cron_expr: String,
+  priority: Int,
+  deps: List<String>,
+  sla_ms: Int,
+  retry: RetryPolicy,
+  status: String,
+  attempts: Int,
+  next_run_ms: Int,
+  started_ms: Int,
+}
+
+pub struct WorkerLease {
+  worker_id: String,
+  job_id: String,
+  acquired_ms: Int,
+  expires_ms: Int,
+  fencing_token: Int,
+}
+
+pub struct DeadLetterEntry {
+  job_id: String,
+  reason: String,
+  failed_ms: Int,
+  attempts: Int,
+}
+
+pub struct BackfillWindow {
+  job_id: String,
+  window_ts: Int,
+  dispatched: Bool,
+}
+
+pub struct SchedulerState {
+  max_leases: Int,
+  lease_ttl_ms: Int,
+  next_fencing_token: Int,
+  jobs: Map<String, JobSpec>,
+  job_order: List<String>,
+  leases: Map<String, WorkerLease>,
+  lease_workers: List<String>,
+  dlq: List<DeadLetterEntry>,
+  backfills: List<BackfillWindow>,
+}
+
+// ── Helpers & Core Logic ────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  while cur > 0 {
+    let d = cur % 10
+    let ch = if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn default_retry_policy() : RetryPolicy {
+  return RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 500,
+    max_delay_ms: 30000,
+    backoff_factor: 2,
+  }
+}
+
+pub fn new_scheduler(max_leases: Int, lease_ttl_ms: Int) : SchedulerState {
+  return SchedulerState {
+    max_leases: max_leases,
+    lease_ttl_ms: lease_ttl_ms,
+    next_fencing_token: 1,
+    jobs: map_new(),
+    job_order: [],
+    leases: map_new(),
+    lease_workers: [],
+    dlq: [],
+    backfills: [],
+  }
+}
+
+pub fn make_job(
+id: String,
+cron_expr: String,
+priority: Int,
+deps: List<String>,
+sla_ms: Int
+) : JobSpec {
+  return JobSpec {
+    id: id,
+    cron_expr: cron_expr,
+    priority: priority,
+    deps: deps,
+    sla_ms: sla_ms,
+    retry: default_retry_policy(),
+    status: "queued",
+    attempts: 0,
+    next_run_ms: 0,
+    started_ms: 0,
+  }
+}
+
+pub fn register_job(sched: SchedulerState, job: JobSpec) : SchedulerState {
+  let exists_flag = map_get(sched.jobs, job.id).is_some()
+  let jobs = map_set(sched.jobs, job.id, job)
+  let order = if exists_flag { sched.job_order } else { push(sched.job_order, job.id) }
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token,
+    jobs: jobs,
+    job_order: order,
+    leases: sched.leases,
+    lease_workers: sched.lease_workers,
+    dlq: sched.dlq,
+    backfills: sched.backfills,
+  }
+}
+
+pub fn can_dispatch_dag(sched: SchedulerState, job_id: String) : Bool {
+  match map_get(sched.jobs, job_id) {
+    Option::None => false,
+    Option::Some(job) => {
+      let i = 0
+      while i < len(job.deps) {
+        let dep_id = job.deps[i]
+        let dep_ok = match map_get(sched.jobs, dep_id) {
+          Option::None => false,
+          Option::Some(dep_job) => dep_job.status == "completed",
+        }
+        if !dep_ok {
+          return false
+        }
+        let i = i + 1
+      }
+      true
+    },
+  }
+}
+
+pub fn compute_retry_delay_ms(policy: RetryPolicy, attempt: Int) : Int {
+  if attempt <= 0 {
+    return policy.base_delay_ms
+  }
+  let delay = policy.base_delay_ms
+  let step = 0
+  while step < attempt {
+    let next_d = delay * policy.backoff_factor
+    let delay = if next_d > policy.max_delay_ms { policy.max_delay_ms } else { next_d }
+    let step = if next_d > policy.max_delay_ms { attempt } else { step + 1 }
+  }
+  return delay
+}
+
+pub fn pick_highest_priority_ready(sched: SchedulerState, now_ms: Int) : Option<String> {
+  let best_id = ""
+  let best_prio = -1000000
+  let found = false
+  let i = 0
+  while i < len(sched.job_order) {
+    let jid = sched.job_order[i]
+    let cand_opt = map_get(sched.jobs, jid)
+    let is_better = match cand_opt {
+      Option::None => false,
+      Option::Some(job) => if job.status == "queued" {
+        if job.next_run_ms <= now_ms {
+          if can_dispatch_dag(sched, jid) {
+            !found || job.priority > best_prio
+          } else { false }
+        } else { false }
+      } else { false },
+    }
+    let best_id = if is_better { jid } else { best_id }
+    let best_prio = if is_better {
+      match cand_opt { Option::Some(job) => job.priority, Option::None => best_prio }
+    } else { best_prio }
+    let found = found || is_better
+    let i = i + 1
+  }
+  if found {
+    return Option::Some(best_id)
+  }
+  return Option::None
+}
+
+pub fn grant_worker_lease(
+sched: SchedulerState,
+worker_id: String,
+job_id: String,
+now_ms: Int
+) : Option<WorkerLease> {
+  if len(sched.lease_workers) >= sched.max_leases {
+    return Option::None
+  }
+  if map_get(sched.leases, worker_id).is_some() {
+    return Option::None
+  }
+  let lease = WorkerLease {
+    worker_id: worker_id,
+    job_id: job_id,
+    acquired_ms: now_ms,
+    expires_ms: now_ms + sched.lease_ttl_ms,
+    fencing_token: sched.next_fencing_token,
+  }
+  return Option::Some(lease)
+}
+
+pub fn commit_lease_and_start(
+sched: SchedulerState,
+lease: WorkerLease,
+now_ms: Int
+) : SchedulerState {
+  let leases = map_set(sched.leases, lease.worker_id, lease)
+  let workers = push(sched.lease_workers, lease.worker_id)
+  let jobs = match map_get(sched.jobs, lease.job_id) {
+    Option::None => sched.jobs,
+    Option::Some(job) => {
+      let updated = JobSpec {
+        id: job.id,
+        cron_expr: job.cron_expr,
+        priority: job.priority,
+        deps: job.deps,
+        sla_ms: job.sla_ms,
+        retry: job.retry,
+        status: "running",
+        attempts: job.attempts + 1,
+        next_run_ms: job.next_run_ms,
+        started_ms: now_ms,
+      }
+      map_set(sched.jobs, lease.job_id, updated)
+    },
+  }
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token + 1,
+    jobs: jobs,
+    job_order: sched.job_order,
+    leases: leases,
+    lease_workers: workers,
+    dlq: sched.dlq,
+    backfills: sched.backfills,
+  }
+}
+
+pub fn renew_lease(sched: SchedulerState, worker_id: String, now_ms: Int) : SchedulerState {
+  match map_get(sched.leases, worker_id) {
+    Option::None => sched,
+    Option::Some(lease) => {
+      let renewed = WorkerLease {
+        worker_id: lease.worker_id,
+        job_id: lease.job_id,
+        acquired_ms: lease.acquired_ms,
+        expires_ms: now_ms + sched.lease_ttl_ms,
+        fencing_token: lease.fencing_token,
+      }
+      let leases = map_set(sched.leases, worker_id, renewed)
+      SchedulerState {
+        max_leases: sched.max_leases,
+        lease_ttl_ms: sched.lease_ttl_ms,
+        next_fencing_token: sched.next_fencing_token,
+        jobs: sched.jobs,
+        job_order: sched.job_order,
+        leases: leases,
+        lease_workers: sched.lease_workers,
+        dlq: sched.dlq,
+        backfills: sched.backfills,
+      }
+    },
+  }
+}
+
+pub fn complete_job_execution(
+sched: SchedulerState,
+worker_id: String,
+job_id: String
+) : SchedulerState {
+  let jobs = match map_get(sched.jobs, job_id) {
+    Option::None => sched.jobs,
+    Option::Some(job) => {
+      let done_job = JobSpec {
+        id: job.id,
+        cron_expr: job.cron_expr,
+        priority: job.priority,
+        deps: job.deps,
+        sla_ms: job.sla_ms,
+        retry: job.retry,
+        status: "completed",
+        attempts: job.attempts,
+        next_run_ms: job.next_run_ms,
+        started_ms: job.started_ms,
+      }
+      map_set(sched.jobs, job_id, done_job)
+    },
+  }
+  let new_workers: List<String> = []
+  let i = 0
+  while i < len(sched.lease_workers) {
+    let w = sched.lease_workers[i]
+    let new_workers = if w != worker_id { push(new_workers, w) } else { new_workers }
+    let i = i + 1
+  }
+  let new_leases = map_remove(sched.leases, worker_id)
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token,
+    jobs: jobs,
+    job_order: sched.job_order,
+    leases: new_leases,
+    lease_workers: new_workers,
+    dlq: sched.dlq,
+    backfills: sched.backfills,
+  }
+}
+
+pub fn handle_job_failure(
+sched: SchedulerState,
+worker_id: String,
+job_id: String,
+reason: String,
+now_ms: Int
+) : SchedulerState {
+  let job_opt = map_get(sched.jobs, job_id)
+  let jobs = match job_opt {
+    Option::None => sched.jobs,
+    Option::Some(job) => {
+      if job.attempts >= job.retry.max_attempts {
+        let failed_job = JobSpec {
+          id: job.id,
+          cron_expr: job.cron_expr,
+          priority: job.priority,
+          deps: job.deps,
+          sla_ms: job.sla_ms,
+          retry: job.retry,
+          status: "dlq",
+          attempts: job.attempts,
+          next_run_ms: job.next_run_ms,
+          started_ms: job.started_ms,
+        }
+        map_set(sched.jobs, job_id, failed_job)
+      } else {
+        let delay = compute_retry_delay_ms(job.retry, job.attempts)
+        let retry_job = JobSpec {
+          id: job.id,
+          cron_expr: job.cron_expr,
+          priority: job.priority,
+          deps: job.deps,
+          sla_ms: job.sla_ms,
+          retry: job.retry,
+          status: "queued",
+          attempts: job.attempts,
+          next_run_ms: now_ms + delay,
+          started_ms: 0,
+        }
+        map_set(sched.jobs, job_id, retry_job)
+      }
+    },
+  }
+  let dlq = match job_opt {
+    Option::None => sched.dlq,
+    Option::Some(job) => {
+      if job.attempts >= job.retry.max_attempts {
+        let entry = DeadLetterEntry {
+          job_id: job_id,
+          reason: reason,
+          failed_ms: now_ms,
+          attempts: job.attempts,
+        }
+        push(sched.dlq, entry)
+      } else {
+        sched.dlq
+      }
+    },
+  }
+  let new_workers: List<String> = []
+  let i = 0
+  while i < len(sched.lease_workers) {
+    let w = sched.lease_workers[i]
+    let new_workers = if w != worker_id { push(new_workers, w) } else { new_workers }
+    let i = i + 1
+  }
+  let new_leases = map_remove(sched.leases, worker_id)
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token,
+    jobs: jobs,
+    job_order: sched.job_order,
+    leases: new_leases,
+    lease_workers: new_workers,
+    dlq: dlq,
+    backfills: sched.backfills,
+  }
+}
+
+pub fn reap_expired_leases(sched: SchedulerState, now_ms: Int) : SchedulerState {
+  let active_workers: List<String> = []
+  let leases = sched.leases
+  let jobs = sched.jobs
+  let i = 0
+  while i < len(sched.lease_workers) {
+    let w = sched.lease_workers[i]
+    let l_opt = map_get(leases, w)
+    let expired = match l_opt {
+      Option::None => false,
+      Option::Some(lease) => lease.expires_ms <= now_ms,
+    }
+    let leases = if expired { map_remove(leases, w) } else { leases }
+    let jobs = if expired {
+      match l_opt {
+        Option::None => jobs,
+        Option::Some(lease) => match map_get(jobs, lease.job_id) {
+          Option::None => jobs,
+          Option::Some(job) => if job.status == "running" {
+            let requeued = JobSpec {
+              id: job.id,
+              cron_expr: job.cron_expr,
+              priority: job.priority,
+              deps: job.deps,
+              sla_ms: job.sla_ms,
+              retry: job.retry,
+              status: "queued",
+              attempts: job.attempts,
+              next_run_ms: now_ms,
+              started_ms: 0,
+            }
+            map_set(jobs, lease.job_id, requeued)
+          } else { jobs },
+        },
+      }
+    } else { jobs }
+    let active_workers = if expired { active_workers } else { push(active_workers, w) }
+    let i = i + 1
+  }
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token,
+    jobs: jobs,
+    job_order: sched.job_order,
+    leases: leases,
+    lease_workers: active_workers,
+    dlq: sched.dlq,
+    backfills: sched.backfills,
+  }
+}
+
+pub fn schedule_backfill(
+sched: SchedulerState,
+job_id: String,
+start_ts: Int,
+end_ts: Int,
+step_sec: Int
+) : SchedulerState {
+  if step_sec <= 0 {
+    return sched
+  }
+  let backfills = sched.backfills
+  let cur = start_ts
+  while cur <= end_ts {
+    let win = BackfillWindow {
+      job_id: job_id,
+      window_ts: cur,
+      dispatched: false,
+    }
+    let backfills = push(backfills, win)
+    let cur = cur + step_sec
+  }
+  return SchedulerState {
+    max_leases: sched.max_leases,
+    lease_ttl_ms: sched.lease_ttl_ms,
+    next_fencing_token: sched.next_fencing_token,
+    jobs: sched.jobs,
+    job_order: sched.job_order,
+    leases: sched.leases,
+    lease_workers: sched.lease_workers,
+    dlq: sched.dlq,
+    backfills: backfills,
+  }
+}
+
+pub fn check_sla_breach(job: JobSpec, now_ms: Int) : Bool {
+  if job.status != "running" {
+    return false
+  }
+  if job.sla_ms <= 0 {
+    return false
+  }
+  return (now_ms - job.started_ms) > job.sla_ms
+}

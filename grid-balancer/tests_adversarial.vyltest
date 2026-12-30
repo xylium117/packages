@@ -1,0 +1,39 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/grid-balancer`.
+
+use src::lib
+
+test pruned_grid_constraint_violations {
+  // Power mismatch exceeding MaxMismatchMw (1) -> pruned
+  record_grid_dispatch(1, 5, 0, 10)
+  assert DispatchTicks(1) == 0
+
+  // Thermal overload (> 0) -> pruned
+  record_grid_dispatch(1, 0, 2, 10)
+  assert DispatchTicks(2) == 0
+
+  // Frequency deviation exceeding MaxFreqDevMHz (200) -> pruned
+  record_grid_dispatch(1, 0, 0, 500)
+  assert DispatchTicks(3) == 0
+}
+
+test adversarial_invalid_grid_topologies {
+  let no_slack = [
+    GridBus { id: 0, kind: BusKind::PQLoad, gen_mw: 0.0, load_mw: 50.0, v_mag_pu: 1.0, theta_rad: 0.0 },
+    GridBus { id: 1, kind: BusKind::PQLoad, gen_mw: 0.0, load_mw: 50.0, v_mag_pu: 1.0, theta_rad: 0.0 },
+  ]
+  let lines = [
+    TransmissionLine { from_bus: 0, to_bus: 1, reactance_pu: 0.1, thermal_limit_mw: 100.0, in_service: true },
+  ]
+  assert solve_dc_load_flow(no_slack, lines, 100.0).is_none()
+
+  let bad_bess = BatteryStorage {
+    bus_id: 0,
+    soc_mwh: 50.0,
+    capacity_mwh: 100.0,
+    min_soc_mwh: 10.0,
+    max_charge_mw: 20.0,
+    max_discharge_mw: 20.0,
+    efficiency: 0.0,
+  }
+  assert dispatch_storage_agc(bad_bess, -10.0, 1.0).is_none()
+}

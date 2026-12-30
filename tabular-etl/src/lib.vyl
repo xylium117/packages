@@ -1,0 +1,616 @@
+/// `@veyll/tabular-etl` — Production CSV/JSON/Columnar ETL Pipeline (Weave).
+///
+/// Implements deterministic schema inference, row validation rules, primary-key
+/// deduplication, hash inner joins, column projection, numeric summarization,
+/// JSON record serialization, and end-to-end lineage tracking.
+
+use std::collections
+use std::csv
+use std::math
+use std::string
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state RowsIngested(t) : Int = 0
+state RowsRejected(t) : Int = 0
+state SchemaViolations(t) : Int = 0
+state LineageEvents(t) : Int = 0
+
+constraint NonNegativeIngested {
+  forall t: RowsIngested(t) >= 0
+}
+
+constraint NonNegativeRejected {
+  forall t: RowsRejected(t) >= 0
+}
+
+constraint ZeroSchemaViolations {
+  forall t: SchemaViolations(t) == 0
+}
+
+constraint LineageTracked {
+  forall t: LineageEvents(t) >= 0
+}
+
+branch record_etl_batch(ingested: Int, rejected: Int, violations: Int, lineage_delta: Int) {
+  commit ~> RowsIngested(t + 1) = RowsIngested(t) + ingested
+  commit ~> RowsRejected(t + 1) = RowsRejected(t) + rejected
+  commit ~> SchemaViolations(t + 1) = SchemaViolations(t) + violations
+  commit ~> LineageEvents(t + 1) = LineageEvents(t) + lineage_delta
+  revert ~> RowsIngested(t + 1) = RowsIngested(t)
+  revert ~> RowsRejected(t + 1) = RowsRejected(t)
+  revert ~> SchemaViolations(t + 1) = SchemaViolations(t)
+  revert ~> LineageEvents(t + 1) = LineageEvents(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum ColumnType {
+  IntType,
+  FloatType,
+  BoolType,
+  StringType,
+  NullableStringType,
+}
+
+pub struct ColumnSchema {
+  name: String,
+  col_type: ColumnType,
+  nullable: Bool,
+  min_len: Int,
+  max_len: Int,
+}
+
+pub struct TableSchema {
+  name: String,
+  columns: List<ColumnSchema>,
+  primary_key: String,
+}
+
+pub struct ValidationRule {
+  column_name: String,
+  allow_empty: Bool,
+  expected_type: ColumnType,
+  min_num: Float,
+  max_num: Float,
+}
+
+pub struct LineageEntry {
+  step_id: Int,
+  stage: String,
+  input_rows: Int,
+  output_rows: Int,
+  dropped_rows: Int,
+  note: String,
+}
+
+pub struct TabularDataset {
+  headers: List<String>,
+  rows: List<List<String>>,
+  schema: TableSchema,
+  lineage: List<LineageEntry>,
+}
+
+pub struct JoinResult {
+  headers: List<String>,
+  rows: List<List<String>>,
+  matched_count: Int,
+  unmatched_left: Int,
+}
+
+// ── String & Numeric Parsing Helpers ──────────────────────────────────────
+
+fn is_digit_char(c: String) : Bool {
+  return c == "0" || c == "1" || c == "2" || c == "3" || c == "4" || c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+}
+
+fn digit_val(c: String) : Int {
+  if c == "0" { return 0 }
+  if c == "1" { return 1 }
+  if c == "2" { return 2 }
+  if c == "3" { return 3 }
+  if c == "4" { return 4 }
+  if c == "5" { return 5 }
+  if c == "6" { return 6 }
+  if c == "7" { return 7 }
+  if c == "8" { return 8 }
+  if c == "9" { return 9 }
+  return 0
+}
+
+pub fn is_int_string(s: String) : Bool {
+  let n = s.len()
+  if n == 0 {
+    return false
+  }
+  let first = str_slice_chars(s, 0, 1)
+  if (first == "-" || first == "+") && n == 1 {
+    return false
+  }
+  let start = if first == "-" || first == "+" { 1 } else { 0 }
+  for i in start..n {
+    if !is_digit_char(str_slice_chars(s, i, i + 1)) {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn is_float_string(s: String) : Bool {
+  let n = s.len()
+  if n == 0 {
+    return false
+  }
+  let first = str_slice_chars(s, 0, 1)
+  if (first == "-" || first == "+") && n == 1 {
+    return false
+  }
+  let start = if first == "-" || first == "+" { 1 } else { 0 }
+  let dots = 0
+  let digits = 0
+  for i in start..n {
+    let ch = str_slice_chars(s, i, i + 1)
+    if ch != "." && !is_digit_char(ch) {
+      return false
+    }
+    let dots = if ch == "." { dots + 1 } else { dots }
+    if dots > 1 {
+      return false
+    }
+    let digits = if is_digit_char(ch) { digits + 1 } else { digits }
+  }
+  return digits > 0 && dots == 1
+}
+
+pub fn parse_float_safe(s: String) : Option<Float> {
+  if !is_int_string(s) && !is_float_string(s) {
+    return Option::None
+  }
+  let n = s.len()
+  let first = str_slice_chars(s, 0, 1)
+  let neg = first == "-"
+  let start = if first == "-" || first == "+" { 1 } else { 0 }
+  let int_part = 0.0
+  let frac_part = 0.0
+  let frac_scale = 0.1
+  let seen_dot = false
+  for i in start..n {
+    let ch = str_slice_chars(s, i, i + 1)
+    let is_dot = ch == "."
+    let d = if is_dot { 0.0 } else { int_to_float(digit_val(ch)) }
+    let int_part = if !is_dot && !seen_dot { int_part * 10.0 + d } else { int_part }
+    let frac_part = if !is_dot && seen_dot { frac_part + d * frac_scale } else { frac_part }
+    let frac_scale = if !is_dot && seen_dot { frac_scale * 0.1 } else { frac_scale }
+    let seen_dot = if is_dot { true } else { seen_dot }
+  }
+  let res = int_part + frac_part
+  if neg {
+    return Option::Some(-res)
+  }
+  return Option::Some(res)
+}
+
+pub fn split_delimited_line(line: String, delim: String) : List<String> {
+  let fields : List<String> = []
+  let curr = ""
+  let in_quotes = false
+  let n = line.len()
+  for i in 0..n {
+    let ch = str_slice_chars(line, i, i + 1)
+    let is_q = ch == "\""
+    let is_sep = ch == delim && !in_quotes
+    let fields = if is_sep { push(fields, curr) } else { fields }
+    let curr = if is_q { curr } else if is_sep { "" } else { curr + ch }
+    let in_quotes = if is_q { !in_quotes } else { in_quotes }
+  }
+  let fields = push(fields, curr)
+  return fields
+}
+
+// ── Schema Inference & Type Widening ──────────────────────────────────────
+
+pub fn infer_cell_type(val: String) : ColumnType {
+  if val == "" {
+    return ColumnType::NullableStringType
+  }
+  if val == "true" || val == "false" {
+    return ColumnType::BoolType
+  }
+  if is_int_string(val) {
+    return ColumnType::IntType
+  }
+  if is_float_string(val) {
+    return ColumnType::FloatType
+  }
+  return ColumnType::StringType
+}
+
+fn type_rank(t: ColumnType) : Int {
+  return match t {
+    ColumnType::NullableStringType => 0,
+    ColumnType::BoolType => 1,
+    ColumnType::IntType => 2,
+    ColumnType::FloatType => 3,
+    ColumnType::StringType => 4,
+  }
+}
+
+pub fn widen_column_type(a: ColumnType, b: ColumnType) : ColumnType {
+  let ra = type_rank(a)
+  let rb = type_rank(b)
+  if ra == 0 { return b }
+  if rb == 0 { return a }
+  if ra == rb { return a }
+  if (ra == 2 && rb == 3) || (ra == 3 && rb == 2) {
+    return ColumnType::FloatType
+  }
+  return ColumnType::StringType
+}
+
+pub fn infer_schema(
+name: String,
+headers: List<String>,
+rows: List<List<String>>,
+pk: String
+) : Option<TableSchema> {
+  let num_cols = headers.len()
+  if num_cols == 0 {
+    return Option::None
+  }
+  let cols : List<ColumnSchema> = []
+  for c in 0..num_cols {
+    let inferred = ColumnType::NullableStringType
+    let nullable = false
+    let min_l = 1000000
+    let max_l = 0
+    for r in 0..rows.len() {
+      let row = rows[r]
+      let has_cell = c < row.len()
+      let cell = if has_cell { row[c] } else { "" }
+      let clen = cell.len()
+      let nullable = if !has_cell || clen == 0 { true } else { nullable }
+      let min_l = if has_cell && clen < min_l { clen } else { min_l }
+      let max_l = if has_cell && clen > max_l { clen } else { max_l }
+      let inferred = if has_cell { widen_column_type(inferred, infer_cell_type(cell)) } else { inferred }
+    }
+    let min_l = if rows.len() == 0 { 0 } else { min_l }
+    let cols = push(cols, ColumnSchema {
+      name: headers[c],
+      col_type: inferred,
+      nullable: nullable,
+      min_len: min_l,
+      max_len: max_l,
+    })
+  }
+  return Option::Some(TableSchema {
+    name: name,
+    columns: cols,
+    primary_key: pk,
+  })
+}
+
+// ── CSV Ingestion ─────────────────────────────────────────────────────────
+
+pub fn parse_csv_lines(
+lines: List<String>,
+delimiter: String,
+table_name: String,
+pk: String
+) : Option<TabularDataset> {
+  if lines.len() == 0 {
+    return Option::None
+  }
+  let headers = split_delimited_line(lines[0], delimiter)
+  let num_cols = headers.len()
+  if num_cols == 0 {
+    return Option::None
+  }
+  let rows : List<List<String>> = []
+  for i in 1..lines.len() {
+    let line = lines[i]
+    let parsed = if line.len() > 0 { split_delimited_line(line, delimiter) } else { [] }
+    let rows = if line.len() > 0 && parsed.len() == num_cols { push(rows, parsed) } else { rows }
+  }
+  let schema_opt = infer_schema(table_name, headers, rows, pk)
+  return match schema_opt {
+    Option::Some(sch) => Option::Some(TabularDataset {
+      headers: headers,
+      rows: rows,
+      schema: sch,
+      lineage: [LineageEntry {
+        step_id: 1,
+        stage: "ingest_csv",
+        input_rows: lines.len() - 1,
+        output_rows: rows.len(),
+        dropped_rows: (lines.len() - 1) - rows.len(),
+        note: table_name,
+      }],
+    }),
+    Option::None => Option::None,
+  }
+}
+
+// ── Column Lookup & Validation ────────────────────────────────────────────
+
+pub fn find_column_index(headers: List<String>, col_name: String) : Option<Int> {
+  for i in 0..headers.len() {
+    if headers[i] == col_name {
+      return Option::Some(i)
+    }
+  }
+  return Option::None
+}
+
+fn check_rule_on_cell(cell: String, rule: ValidationRule) : Bool {
+  if cell == "" {
+    return rule.allow_empty
+  }
+  return match rule.expected_type {
+    ColumnType::IntType => {
+      if !is_int_string(cell) {
+        false
+      } else {
+        match parse_float_safe(cell) {
+          Option::Some(v) => v >= rule.min_num && v <= rule.max_num,
+          Option::None => false,
+        }
+      }
+    },
+    ColumnType::FloatType => {
+      match parse_float_safe(cell) {
+        Option::Some(v) => v >= rule.min_num && v <= rule.max_num,
+        Option::None => false,
+      }
+    },
+    ColumnType::BoolType => cell == "true" || cell == "false",
+    ColumnType::StringType => true,
+    ColumnType::NullableStringType => true,
+  }
+}
+
+pub fn validate_dataset(ds: TabularDataset, rules: List<ValidationRule>) : TabularDataset {
+  let valid_rows : List<List<String>> = []
+  let in_count = ds.rows.len()
+  for r in 0..in_count {
+    let row = ds.rows[r]
+    let ok = true
+    for k in 0..rules.len() {
+      let rule = rules[k]
+      let idx_opt = find_column_index(ds.headers, rule.column_name)
+      let rule_ok = match idx_opt {
+        Option::Some(idx) => {
+          if idx < row.len() {
+            check_rule_on_cell(row[idx], rule)
+          } else {
+            false
+          }
+        },
+        Option::None => false,
+      }
+      let ok = if !rule_ok { false } else { ok }
+    }
+    let valid_rows = if ok { push(valid_rows, row) } else { valid_rows }
+  }
+  let out_count = valid_rows.len()
+  let next_step = ds.lineage.len() + 1
+  let new_lineage = push(ds.lineage, LineageEntry {
+    step_id: next_step,
+    stage: "validate",
+    input_rows: in_count,
+    output_rows: out_count,
+    dropped_rows: in_count - out_count,
+    note: "validation_rules_applied",
+  })
+  return TabularDataset {
+    headers: ds.headers,
+    rows: valid_rows,
+    schema: ds.schema,
+    lineage: new_lineage,
+  }
+}
+
+// ── Deduplication & Joins ─────────────────────────────────────────────────
+
+pub fn deduplicate_by_key(ds: TabularDataset, key_col: String) : Option<TabularDataset> {
+  let idx_opt = find_column_index(ds.headers, key_col)
+  let key_idx = match idx_opt {
+    Option::Some(i) => i,
+    Option::None => -1,
+  }
+  if key_idx < 0 {
+    return Option::None
+  }
+  let seen = map_new()
+  let dedup_rows : List<List<String>> = []
+  let in_count = ds.rows.len()
+  for r in 0..in_count {
+    let row = ds.rows[r]
+    let key = row[key_idx]
+    let already = map_get(seen, key).is_some()
+    let seen = if !already { map_insert(seen, key, r) } else { seen }
+    let dedup_rows = if !already { push(dedup_rows, row) } else { dedup_rows }
+  }
+  let out_count = dedup_rows.len()
+  let new_lineage = push(ds.lineage, LineageEntry {
+    step_id: ds.lineage.len() + 1,
+    stage: "deduplicate",
+    input_rows: in_count,
+    output_rows: out_count,
+    dropped_rows: in_count - out_count,
+    note: key_col,
+  })
+  return Option::Some(TabularDataset {
+    headers: ds.headers,
+    rows: dedup_rows,
+    schema: ds.schema,
+    lineage: new_lineage,
+  })
+}
+
+fn build_joined_row(lrow: List<String>, rrow: List<String>, rk: Int) : List<String> {
+  let combined : List<String> = []
+  for c in 0..lrow.len() {
+    let combined = push(combined, lrow[c])
+  }
+  for c in 0..rrow.len() {
+    let combined = if c != rk { push(combined, rrow[c]) } else { combined }
+  }
+  return combined
+}
+
+pub fn inner_join(
+left: TabularDataset,
+right: TabularDataset,
+left_key: String,
+right_key: String
+) : Option<JoinResult> {
+  let lk_opt = find_column_index(left.headers, left_key)
+  let rk_opt = find_column_index(right.headers, right_key)
+  let lk = match lk_opt {
+    Option::Some(i) => i,
+    Option::None => -1,
+  }
+  let rk = match rk_opt {
+    Option::Some(i) => i,
+    Option::None => -1,
+  }
+  if lk < 0 || rk < 0 {
+    return Option::None
+  }
+  let right_index = map_new()
+  for r in 0..right.rows.len() {
+    let rkey = right.rows[r][rk]
+    let right_index = if map_get(right_index, rkey).is_none() {
+      map_insert(right_index, rkey, r)
+    } else {
+      right_index
+    }
+  }
+  let joined_headers : List<String> = []
+  for h in 0..left.headers.len() {
+    let joined_headers = push(joined_headers, left.headers[h])
+  }
+  for h in 0..right.headers.len() {
+    let joined_headers = if h != rk { push(joined_headers, right.headers[h]) } else { joined_headers }
+  }
+  let joined_rows : List<List<String>> = []
+  let matched = 0
+  let unmatched = 0
+  for l in 0..left.rows.len() {
+    let lrow = left.rows[l]
+    let lval = lrow[lk]
+    let r_opt = map_get(right_index, lval)
+    let matched = if r_opt.is_some() { matched + 1 } else { matched }
+    let unmatched = if r_opt.is_none() { unmatched + 1 } else { unmatched }
+    let joined_rows = match r_opt {
+      Option::Some(r_idx) => push(joined_rows, build_joined_row(lrow, right.rows[r_idx], rk)),
+      Option::None => joined_rows,
+    }
+  }
+  return Option::Some(JoinResult {
+    headers: joined_headers,
+    rows: joined_rows,
+    matched_count: matched,
+    unmatched_left: unmatched,
+  })
+}
+
+// ── Projection, Statistics & JSON Export ──────────────────────────────────
+
+pub fn project_columns(ds: TabularDataset, cols: List<String>) : Option<TabularDataset> {
+  let idxs : List<Int> = []
+  for i in 0..cols.len() {
+    let idx_opt = find_column_index(ds.headers, cols[i])
+    let idx = match idx_opt {
+      Option::Some(v) => v,
+      Option::None => -1,
+    }
+    if idx < 0 {
+      return Option::None
+    }
+    let idxs = push(idxs, idx)
+  }
+  let proj_rows : List<List<String>> = []
+  for r in 0..ds.rows.len() {
+    let row = ds.rows[r]
+    let out_row : List<String> = []
+    for k in 0..idxs.len() {
+      let out_row = push(out_row, row[idxs[k]])
+    }
+    let proj_rows = push(proj_rows, out_row)
+  }
+  let schema_opt = infer_schema(ds.schema.name, cols, proj_rows, ds.schema.primary_key)
+  return match schema_opt {
+    Option::Some(sch) => Option::Some(TabularDataset {
+      headers: cols,
+      rows: proj_rows,
+      schema: sch,
+      lineage: push(ds.lineage, LineageEntry {
+        step_id: ds.lineage.len() + 1,
+        stage: "project",
+        input_rows: ds.rows.len(),
+        output_rows: proj_rows.len(),
+        dropped_rows: 0,
+        note: "column_projection",
+      }),
+    }),
+    Option::None => Option::None,
+  }
+}
+
+pub fn summarize_column_stats(ds: TabularDataset, col_name: String) : Option<Map<String, Float>> {
+  let idx_opt = find_column_index(ds.headers, col_name)
+  let idx = match idx_opt {
+    Option::Some(v) => v,
+    Option::None => -1,
+  }
+  if idx < 0 || ds.rows.len() == 0 {
+    return Option::None
+  }
+  let count = 0
+  let sum = 0.0
+  let min_v = 1000000000.0
+  let max_v = -1000000000.0
+  for r in 0..ds.rows.len() {
+    let val_opt = parse_float_safe(ds.rows[r][idx])
+    let count = if val_opt.is_some() { count + 1 } else { count }
+    let sum = match val_opt {
+      Option::Some(v) => sum + v,
+      Option::None => sum,
+    }
+    let min_v = match val_opt {
+      Option::Some(v) => if v < min_v { v } else { min_v },
+      Option::None => min_v,
+    }
+    let max_v = match val_opt {
+      Option::Some(v) => if v > max_v { v } else { max_v },
+      Option::None => max_v,
+    }
+  }
+  if count == 0 {
+    return Option::None
+  }
+  let stats = map_new()
+  let stats = map_insert(stats, "count", int_to_float(count))
+  let stats = map_insert(stats, "sum", sum)
+  let stats = map_insert(stats, "min", min_v)
+  let stats = map_insert(stats, "max", max_v)
+  let stats = map_insert(stats, "mean", sum / int_to_float(count))
+  return Option::Some(stats)
+}
+
+pub fn to_json_records(ds: TabularDataset) : String {
+  let out = "["
+  for r in 0..ds.rows.len() {
+    let out = if r > 0 { out + "," } else { out }
+    let row = ds.rows[r]
+    let obj = "{"
+    for c in 0..ds.headers.len() {
+      let obj = if c > 0 { obj + "," } else { obj }
+      let obj = obj + "\"" + ds.headers[c] + "\":\"" + row[c] + "\""
+    }
+    let obj = obj + "}"
+    let out = out + obj
+  }
+  return out + "]"
+}

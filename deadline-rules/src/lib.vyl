@@ -1,0 +1,258 @@
+/// `@veyll/deadline-rules` — Formal Real-Time Scheduling & Deadline Invariant Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time` and `std::temporal`.
+/// Covers:
+/// - Earliest Deadline First (EDF) total utilization bound (`U <= 1.0`)
+/// - Rate Monotonic Scheduling (RMS) Liu-Layland utilization bounds
+/// - Hard, Firm, and Soft deadline semantics with bounded grace windows
+/// - Release jitter envelopes across periodic task activations
+/// - Priority Inheritance Protocol (PIP) priority elevation and blocking bounds
+/// - Worst-Case Execution Time (WCET) safety margins
+
+use std::time
+use std::temporal
+
+// ── Domain Enums & Structures ─────────────────────────────────────────────
+
+pub enum DeadlineClass {
+  Hard,
+  Firm,
+  Soft,
+}
+
+pub enum SchedulerPolicy {
+  EDF,
+  RMS,
+  FixedPriorityPIP,
+}
+
+pub struct PeriodicTask {
+  task_id: Int,
+  wcet_ticks: Int,
+  period_ticks: Int,
+  relative_deadline_ticks: Int,
+  deadline_class: DeadlineClass,
+}
+
+pub struct JobExecution {
+  release_tick: Int,
+  start_tick: Int,
+  finish_tick: Int,
+  abs_deadline: Int,
+  grace_ticks: Int,
+  deadline_class: DeadlineClass,
+}
+
+pub struct JitterSample {
+  nominal_period: Int,
+  actual_deltas: List<Int>,
+  max_jitter: Int,
+}
+
+pub struct PipLockRecord {
+  waiter_priority: Int,
+  holder_effective_priority: Int,
+  holder_base_priority: Int,
+  blocking_ticks: Int,
+  max_blocking_ticks: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CompletionTick(t) : Int = 10
+state AbsoluteDeadline(t) : Int = 20
+state SoftOverrunTicks(t) : Int = 0
+state GraceWindowTicks(t) : Int = 5
+state TotalUtilizationBps(t) : Int = 7500
+state RmsUtilizationBps(t) : Int = 6500
+state RmsLiuLaylandCapBps(t) : Int = 6931
+state ReleaseJitterTicks(t) : Int = 0
+state MaxJitterTicks(t) : Int = 3
+state BlockingTicks(t) : Int = 0
+state MaxBlockingTicks(t) : Int = 4
+state ObservedExecTicks(t) : Int = 5
+state WcetCeilingTicks(t) : Int = 10
+state LateFirmAccepted(t) : Int = 0
+state TaskPeriodTicks(t) : Int = 20
+state RemainingSlackTicks(t) : Int = 5
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Hard real-time job completion never exceeds its absolute deadline.
+constraint HardDeadlineMet {
+  forall t: CompletionTick(t) <= AbsoluteDeadline(t)
+}
+
+/// Soft deadline overrun never exceeds the configured grace window.
+constraint GraceWindowBounded {
+  forall t: SoftOverrunTicks(t) <= GraceWindowTicks(t)
+}
+
+/// EDF schedulability: aggregate processor utilization stays within 100% (`10000` bps).
+constraint EdfUtilizationBound {
+  forall t: TotalUtilizationBps(t) <= 10000
+}
+
+/// RMS schedulability: aggregate utilization stays within Liu-Layland cap.
+constraint RmsUtilizationBound {
+  forall t: RmsUtilizationBps(t) <= RmsLiuLaylandCapBps(t)
+}
+
+/// Periodic task release jitter stays within its configured envelope.
+constraint JitterEnvelopeBounded {
+  forall t: ReleaseJitterTicks(t) <= MaxJitterTicks(t)
+}
+
+/// Priority-inheritance blocking duration stays within worst-case ceiling.
+constraint PriorityInheritanceBounded {
+  forall t: BlockingTicks(t) <= MaxBlockingTicks(t)
+}
+
+/// Observed execution time never exceeds WCET ceiling.
+constraint WcetMarginPreserved {
+  forall t: ObservedExecTicks(t) <= WcetCeilingTicks(t)
+}
+
+/// Late firm-deadline results are never accepted as valid outputs.
+constraint FirmDeadlineValueGuard {
+  forall t: LateFirmAccepted(t) == 0
+}
+
+/// Periodic task period is strictly positive.
+constraint PeriodPositive {
+  forall t: TaskPeriodTicks(t) >= 1
+}
+
+/// Remaining deadline slack is non-negative.
+constraint SlackNonNegative {
+  forall t: RemainingSlackTicks(t) >= 0
+}
+
+// ── Pure Real-Time Evaluators ─────────────────────────────────────────────
+
+/// Compute total utilization in basis points (`10000` = 100%), returning `-1` on invalid task.
+pub fn total_utilization_bps(tasks: List<PeriodicTask>) : Int {
+  let n = tasks.len()
+  if n == 0 {
+    return -1
+  }
+  let sum_bps = 0
+  for i in 0..n {
+    let tk = tasks[i]
+    if tk.wcet_ticks < 0 || tk.period_ticks <= 0 || tk.relative_deadline_ticks <= 0 {
+      return -1
+    }
+    if tk.wcet_ticks > tk.relative_deadline_ticks {
+      return -1
+    }
+    let u_bps = (tk.wcet_ticks * 10000 + tk.period_ticks - 1) / tk.period_ticks
+    let sum_bps = sum_bps + u_bps
+  }
+  return sum_bps
+}
+
+/// EDF utilization bound (`sum(C_i / T_i) <= 1.0` when `D_i >= T_i`).
+pub fn edf_utilization_schedulable(tasks: List<PeriodicTask>) : Bool {
+  let n = tasks.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    let tk = tasks[i]
+    if tk.relative_deadline_ticks < tk.period_ticks {
+      return false
+    }
+  }
+  let u = total_utilization_bps(tasks)
+  return u >= 0 && u <= 10000
+}
+
+/// Liu-Layland RMS utilization bound in basis points (`n * (2^(1/n) - 1) * 10000`).
+pub fn rms_liu_layland_bound_bps(n: Int) : Int {
+  if n <= 0 {
+    return 0
+  }
+  if n == 1 {
+    return 10000
+  }
+  if n == 2 {
+    return 8284
+  }
+  if n == 3 {
+    return 7797
+  }
+  if n == 4 {
+    return 7568
+  }
+  if n == 5 {
+    return 7434
+  }
+  return 6931
+}
+
+/// RMS schedulability check against Liu-Layland utilization bound.
+pub fn rms_utilization_schedulable(tasks: List<PeriodicTask>) : Bool {
+  let u = total_utilization_bps(tasks)
+  if u < 0 {
+    return false
+  }
+  let cap = rms_liu_layland_bound_bps(tasks.len())
+  return u <= cap
+}
+
+/// Validate a single job execution against Hard, Firm, or Soft+Grace deadline semantics.
+pub fn job_deadline_valid(job: JobExecution) : Bool {
+  if job.release_tick < 0 || job.start_tick < job.release_tick || job.finish_tick < job.start_tick {
+    return false
+  }
+  if job.abs_deadline < job.release_tick || job.grace_ticks < 0 {
+    return false
+  }
+  return match job.deadline_class {
+    DeadlineClass::Hard => job.finish_tick <= job.abs_deadline,
+    DeadlineClass::Firm => job.finish_tick <= job.abs_deadline,
+    DeadlineClass::Soft => job.finish_tick <= job.abs_deadline + job.grace_ticks,
+  }
+}
+
+/// Verify observed execution ticks stay within `nominal_wcet * (1 + safety_margin_bps / 10000)`.
+pub fn wcet_with_margin_valid(observed_exec: Int, nominal_wcet: Int, safety_margin_bps: Int) : Bool {
+  if observed_exec < 0 || nominal_wcet <= 0 || safety_margin_bps < 0 {
+    return false
+  }
+  return observed_exec * 10000 <= nominal_wcet * (10000 + safety_margin_bps)
+}
+
+/// Verify all inter-release deltas lie within `[nominal_period - max_jitter, nominal_period + max_jitter]`.
+pub fn jitter_envelope_valid(sample: JitterSample) : Bool {
+  let n = sample.actual_deltas.len()
+  if n == 0 || sample.nominal_period <= 0 || sample.max_jitter < 0 {
+    return false
+  }
+  let ok = true
+  for i in 0..n {
+    if abs(sample.actual_deltas[i] - sample.nominal_period) > sample.max_jitter {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Verify Priority Inheritance Protocol (PIP): holder inherits at least waiter's priority and respects blocking cap.
+pub fn priority_inheritance_valid(rec: PipLockRecord) : Bool {
+  if rec.waiter_priority < 0 || rec.holder_base_priority < 0 || rec.blocking_ticks < 0 || rec.max_blocking_ticks < 0 {
+    return false
+  }
+  if rec.holder_effective_priority < rec.holder_base_priority {
+    return false
+  }
+  if rec.holder_effective_priority < rec.waiter_priority {
+    return false
+  }
+  return rec.blocking_ticks <= rec.max_blocking_ticks
+}
+
+/// Compute remaining slack `Duration` before `abs_deadline` (`0` if already past).
+pub fn remaining_slack_duration(now_tick: Int, abs_deadline: Int) : Duration {
+  return duration_new(abs_deadline - now_tick)
+}

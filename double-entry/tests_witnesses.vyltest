@@ -1,0 +1,133 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/double-entry`.
+
+use std::decimal
+use src::lib
+
+branch post_revenue_cash(amt: Int) {
+  commit ~> Assets(t + 1) = Assets(t) + amt
+  commit ~> NetIncome(t + 1) = NetIncome(t) + amt
+  commit ~> TotalDebits(t + 1) = TotalDebits(t) + amt
+  commit ~> TotalCredits(t + 1) = TotalCredits(t) + amt
+  revert ~> Assets(t + 1) = Assets(t)
+  revert ~> NetIncome(t + 1) = NetIncome(t)
+  revert ~> TotalDebits(t + 1) = TotalDebits(t)
+  revert ~> TotalCredits(t + 1) = TotalCredits(t)
+}
+
+test witness_temporal_posting_verified {
+  post_revenue_cash(2500)
+  assert Assets(1) == Liabilities(1) + Equity(1) + NetIncome(1)
+  assert TotalDebits(1) == TotalCredits(1)
+}
+
+test witness_journal_entry_and_coa {
+  assert coa_code_matches_class(1010, AccountClass::Asset)
+  assert coa_code_matches_class(2010, AccountClass::Liability)
+  assert coa_code_matches_class(3010, AccountClass::Equity)
+  assert coa_code_matches_class(4010, AccountClass::Revenue)
+  assert coa_code_matches_class(5010, AccountClass::Expense)
+
+  let dr = JournalLine {
+    account_code: 1010,
+    side: EntrySide::Debit,
+    amount: decimal_cents(50000),
+    currency_code: 840,
+    functional_amount: decimal_cents(50000),
+    fx_rate: decimal_from_int(1),
+    entity_id: 1,
+    counterparty_entity_id: 0,
+  }
+  let cr = JournalLine {
+    account_code: 4010,
+    side: EntrySide::Credit,
+    amount: decimal_cents(50000),
+    currency_code: 840,
+    functional_amount: decimal_cents(50000),
+    fx_rate: decimal_from_int(1),
+    entity_id: 1,
+    counterparty_entity_id: 0,
+  }
+  let entry = JournalEntry {
+    entry_id: 1001,
+    period_id: 202601,
+    period_status: PeriodStatus::Open,
+    standard: AccountingStandard::US_GAAP,
+    is_adjusting: false,
+    is_reversing: false,
+    lines: [dr, cr],
+  }
+  assert journal_entry_valid(entry)
+  assert single_currency_entry_balanced(entry)
+}
+
+test witness_multi_currency_fx_and_intercompany {
+  let fx = FxPosition {
+    account_code: 1100,
+    is_monetary: true,
+    foreign_balance: decimal_cents(100000),
+    carrying_functional: decimal_cents(108000),
+    closing_rate: decimal_new(110, 2),
+    historical_rate: decimal_new(108, 2),
+    booked_fx_gain_loss: decimal_cents(2000),
+  }
+  assert fx_revaluation_valid(fx)
+
+  let non_mon = FxPosition {
+    account_code: 1500,
+    is_monetary: false,
+    foreign_balance: decimal_cents(100000),
+    carrying_functional: decimal_cents(108000),
+    closing_rate: decimal_new(110, 2),
+    historical_rate: decimal_new(108, 2),
+    booked_fx_gain_loss: decimal_zero(),
+  }
+  assert fx_revaluation_valid(non_mon)
+
+  let ic = IntercompanyPair {
+    entity_a: 1,
+    entity_b: 2,
+    receivable_a: decimal_cents(75000),
+    payable_b: decimal_cents(75000),
+    revenue_a: decimal_cents(120000),
+    expense_b: decimal_cents(120000),
+    unrealized_profit: decimal_cents(5000),
+  }
+  assert intercompany_elimination_valid(ic)
+}
+
+test witness_accrual_close_and_jurisdictions {
+  let acc = AccrualSchedule {
+    accrual_id: 42,
+    period_origin: 202601,
+    period_reversal: 202602,
+    accrued_amount: decimal_cents(15000),
+    reversed_amount: decimal_cents(-15000),
+    is_reversed: true,
+  }
+  assert accrual_reversal_valid(acc)
+
+  let snap = PeriodCloseSnapshot {
+    opening_retained_earnings: decimal_cents(500000),
+    total_revenue: decimal_cents(200000),
+    total_expenses: decimal_cents(140000),
+    dividends_declared: decimal_cents(10000),
+    oci_adjustment: decimal_cents(3000),
+    closing_retained_earnings: decimal_cents(550000),
+    standard: AccountingStandard::IFRS,
+  }
+  assert period_close_valid(snap)
+  assert accounting_equation_holds(
+    decimal_cents(100000),
+    decimal_cents(40000),
+    decimal_cents(50000),
+    decimal_cents(30000),
+    decimal_cents(20000),
+  )
+  assert contra_account_valid(decimal_cents(50000), decimal_cents(12000))
+  assert subledger_reconciled(decimal_cents(30000), [decimal_cents(10000), decimal_cents(20000)])
+  assert inventory_lifo_permitted(AccountingStandard::US_GAAP)
+  assert !inventory_lifo_permitted(AccountingStandard::IFRS)
+  assert impairment_reversal_permitted(AccountingStandard::IFRS, false)
+  assert !impairment_reversal_permitted(AccountingStandard::US_GAAP, false)
+  assert !impairment_reversal_permitted(AccountingStandard::IFRS, true)
+}

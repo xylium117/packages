@@ -1,0 +1,77 @@
+/// Integration tests for `@veyll/treasury-ops`.
+
+use src::lib
+
+fn sum_routed(allocs: List<RailAllocation>) : Int {
+  let total = 0
+  for i in 0..allocs.len() {
+    let total = total + allocs[i].routed_cents
+  }
+  return total
+}
+
+test cash_pool_sweep_conserves_total_cash {
+  let accounts: List<TreasuryAccount> = [
+    TreasuryAccount { account_id: "SRC-1", currency: "USD", role: AccountRole::SweepSource, balance_cents: 500000, min_buffer_cents: 100000 },
+    TreasuryAccount { account_id: "SRC-2", currency: "USD", role: AccountRole::SweepSource, balance_cents: 250000, min_buffer_cents: 100000 },
+    TreasuryAccount { account_id: "HQ", currency: "USD", role: AccountRole::Concentration, balance_cents: 300000, min_buffer_cents: 200000 },
+  ]
+  let rules: List<SweepRule> = [
+    SweepRule { source_idx: 0, target_idx: 2, target_min_cents: 200000, max_sweep_cents: 350000, priority: 1 },
+    SweepRule { source_idx: 1, target_idx: 2, target_min_cents: 200000, max_sweep_cents: 200000, priority: 2 },
+  ]
+  let transfers = compute_sweep_transfers(accounts, rules)
+  assert transfers[0] == 350000
+  assert transfers[1] == 150000
+  let pooled = apply_pool_concentration(accounts, rules, transfers)
+  assert verify_pool_conservation(accounts, pooled)
+  assert pooled[0].balance_cents == 150000
+  assert pooled[1].balance_cents == 100000
+  assert pooled[2].balance_cents == 800000
+}
+
+test fx_hedging_schedule_caps_ratio_and_tenor {
+  let hedges = schedule_fx_hedges([1000000, 400000], [5, 365], 8000, 180)
+  assert hedges.len() == 2
+  assert hedges[0].hedged_notional_cents == 800000
+  assert hedges[0].tenor_days == 5
+  assert hedges[1].hedged_notional_cents == 320000
+  assert hedges[1].tenor_days == 180
+}
+
+test liquidity_forecast_detects_buffer_breach {
+  let forecast = forecast_liquidity_horizon(300000, [100000, 50000], [150000, 250000], 100000)
+  assert forecast.len() == 2
+  assert forecast[0].closing_cents == 250000
+  assert !forecast[0].buffer_breached
+  assert forecast[1].closing_cents == 50000
+  assert forecast[1].buffer_breached
+}
+
+test payment_rail_routing_splits_cheapest_rails {
+  let rails: List<PaymentRailSpec> = [
+    PaymentRailSpec { rail: PaymentRail::ACH, daily_cap_cents: 400000, used_cents: 100000, fee_bps: 1, fixed_fee_cents: 10, supports_urgent: false },
+    PaymentRailSpec { rail: PaymentRail::Fedwire, daily_cap_cents: 1000000, used_cents: 0, fee_bps: 5, fixed_fee_cents: 1000, supports_urgent: true },
+  ]
+  let allocs = route_payment_across_rails(500000, false, rails)
+  assert allocs.len() == 2
+  assert sum_routed(allocs) == 500000
+
+  let urgent_allocs = route_payment_across_rails(500000, true, rails)
+  assert urgent_allocs.len() == 1
+  assert sum_routed(urgent_allocs) == 500000
+}
+
+test branch_sweep_and_rail_routing_semantics {
+  let ok_bal = eval_sweep_step(500000, 100000, 200000)
+  assert ok_bal == 300000
+  let rev_bal = eval_sweep_step(500000, 100000, 450000)
+  assert rev_bal == 500000
+  let ok_cap = eval_route_payment_step(100000, 60000)
+  assert ok_cap == 40000
+  let rev_cap = eval_route_payment_step(100000, 120000)
+  assert rev_cap == 100000
+  execute_sweep_step(500000, 100000, 200000)
+  revert_sweep_step(500000)
+  route_payment_step(100000, 60000)
+}

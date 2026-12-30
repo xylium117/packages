@@ -1,0 +1,55 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/retry-laws`.
+
+use std::temporal
+use std::hash
+use src::lib
+
+branch issue_safe_retry() {
+  commit ~> AttemptCount(t + 1) = 1
+  commit ~> IsIdempotent(t + 1) = 1
+  commit ~> IsTerminalError(t + 1) = 0
+  commit ~> RetryIssued(t + 1) = 1
+  commit ~> DelayMs(t + 1) = 400
+  commit ~> GlobalRetryRatePct(t + 1) = 10
+  revert ~> AttemptCount(t + 1) = AttemptCount(t)
+  revert ~> IsIdempotent(t + 1) = IsIdempotent(t)
+  revert ~> IsTerminalError(t + 1) = IsTerminalError(t)
+  revert ~> RetryIssued(t + 1) = RetryIssued(t)
+  revert ~> DelayMs(t + 1) = DelayMs(t)
+  revert ~> GlobalRetryRatePct(t + 1) = GlobalRetryRatePct(t)
+}
+
+test witness_temporal_retry_budget {
+  issue_safe_retry()
+  assert AttemptCount(1) == 1
+  assert RetryIssued(1) == 1
+  assert DelayMs(1) == 400
+}
+
+test witness_backoff_idempotency_and_storm_cap {
+  let pol = RetryPolicy {
+    max_attempts: 3,
+    base_delay_ms: 100,
+    max_delay_ms: 5000,
+    retry_storm_cap_pct: 20,
+    require_idempotency_key: true,
+  }
+  assert retry_policy_valid(pol)
+  assert idempotency_key_hash("req-abc-123") == idempotency_key_hash("req-abc-123")
+  assert exp_backoff_ceiling(100, 0, 5000) == 100
+  assert exp_backoff_ceiling(100, 3, 5000) == 800
+  assert exp_backoff_ceiling(100, 10, 5000) == 5000
+
+  let jitter = decorrelated_jitter_delay(42, 100, 400, 5000)
+  assert jitter >= 100 && jitter <= 1200
+
+  let req = RetryRequest {
+    idempotency_key: "idem-999",
+    attempt: 1,
+    error_class: ErrorClass::Transient,
+    global_retry_rate_pct: 12,
+    delay_ms: jitter,
+  }
+  assert retry_permitted(req, pol)
+  assert trace_attempts_monotonic([0, 1, 2, 3], 3)
+}

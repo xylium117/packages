@@ -1,0 +1,81 @@
+/// Integration & Replay Verification Suite for `@veyll/canary-controller`.
+
+use src::lib
+
+fn verify_progressive_canary_promotion() : Bool {
+  let gate = SloGate {
+    max_error_rate: 0.03,
+    max_p99_latency_ms: 200.0,
+    min_sample_size: 50,
+    z_threshold: 2.0,
+    consecutive_breaches_limit: 2,
+  }
+  let ctrl = controller_new(
+    "payments",
+    "v1",
+    "v2",
+    DeliveryStrategy::Canary,
+    [5, 25, 75],
+    gate
+  )
+  let base = CohortMetrics { requests: 500, errors: 2, p99_latency_ms: 90.0, }
+  let cand = CohortMetrics { requests: 100, errors: 0, p99_latency_ms: 88.0, }
+
+  let st1 = step_rollout(ctrl, base, cand)
+  let ctrl = st1[0]
+  if ctrl.traffic_pct != 25 { return false }
+  let st2 = step_rollout(ctrl, base, cand)
+  let ctrl = st2[0]
+  if ctrl.traffic_pct != 75 { return false }
+  let st3 = step_rollout(ctrl, base, cand)
+  let ctrl = st3[0]
+  return match ctrl.status {
+    RolloutStatus::Promoted => ctrl.traffic_pct == 100,
+    _ => false,
+  }
+}
+
+fn verify_blue_green_and_shadow_rollback() : Bool {
+  let gate = SloGate {
+    max_error_rate: 0.01,
+    max_p99_latency_ms: 100.0,
+    min_sample_size: 50,
+    z_threshold: 2.0,
+    consecutive_breaches_limit: 1,
+  }
+  let shadow = controller_new(
+    "search",
+    "v10",
+    "v11",
+    DeliveryStrategy::Shadow,
+    [100],
+    gate
+  )
+  let base = CohortMetrics { requests: 1000, errors: 2, p99_latency_ms: 45.0, }
+  let bad_cand = CohortMetrics { requests: 200, errors: 25, p99_latency_ms: 48.0, }
+  let st_rb = step_rollout(shadow, base, bad_cand)
+  let rolled = st_rb[0]
+  let eval = st_rb[1]
+  let is_rb = match rolled.status {
+    RolloutStatus::RolledBack => true,
+    _ => false,
+  }
+  return is_rb && eval.should_rollback && rolled.traffic_pct == 0
+}
+
+test verified_canary_promotion {
+  assert verify_progressive_canary_promotion()
+  advance_canary_step(25)
+  assert CanaryTrafficPct(1) == 25
+  promote_rollout()
+  assert CanaryTrafficPct(2) == 100
+  assert RolloutPhaseCode(2) == 2
+}
+
+test verified_slo_rollback {
+  assert verify_blue_green_and_shadow_rollback()
+  advance_canary_step(10)
+  trigger_slo_rollback(1)
+  assert CanaryTrafficPct(2) == 0
+  assert RollbackCount(2) == 1
+}

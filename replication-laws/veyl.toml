@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/replication-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Election safety, leader append-only, log matching, leader completeness, state-machine safety, and lagging-replica catch-up bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["raft", "replication", "state-machine-safety", "log-matching", "consensus"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+ElectionSafety = "forall t: ElectedLeadersInTerm(t) <= 1 && ElectedLeadersInTerm(t) >= 0"
+LeaderAppendOnly = "forall t: LeaderLogLen(t) >= PrevLeaderLogLen(t)"
+LogMatchingProperty = "forall t: LogMatchMismatches(t) == 0"
+LeaderCompleteness = "forall t: MissingCommittedEntries(t) == 0"
+StateMachineSafety = "forall t: StateMachineDivergence(t) == 0"
+ReplicaLagBounded = "forall t: LeaderCommitIndex(t) - ReplicaAppliedIndex(t) <= MaxReplicaLag(t)"

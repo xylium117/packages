@@ -1,0 +1,48 @@
+/// End-to-end demonstration of `@veyll/ab-experiment` workflows.
+
+use src::lib
+
+fn run_ab_demo() : Bool {
+  let arm1 = assign_variant("checkout-v2", "user-42", "salt-2026", 5000)
+  let arm2 = assign_variant("checkout-v2", "user-42", "salt-2026", 5000)
+  let same_arm = match arm1 {
+    VariantArm::Treatment => match arm2 { VariantArm::Treatment => true, _ => false },
+    VariantArm::Control => match arm2 { VariantArm::Control => true, _ => false },
+  }
+
+  let srm_opt = detect_srm(5012, 4988, 0.5, 0.001)
+  if srm_opt.is_none() { return false }
+  let srm_ok = match srm_opt {
+    Option::Some(r) => !r.is_srm,
+    Option::None => false,
+  }
+
+  let yc = [10.0, 12.0, 11.5, 9.5, 13.0, 10.5]
+  let xc = [9.8, 11.9, 11.4, 9.6, 12.8, 10.6]
+  let yt = [11.2, 13.1, 12.6, 10.7, 14.2, 11.7]
+  let xt = [9.9, 12.0, 11.5, 9.5, 12.9, 10.7]
+  let cuped_opt = compute_cuped(yc, xc, yt, xt)
+  if cuped_opt.is_none() { return false }
+  let cuped_ok = match cuped_opt {
+    Option::Some(c) => c.variance_reduction_ratio > 5.0,
+    Option::None => false,
+  }
+
+  let fdr_opt = benjamini_hochberg_fdr([0.001, 0.02, 0.04, 0.50], 0.05)
+  let n_opt = required_sample_size_per_arm(0.5, 2.0, 0.05, 0.80)
+  if fdr_opt.is_none() || n_opt.is_none() { return false }
+  let fdr_ok = match fdr_opt {
+    Option::Some(f) => f.num_rejected >= 2,
+    Option::None => false,
+  }
+  let n_ok = match n_opt {
+    Option::Some(n) => n > 200,
+    Option::None => false,
+  }
+
+  return same_arm && srm_ok && cuped_ok && fdr_ok && n_ok
+}
+
+test demo_ab_experiment_platform {
+  assert run_ab_demo()
+}

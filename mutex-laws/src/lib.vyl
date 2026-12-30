@@ -1,0 +1,185 @@
+/// `@veyll/mutex-laws` — Formal Mutual Exclusion, Deadlock/Livelock & Lock-Hierarchy Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::state_machine` and `std::graph`.
+/// Covers:
+/// - Mutual exclusion (`HoldersInCritical <= 1`)
+/// - Deadlock freedom via wait-for graph acyclicity (`graph_topo_sort`) and `Fsm` liveness
+/// - Livelock freedom via bounded spin/retry counters
+/// - Lock-hierarchy acyclicity (strict rank ordering + lock-order graph DAG check)
+/// - Starvation bounds (`wait_ticks <= max_wait_bound`)
+/// - Reentrancy limits (`0 <= depth <= max_depth`, same-owner check)
+/// - Reader-writer fairness invariants (exclusive writer or shared readers, writer-preference check)
+
+use std::state_machine
+use std::graph
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum LockMode {
+  Unlocked,
+  SharedRead,
+  ExclusiveWrite,
+}
+
+pub struct LockEdge {
+  from_node: String,
+  to_node: String,
+}
+
+pub struct ReentrantMutexState {
+  owner_id: Int,
+  depth: Int,
+  max_depth: Int,
+}
+
+pub struct RwLockState {
+  active_readers: Int,
+  active_writers: Int,
+  waiting_writers: Int,
+  max_readers: Int,
+}
+
+pub struct WaitTicket {
+  thread_id: Int,
+  wait_ticks: Int,
+  max_wait_bound: Int,
+  spin_count: Int,
+  max_spin_bound: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state HoldersInCritical(t) : Int = 0
+state WaitGraphCycles(t) : Int = 0
+state LivelockSpins(t) : Int = 0
+state MaxSpinBound(t) : Int = 100
+state HeldLockRank(t) : Int = 0
+state NextLockRank(t) : Int = 1
+state WaitTicks(t) : Int = 0
+state MaxWaitBound(t) : Int = 50
+state ReentrantDepth(t) : Int = 0
+state MaxReentrantDepth(t) : Int = 8
+state ActiveWriters(t) : Int = 0
+state ActiveReaders(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Mutual exclusion: at most one thread may hold an exclusive lock at any tick.
+constraint MutualExclusion {
+  forall t: HoldersInCritical(t) <= 1 && HoldersInCritical(t) >= 0
+}
+
+/// Deadlock freedom: wait-for dependency graph must remain acyclic.
+constraint DeadlockFreedom {
+  forall t: WaitGraphCycles(t) == 0
+}
+
+/// Livelock freedom: retry/spin count must stay within `MaxSpinBound`.
+constraint LivelockBounded {
+  forall t: LivelockSpins(t) <= MaxSpinBound(t)
+}
+
+/// Lock-hierarchy ordering: acquiring a nested lock requires strictly higher rank.
+constraint LockHierarchyStrict {
+  forall t: NextLockRank(t) > HeldLockRank(t)
+}
+
+/// Starvation freedom: waiting duration is bounded by `MaxWaitBound`.
+constraint StarvationBounded {
+  forall t: WaitTicks(t) <= MaxWaitBound(t)
+}
+
+/// Reentrancy safety: nested lock depth is non-negative and bounded.
+constraint ReentrancyBounded {
+  forall t: ReentrantDepth(t) >= 0 && ReentrantDepth(t) <= MaxReentrantDepth(t)
+}
+
+/// Reader-writer exclusion: at most 1 writer, and writers never coexist with readers.
+constraint ReaderWriterExclusion {
+  forall t: ActiveWriters(t) <= 1 && (ActiveWriters(t) == 0 || ActiveReaders(t) == 0)
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Build a `std::graph::Graph` from a list of directed `LockEdge`s and verify it is a DAG.
+pub fn graph_edges_acyclic(edges: List<LockEdge>) : Bool {
+  let g = graph_new()
+  let n = edges.len()
+  for i in 0..n {
+    let e = edges[i]
+    let g = graph_add_edge(g, e.from_node, e.to_node)
+  }
+  return match graph_topo_sort(g) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+/// Construct a standard mutex lifecycle `Fsm` (`Unlocked <-> Locked`) and verify no deadlock.
+pub fn mutex_fsm_build() : Fsm {
+  let rules = [
+  rule_new("Unlocked", "acquire", "Locked"),
+  rule_new("Locked", "release", "Unlocked"),
+  ]
+  return fsm_new("Unlocked", rules)
+}
+
+/// Verify that a mutex `Fsm` is live (not deadlocked) and can reach `"Unlocked"` within 2 steps.
+pub fn mutex_fsm_live(m: Fsm) : Bool {
+  return !fsm_is_deadlocked(m) && fsm_can_reach(m, "Unlocked", 2)
+}
+
+/// Validate strict lock-hierarchy rank acquisition (`next_rank > held_rank`).
+pub fn lock_hierarchy_acquisition_valid(held_ranks: List<Int>, next_rank: Int) : Bool {
+  let n = held_ranks.len()
+  let ok = true
+  for i in 0..n {
+    if next_rank <= held_ranks[i] {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate reentrant mutex acquisition by `requester_id`.
+pub fn reentrant_acquire_valid(st: ReentrantMutexState, requester_id: Int) : Bool {
+  if st.depth < 0 || st.max_depth < 1 {
+    return false
+  }
+  if st.depth == 0 {
+    return true
+  }
+  return st.owner_id == requester_id && (st.depth + 1) <= st.max_depth
+}
+
+/// Validate starvation and livelock bounds for a waiting thread.
+pub fn wait_ticket_bounded(ticket: WaitTicket) : Bool {
+  if ticket.wait_ticks < 0 || ticket.spin_count < 0 {
+    return false
+  }
+  return ticket.wait_ticks <= ticket.max_wait_bound
+  && ticket.spin_count <= ticket.max_spin_bound
+}
+
+/// Validate reader-writer lock invariant and writer-fairness rule:
+/// new readers may enter only when `active_writers == 0 && waiting_writers == 0`.
+pub fn rwlock_invariant_valid(rw: RwLockState) : Bool {
+  if rw.active_readers < 0 || rw.active_writers < 0 || rw.waiting_writers < 0 {
+    return false
+  }
+  if rw.active_writers > 1 || rw.active_readers > rw.max_readers {
+    return false
+  }
+  if rw.active_writers > 0 && rw.active_readers > 0 {
+    return false
+  }
+  return true
+}
+
+/// Check whether a new reader is permitted under writer-preference fairness.
+pub fn rwlock_can_acquire_read(rw: RwLockState) : Bool {
+  return rwlock_invariant_valid(rw)
+  && rw.active_writers == 0
+  && rw.waiting_writers == 0
+  && rw.active_readers < rw.max_readers
+}

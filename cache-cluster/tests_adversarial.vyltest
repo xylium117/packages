@@ -1,0 +1,37 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/cache-cluster`.
+
+use src::lib
+
+fn test_all_shards_down_fails_gracefully() : Bool {
+  let c = cluster_new(["s0", "s1"], 4, 2, 2)
+  let c = seed_backing_store(c, "k", "v")
+  let c = set_shard_health(c, "s0", false)
+  let c = set_shard_health(c, "s1", false)
+  let g_out = get_read_through(c, "k", 60, 1)
+  let c = g_out[0]
+  let out = g_out[1]
+  let p_wb = put_write_behind(c, "k2", "v2", 60, 1)
+  let c = p_wb[0]
+  let wb_ok = p_wb[1]
+  return !out.hit && out.value == "" && !wb_ok && cluster_invariants_hold(c)
+}
+
+fn test_lru_capacity_bounded_under_eviction_storm() : Bool {
+  let c = cluster_new(["only"], 2, 5, 1)
+  let pa = put_write_behind(c, "a", "1", 100, 1)
+  let c = pa[0]
+  let pb = put_write_behind(c, "b", "2", 100, 2)
+  let c = pb[0]
+  let pc = put_write_behind(c, "c", "3", 100, 3)
+  let c = pc[0]
+  let pd = put_write_behind(c, "d", "4", 100, 4)
+  let c = pd[0]
+  return c.shards[0].slots.len() == 2 && cluster_invariants_hold(c)
+}
+
+test adversarial_shard_outage_and_lru_bounds {
+  assert test_all_shards_down_fails_gracefully()
+  assert test_lru_capacity_bounded_under_eviction_storm()
+  coalesce_stampede(3)
+  assert CoalescedRequests(1) == 3
+}

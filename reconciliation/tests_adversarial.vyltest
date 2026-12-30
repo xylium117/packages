@@ -1,0 +1,26 @@
+/// Adversarial and boundary pruning tests for `@veyll/reconciliation`.
+
+use src::lib
+
+test adversarial_currency_mismatch_prevents_match {
+  let left: List<ReconEntry> = [
+    ReconEntry { entry_id: "L1", source: SourceKind::InternalLedger, amount_cents: 10000, currency: "USD", day_idx: 1, ref_code: "R1" },
+  ]
+  let right: List<ReconEntry> = [
+    ReconEntry { entry_id: "B1", source: SourceKind::BankStatement, amount_cents: 10000, currency: "EUR", day_idx: 1, ref_code: "R1" },
+  ]
+  let tol = MatchTolerance { amount_tol_cents: 100, date_window_days: 5, require_ref_on_fuzzy: false }
+  let res = reconcile_two_way(left, right, tol)
+  assert !res.clean
+  assert res.matches.len() == 0
+  assert res.exceptions.len() == 2
+}
+
+test adversarial_date_window_and_ref_enforced {
+  let a = ReconEntry { entry_id: "A", source: SourceKind::InternalLedger, amount_cents: 1000, currency: "USD", day_idx: 1, ref_code: "REF1" }
+  let b = ReconEntry { entry_id: "B", source: SourceKind::BankStatement, amount_cents: 1000, currency: "USD", day_idx: 10, ref_code: "REF1" }
+  let c = ReconEntry { entry_id: "C", source: SourceKind::BankStatement, amount_cents: 1000, currency: "USD", day_idx: 2, ref_code: "REF2" }
+  let tol = MatchTolerance { amount_tol_cents: 0, date_window_days: 2, require_ref_on_fuzzy: true }
+  assert !is_fuzzy_match(a, b, tol)
+  assert !is_fuzzy_match(a, c, tol)
+}

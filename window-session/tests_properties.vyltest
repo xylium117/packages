@@ -1,0 +1,67 @@
+use src::lib
+
+fn total_closed_events(xs: List<ClosedSession>) : Int {
+  let total = 0
+  let n = xs.len()
+  for i in 0..n {
+    let total = total + xs[i].event_count
+  }
+  return total
+}
+
+test property_inactivity_gap_merges_and_separates {
+  let sz = new_sessionizer(100, 1000, 0)
+  let sz = ingest(sz, 1, 100, 5)
+  let sz = ingest(sz, 1, 150, 10)
+  let sz = ingest(sz, 1, 400, 20)
+  assert sz.sessions.len() == 2
+  assert sz.sessions[0].start_ms == 100
+  assert sz.sessions[0].end_ms == 250
+  assert sz.sessions[0].event_count == 2
+  assert sz.sessions[0].sum_val == 15
+  assert sz.sessions[1].start_ms == 400
+}
+
+test property_out_of_order_bridge_merges_sessions {
+  let sz = new_sessionizer(100, 1000, 0)
+  let sz = ingest(sz, 1, 100, 1)
+  let sz = ingest(sz, 1, 280, 3)
+  assert sz.sessions.len() == 2
+
+  let sz = ingest(sz, 1, 190, 2)
+  assert sz.sessions.len() == 1
+  assert sz.sessions[0].event_count == 3
+  assert sz.sessions[0].sum_val == 6
+  assert sz.sessions[0].start_ms == 100
+  assert sz.sessions[0].end_ms == 380
+}
+
+test property_early_speculative_trigger_fires {
+  let sz = new_sessionizer(100, 1000, 2)
+  let sz = ingest(sz, 1, 10, 5)
+  assert sz.speculative_emissions.len() == 0
+  let sz = ingest(sz, 1, 30, 7)
+  assert sz.speculative_emissions.len() == 1
+  assert sz.speculative_emissions[0].sum_val == 12
+}
+
+test property_watermark_eviction_closes_expired {
+  let sz = new_sessionizer(50, 500, 0)
+  let sz = ingest(sz, 1, 100, 10)
+  let sz = ingest(sz, 2, 300, 20)
+  let sz = evict_watermark(sz, 200)
+  assert sz.sessions.len() == 1
+  assert sz.closed.len() == 1
+  assert total_closed_events(sz.closed) == 1
+}
+
+test witness_reversible_session_branches {
+  create_session_state(2)
+  merge_session_state(1)
+  close_session_state(1)
+  speculative_fire_state(3)
+  assert OpenSessions(1) == 2
+  assert MergedSessions(2) == 1
+  assert ClosedSessions(3) == 1
+  assert SpeculativeFires(4) == 3
+}

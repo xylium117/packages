@@ -1,0 +1,647 @@
+/// `@veyll/escrow` — Multi-Party Conditional Escrow, Milestone DAGs, Dispute Arbitration, FX Legs & Regulatory Holds.
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state EscrowDeposited(t) : Int = 0
+state EscrowLocked(t) : Int = 0
+state EscrowReleased(t) : Int = 0
+state EscrowRefunded(t) : Int = 0
+state ActiveHolds(t) : Int = 0
+state DisputeFrozen(t) : Int = 0
+state ArbAwardBuyer(t) : Int = 0
+state ArbAwardSeller(t) : Int = 0
+state ArbDisputedAmount(t) : Int = 0
+
+constraint EscrowConservation {
+  forall t: EscrowLocked(t) + EscrowReleased(t) + EscrowRefunded(t) == EscrowDeposited(t)
+}
+
+constraint NonNegativeEscrow {
+  forall t: EscrowLocked(t) >= 0 && EscrowReleased(t) >= 0 && EscrowRefunded(t) >= 0 && EscrowDeposited(t) >= 0
+}
+
+constraint NonNegativeHolds {
+  forall t: ActiveHolds(t) >= 0
+}
+
+constraint DisputeBinary {
+  forall t: DisputeFrozen(t) == 0 || DisputeFrozen(t) == 1
+}
+
+constraint ArbitrationSplitConserved {
+  forall t: ArbAwardBuyer(t) + ArbAwardSeller(t) == ArbDisputedAmount(t)
+}
+
+branch escrow_deposit_tx(amount: Int) {
+  commit ~> EscrowDeposited(t + 1) = EscrowDeposited(t) + amount
+  commit ~> EscrowLocked(t + 1) = EscrowLocked(t) + amount
+  revert ~> EscrowDeposited(t + 1) = EscrowDeposited(t)
+  revert ~> EscrowLocked(t + 1) = EscrowLocked(t)
+}
+
+branch escrow_release_tx(amount: Int) {
+  commit ~> EscrowLocked(t + 1) = EscrowLocked(t) - amount
+  commit ~> EscrowReleased(t + 1) = EscrowReleased(t) + amount
+  revert ~> EscrowLocked(t + 1) = EscrowLocked(t)
+  revert ~> EscrowReleased(t + 1) = EscrowReleased(t)
+}
+
+branch escrow_refund_tx(amount: Int) {
+  commit ~> EscrowLocked(t + 1) = EscrowLocked(t) - amount
+  commit ~> EscrowRefunded(t + 1) = EscrowRefunded(t) + amount
+  revert ~> EscrowLocked(t + 1) = EscrowLocked(t)
+  revert ~> EscrowRefunded(t + 1) = EscrowRefunded(t)
+}
+
+branch escrow_hold_toggle(delta_hold: Int, next_frozen: Int) {
+  commit ~> ActiveHolds(t + 1) = ActiveHolds(t) + delta_hold
+  commit ~> DisputeFrozen(t + 1) = next_frozen
+  revert ~> ActiveHolds(t + 1) = ActiveHolds(t)
+  revert ~> DisputeFrozen(t + 1) = DisputeFrozen(t)
+}
+
+branch escrow_arbitrate_tx(buyer_award: Int, seller_award: Int) {
+  commit ~> ArbAwardBuyer(t + 1) = buyer_award
+  commit ~> ArbAwardSeller(t + 1) = seller_award
+  commit ~> ArbDisputedAmount(t + 1) = buyer_award + seller_award
+  revert ~> ArbAwardBuyer(t + 1) = ArbAwardBuyer(t)
+  revert ~> ArbAwardSeller(t + 1) = ArbAwardSeller(t)
+  revert ~> ArbDisputedAmount(t + 1) = ArbDisputedAmount(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum EscrowStatus {
+  Funded,
+  PartiallyReleased,
+  Disputed,
+  Arbitrated,
+  Completed,
+  Refunded,
+  Expired,
+}
+
+pub enum HoldReason {
+  SanctionsScreen,
+  KycPending,
+  AmlReview,
+  CourtOrder,
+}
+
+pub enum ArbitrationOutcome {
+  ReleaseAll,
+  RefundAll,
+  SplitAward,
+}
+
+pub struct FxQuote {
+  base_ccy: String,
+  quote_ccy: String,
+  rate_bps: Int,
+  spread_bps: Int,
+  valid_until_tick: Int,
+}
+
+pub struct RegulatoryHold {
+  hold_id: String,
+  reason: HoldReason,
+  active: Bool,
+  placed_tick: Int,
+  cleared_tick: Int,
+}
+
+pub struct MilestoneNode {
+  milestone_id: String,
+  amount_cents: Int,
+  depends_on: List<String>,
+  approved_by: List<String>,
+  released: Bool,
+  required_quorum: Int,
+}
+
+pub struct DisputeCase {
+  case_id: String,
+  opened_tick: Int,
+  freeze_until_tick: Int,
+  disputed_cents: Int,
+  resolved: Bool,
+  buyer_award_cents: Int,
+  seller_award_cents: Int,
+}
+
+pub struct EscrowLedger {
+  contract_id: String,
+  buyer_id: String,
+  seller_id: String,
+  arbiters: List<String>,
+  deposited_cents: Int,
+  locked_cents: Int,
+  released_cents: Int,
+  refunded_cents: Int,
+  expiry_tick: Int,
+  current_tick: Int,
+  status: EscrowStatus,
+  milestones: List<MilestoneNode>,
+  holds: List<RegulatoryHold>,
+  disputes: List<DisputeCase>,
+  audit_log: List<String>,
+}
+
+// ── Core Constructors & Helpers ───────────────────────────────────────────
+
+pub fn escrow_new(
+contract_id: String,
+buyer_id: String,
+seller_id: String,
+arbiters: List<String>,
+deposited_cents: Int,
+expiry_tick: Int,
+) : EscrowLedger {
+  let dep = if deposited_cents > 0 { deposited_cents } else { 0 }
+  return EscrowLedger {
+    contract_id: contract_id,
+    buyer_id: buyer_id,
+    seller_id: seller_id,
+    arbiters: arbiters,
+    deposited_cents: dep,
+    locked_cents: dep,
+    released_cents: 0,
+    refunded_cents: 0,
+    expiry_tick: expiry_tick,
+    current_tick: 0,
+    status: EscrowStatus::Funded,
+    milestones: [],
+    holds: [],
+    disputes: [],
+    audit_log: ["CREATED:" + contract_id],
+  }
+}
+
+pub fn escrow_advance_tick(e: EscrowLedger, delta: Int) : EscrowLedger {
+  let step = if delta > 0 { delta } else { 0 }
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick + step,
+    status: e.status,
+    milestones: e.milestones,
+    holds: e.holds,
+    disputes: e.disputes,
+    audit_log: e.audit_log,
+  }
+}
+
+pub fn escrow_has_active_hold(e: EscrowLedger) : Bool {
+  let n = e.holds.len()
+  for i in 0..n {
+    if e.holds[i].active {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn escrow_is_dispute_frozen(e: EscrowLedger) : Bool {
+  let n = e.disputes.len()
+  for i in 0..n {
+    let d = e.disputes[i]
+    if !d.resolved {
+      if e.current_tick <= d.freeze_until_tick {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+pub fn escrow_place_hold(e: EscrowLedger, hold_id: String, reason: HoldReason) : EscrowLedger {
+  let h = RegulatoryHold {
+    hold_id: hold_id,
+    reason: reason,
+    active: true,
+    placed_tick: e.current_tick,
+    cleared_tick: -1,
+  }
+  let next_holds = e.holds
+  let next_holds = push(next_holds, h)
+  let next_log = e.audit_log
+  let next_log = push(next_log, "HOLD_PLACED:" + hold_id)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: e.status,
+    milestones: e.milestones,
+    holds: next_holds,
+    disputes: e.disputes,
+    audit_log: next_log,
+  }
+}
+
+pub fn escrow_clear_hold(e: EscrowLedger, hold_id: String) : EscrowLedger {
+  let next_holds : List<RegulatoryHold> = []
+  let n = e.holds.len()
+  for i in 0..n {
+    let h = e.holds[i]
+    if h.hold_id == hold_id {
+      let next_holds = push(next_holds, RegulatoryHold {
+        hold_id: h.hold_id,
+        reason: h.reason,
+        active: false,
+        placed_tick: h.placed_tick,
+        cleared_tick: e.current_tick,
+      })
+    } else {
+      let next_holds = push(next_holds, h)
+    }
+  }
+  let next_log = e.audit_log
+  let next_log = push(next_log, "HOLD_CLEARED:" + hold_id)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: e.status,
+    milestones: e.milestones,
+    holds: next_holds,
+    disputes: e.disputes,
+    audit_log: next_log,
+  }
+}
+
+pub fn escrow_add_milestone(
+e: EscrowLedger,
+milestone_id: String,
+amount_cents: Int,
+depends_on: List<String>,
+required_quorum: Int,
+) : EscrowLedger {
+  if amount_cents <= 0 || required_quorum < 1 {
+    return e
+  }
+  let m = MilestoneNode {
+    milestone_id: milestone_id,
+    amount_cents: amount_cents,
+    depends_on: depends_on,
+    approved_by: [],
+    released: false,
+    required_quorum: required_quorum,
+  }
+  let next_ms = e.milestones
+  let next_ms = push(next_ms, m)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: e.status,
+    milestones: next_ms,
+    holds: e.holds,
+    disputes: e.disputes,
+    audit_log: e.audit_log,
+  }
+}
+
+fn contains_str(items: List<String>, target: String) : Bool {
+  let n = items.len()
+  for i in 0..n {
+    if items[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn escrow_approve_milestone(e: EscrowLedger, milestone_id: String, approver_id: String) : EscrowLedger {
+  let next_ms : List<MilestoneNode> = []
+  let n = e.milestones.len()
+  for i in 0..n {
+    let m = e.milestones[i]
+    if m.milestone_id == milestone_id {
+      let next_approvers = m.approved_by
+      if !contains_str(next_approvers, approver_id) {
+        let next_approvers = push(next_approvers, approver_id)
+      }
+      let next_ms = push(next_ms, MilestoneNode {
+        milestone_id: m.milestone_id,
+        amount_cents: m.amount_cents,
+        depends_on: m.depends_on,
+        approved_by: next_approvers,
+        released: m.released,
+        required_quorum: m.required_quorum,
+      })
+    } else {
+      let next_ms = push(next_ms, m)
+    }
+  }
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: e.status,
+    milestones: next_ms,
+    holds: e.holds,
+    disputes: e.disputes,
+    audit_log: e.audit_log,
+  }
+}
+
+fn is_milestone_released(ms: List<MilestoneNode>, id: String) : Bool {
+  let n = ms.len()
+  for i in 0..n {
+    if ms[i].milestone_id == id {
+      return ms[i].released
+    }
+  }
+  return false
+}
+
+pub fn escrow_milestone_deps_met(e: EscrowLedger, milestone_id: String) : Bool {
+  let n = e.milestones.len()
+  for i in 0..n {
+    let m = e.milestones[i]
+    if m.milestone_id == milestone_id {
+      let dn = m.depends_on.len()
+      for j in 0..dn {
+        if !is_milestone_released(e.milestones, m.depends_on[j]) {
+          return false
+        }
+      }
+      return true
+    }
+  }
+  return false
+}
+
+pub fn escrow_release_milestone(e: EscrowLedger, milestone_id: String) : EscrowLedger {
+  if escrow_has_active_hold(e) || escrow_is_dispute_frozen(e) {
+    return e
+  }
+  if !escrow_milestone_deps_met(e, milestone_id) {
+    return e
+  }
+  let release_amt = 0
+  let next_ms : List<MilestoneNode> = []
+  let n = e.milestones.len()
+  for i in 0..n {
+    let m = e.milestones[i]
+    if m.milestone_id == milestone_id {
+      if !m.released {
+        if m.approved_by.len() >= m.required_quorum {
+          if e.locked_cents >= m.amount_cents {
+            let release_amt = m.amount_cents
+            let next_ms = push(next_ms, MilestoneNode {
+              milestone_id: m.milestone_id,
+              amount_cents: m.amount_cents,
+              depends_on: m.depends_on,
+              approved_by: m.approved_by,
+              released: true,
+              required_quorum: m.required_quorum,
+            })
+          } else {
+            let next_ms = push(next_ms, m)
+          }
+        } else {
+          let next_ms = push(next_ms, m)
+        }
+      } else {
+        let next_ms = push(next_ms, m)
+      }
+    } else {
+      let next_ms = push(next_ms, m)
+    }
+  }
+  if release_amt == 0 {
+    return e
+  }
+  let next_locked = e.locked_cents - release_amt
+  let next_released = e.released_cents + release_amt
+  let next_status = if next_locked == 0 { EscrowStatus::Completed } else { EscrowStatus::PartiallyReleased }
+  let next_log = e.audit_log
+  let next_log = push(next_log, "RELEASE:" + milestone_id)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: next_locked,
+    released_cents: next_released,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: next_status,
+    milestones: next_ms,
+    holds: e.holds,
+    disputes: e.disputes,
+    audit_log: next_log,
+  }
+}
+
+pub fn escrow_open_dispute(
+e: EscrowLedger,
+case_id: String,
+disputed_cents: Int,
+freeze_ticks: Int,
+) : EscrowLedger {
+  if disputed_cents <= 0 || disputed_cents > e.locked_cents {
+    return e
+  }
+  let d = DisputeCase {
+    case_id: case_id,
+    opened_tick: e.current_tick,
+    freeze_until_tick: e.current_tick + freeze_ticks,
+    disputed_cents: disputed_cents,
+    resolved: false,
+    buyer_award_cents: 0,
+    seller_award_cents: 0,
+  }
+  let next_disputes = e.disputes
+  let next_disputes = push(next_disputes, d)
+  let next_log = e.audit_log
+  let next_log = push(next_log, "DISPUTE_OPEN:" + case_id)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: e.locked_cents,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: EscrowStatus::Disputed,
+    milestones: e.milestones,
+    holds: e.holds,
+    disputes: next_disputes,
+    audit_log: next_log,
+  }
+}
+
+fn compute_dispute_split(
+outcome: ArbitrationOutcome,
+disputed: Int,
+buyer_cents: Int,
+seller_cents: Int,
+) : List<Int> {
+  return match outcome {
+    ArbitrationOutcome::ReleaseAll => [1, 0, disputed],
+    ArbitrationOutcome::RefundAll => [1, disputed, 0],
+    ArbitrationOutcome::SplitAward => if buyer_cents >= 0 && seller_cents >= 0 && buyer_cents + seller_cents == disputed {
+      [1, buyer_cents, seller_cents]
+    } else {
+      [0, 0, 0]
+    },
+  }
+}
+
+pub fn escrow_resolve_dispute(
+e: EscrowLedger,
+case_id: String,
+outcome: ArbitrationOutcome,
+buyer_cents: Int,
+seller_cents: Int,
+arbiter_votes: Int,
+) : EscrowLedger {
+  if escrow_has_active_hold(e) || arbiter_votes < 1 {
+    return e
+  }
+  let b_award = 0
+  let s_award = 0
+  let found = false
+  let next_disputes : List<DisputeCase> = []
+  let n = e.disputes.len()
+  for i in 0..n {
+    let d = e.disputes[i]
+    if d.case_id == case_id {
+      if !d.resolved {
+        let split = compute_dispute_split(outcome, d.disputed_cents, buyer_cents, seller_cents)
+        if split[0] == 1 {
+          let b_award = split[1]
+          let s_award = split[2]
+          let found = true
+          let next_disputes = push(next_disputes, DisputeCase {
+            case_id: d.case_id,
+            opened_tick: d.opened_tick,
+            freeze_until_tick: d.freeze_until_tick,
+            disputed_cents: d.disputed_cents,
+            resolved: true,
+            buyer_award_cents: b_award,
+            seller_award_cents: s_award,
+          })
+        } else {
+          let next_disputes = push(next_disputes, d)
+        }
+      } else {
+        let next_disputes = push(next_disputes, d)
+      }
+    } else {
+      let next_disputes = push(next_disputes, d)
+    }
+  }
+  if !found {
+    return e
+  }
+  let total_settled = b_award + s_award
+  let next_locked = e.locked_cents - total_settled
+  let next_released = e.released_cents + s_award
+  let next_refunded = e.refunded_cents + b_award
+  let next_log = e.audit_log
+  let next_log = push(next_log, "DISPUTE_RESOLVED:" + case_id)
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: next_locked,
+    released_cents: next_released,
+    refunded_cents: next_refunded,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: EscrowStatus::Arbitrated,
+    milestones: e.milestones,
+    holds: e.holds,
+    disputes: next_disputes,
+    audit_log: next_log,
+  }
+}
+
+pub fn escrow_apply_fx_leg(amount_cents: Int, quote: FxQuote, current_tick: Int) : Option<Int> {
+  if amount_cents < 0 || current_tick > quote.valid_until_tick || quote.rate_bps <= 0 {
+    return Option::None
+  }
+  let effective_bps = quote.rate_bps * (10000 - quote.spread_bps) / 10000
+  let converted = amount_cents * effective_bps / 10000
+  return Option::Some(converted)
+}
+
+pub fn escrow_auto_refund_if_expired(e: EscrowLedger) : EscrowLedger {
+  if e.current_tick < e.expiry_tick || e.locked_cents <= 0 || escrow_has_active_hold(e) {
+    return e
+  }
+  let refund_amt = e.locked_cents
+  let next_log = e.audit_log
+  let next_log = push(next_log, "AUTO_REFUND_EXPIRED")
+  return EscrowLedger {
+    contract_id: e.contract_id,
+    buyer_id: e.buyer_id,
+    seller_id: e.seller_id,
+    arbiters: e.arbiters,
+    deposited_cents: e.deposited_cents,
+    locked_cents: 0,
+    released_cents: e.released_cents,
+    refunded_cents: e.refunded_cents + refund_amt,
+    expiry_tick: e.expiry_tick,
+    current_tick: e.current_tick,
+    status: EscrowStatus::Expired,
+    milestones: e.milestones,
+    holds: e.holds,
+    disputes: e.disputes,
+    audit_log: next_log,
+  }
+}
+
+pub fn escrow_verify_invariants(e: EscrowLedger) : Bool {
+  if e.deposited_cents < 0 || e.locked_cents < 0 || e.released_cents < 0 || e.refunded_cents < 0 {
+    return false
+  }
+  return e.locked_cents + e.released_cents + e.refunded_cents == e.deposited_cents
+}

@@ -1,0 +1,100 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/fx-arbitrage`.
+
+use std::decimal
+use std::graph
+use src::lib
+
+branch update_valid_fx_quote(new_bid: Int, new_ask: Int, new_mid: Int, age_ms: Int) {
+  commit ~> BidQuote(t + 1) = new_bid
+  commit ~> AskQuote(t + 1) = new_ask
+  commit ~> MidQuote(t + 1) = new_mid
+  commit ~> QuoteAgeMs(t + 1) = age_ms
+  revert ~> BidQuote(t + 1) = BidQuote(t)
+  revert ~> AskQuote(t + 1) = AskQuote(t)
+  revert ~> MidQuote(t + 1) = MidQuote(t)
+  revert ~> QuoteAgeMs(t + 1) = QuoteAgeMs(t)
+}
+
+branch settle_bilateral_net(recv: Int, pay: Int) {
+  commit ~> GrossReceivable(t + 1) = recv
+  commit ~> GrossPayable(t + 1) = pay
+  commit ~> NetSettlement(t + 1) = recv - pay
+  revert ~> GrossReceivable(t + 1) = GrossReceivable(t)
+  revert ~> GrossPayable(t + 1) = GrossPayable(t)
+  revert ~> NetSettlement(t + 1) = NetSettlement(t)
+}
+
+test witness_temporal_fx_quote_and_netting {
+  update_valid_fx_quote(10980, 10986, 10983, 120)
+  assert BidQuote(1) == 10980
+  assert AskQuote(1) == 10986
+  assert MidQuote(1) == 10983
+  assert QuoteAgeMs(1) == 120
+
+  settle_bilateral_net(25000, 18000)
+  assert NetSettlement(2) == 7000
+}
+
+test witness_quotes_cross_rates_and_triangular {
+  let q1 = FxQuote {
+    base_ccy: "EUR",
+    quote_ccy: "USD",
+    bid: decimal_new(11000, 4),
+    ask: decimal_new(11004, 4),
+    timestamp_ms: 1000,
+    ttl_ms: 500,
+    status: QuoteStatus::Firm,
+  }
+  let q2 = FxQuote {
+    base_ccy: "USD",
+    quote_ccy: "JPY",
+    bid: decimal_new(1500000, 4),
+    ask: decimal_new(1500500, 4),
+    timestamp_ms: 1000,
+    ttl_ms: 500,
+    status: QuoteStatus::Firm,
+  }
+  assert quote_is_valid(q1, 1250)
+  assert dec_eq(quote_spread(q1), decimal_new(4, 4))
+  assert dec_eq(quote_mid(q1), decimal_new(11002, 4))
+
+  assert cross_rate_consistent(
+    decimal_new(11000, 4),
+    decimal_new(1500000, 4),
+    decimal_new(1650000, 4),
+    5,
+  )
+
+  assert triangular_no_arbitrage(
+    decimal_new(11000, 4),
+    decimal_new(1500000, 4),
+    decimal_new(60, 4),
+    10,
+  )
+
+  let g = build_fx_graph([q1, q2], 1250)
+  assert path_exists_in_fx_graph(g, "EUR", "JPY")
+}
+
+test witness_multi_hop_and_netting {
+  let leg1 = FxLeg { from_ccy: "EUR", to_ccy: "USD", rate: decimal_new(11000, 4), fee_bps: 5 }
+  let leg2 = FxLeg { from_ccy: "USD", to_ccy: "GBP", rate: decimal_new(7800, 4), fee_bps: 5 }
+  let leg3 = FxLeg { from_ccy: "GBP", to_ccy: "EUR", rate: decimal_new(11650, 4), fee_bps: 5 }
+  assert multi_hop_no_arbitrage([leg1, leg2, leg3])
+
+  let ob = NettingObligation {
+    entity_a: "BankA",
+    entity_b: "BankB",
+    ccy: "USD",
+    gross_a_to_b: decimal_cents(500000),
+    gross_b_to_a: decimal_cents(320000),
+    net_amount: decimal_cents(180000),
+    mode: NettingMode::Bilateral,
+  }
+  assert netting_obligation_valid(ob)
+  assert multilateral_net_zero([
+    decimal_cents(180000),
+    decimal_cents(-100000),
+    decimal_cents(-80000),
+  ])
+}

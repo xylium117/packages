@@ -1,0 +1,52 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/merkle-tree`.
+
+use src::lib
+
+test pruned_negative_leaf_or_peak_count_branch {
+  // Negative leaf delta violates NonNegativeLeaves -> commit pruned, revert survives
+  append_leaf(-1, 0)
+  assert LeafCount(1) == 0
+
+  // Negative peak count violates PeakCountBounded -> commit pruned, revert survives
+  append_leaf(1, -1)
+  assert MmrPeakCount(2) == 0
+}
+
+test adversarial_tampered_proofs_and_invalid_bounds {
+  let tree = bmt_build(["a", "b", "c"])
+  let p1 = match bmt_prove(tree, 1) {
+    Option::Some(p) => p,
+    Option::None => InclusionProof { leaf_index: -1, leaf_hash: "", steps: [] },
+  }
+  // Wrong leaf data must fail verification
+  assert !bmt_verify(tree.root, "tampered", p1)
+  // Wrong root must fail verification
+  assert !bmt_verify("0xdeadbeef", "b", p1)
+
+  // Tampered codec frame checksum must be rejected
+  let frame = codec_encode_inclusion(p1)
+  let bad_frame = EncodedProofFrame {
+    version: frame.version,
+    leaf_index: frame.leaf_index,
+    step_count: frame.step_count,
+    flags_bytes: frame.flags_bytes,
+    hashes: frame.hashes,
+    checksum: "0x0000",
+  }
+  assert codec_decode_inclusion(bad_frame).is_none()
+
+  // Out-of-bounds proof requests
+  assert bmt_prove(tree, -1).is_none()
+  assert bmt_prove(tree, 3).is_none()
+
+  // Invalid consistency proof bounds
+  let amt = amt_append(amt_append(amt_new(), "x"), "y")
+  assert amt_consistency_proof(amt, 0, 2).is_none()
+  assert amt_consistency_proof(amt, 3, 2).is_none()
+  assert amt_consistency_proof(amt, 1, 5).is_none()
+
+  // Invalid MMR inclusion index
+  let mmr = mmr_append(mmr_new(), "z")
+  assert mmr_prove_inclusion(mmr, -1).is_none()
+  assert mmr_prove_inclusion(mmr, 1).is_none()
+}

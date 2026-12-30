@@ -1,0 +1,564 @@
+/// `@veyll/rational` — Arbitrary-Precision BigInt, Exact p/q Rational & Continued Fractions.
+
+use std::math
+use std::collections
+
+state ExactOpsCount(t) : Int = 0
+state ReductionCount(t) : Int = 0
+
+constraint NonNegativeOps {
+  forall t: ExactOpsCount(t) >= 0
+}
+
+constraint NonNegativeReductions {
+  forall t: ReductionCount(t) >= 0
+}
+
+branch rational_op_step(reduced: Int) {
+  commit ~> ExactOpsCount(t + 1) = ExactOpsCount(t) + 1
+  commit ~> ReductionCount(t + 1) = ReductionCount(t) + reduced
+  revert ~> ExactOpsCount(t + 1) = ExactOpsCount(t)
+  revert ~> ReductionCount(t + 1) = ReductionCount(t)
+}
+
+/// Base 10^7 per limb: (10^7)^2 = 10^14 << Int64 max.
+pub fn limb_base() : Int {
+  return 10000000
+}
+
+pub struct BigInt {
+  sign: Int,
+  limbs: List<Int>,
+}
+
+pub struct BigRat {
+  num: BigInt,
+  den: BigInt,
+}
+
+fn trim_limbs(limbs: List<Int>) : List<Int> {
+  let last_nz = -1
+  for i in 0..limbs.len() {
+    if limbs[i] != 0 {
+      let last_nz = i
+    }
+  }
+  if last_nz == -1 {
+    return []
+  }
+  let out = []
+  for i in 0..(last_nz + 1) {
+    let out = list_push(out, limbs[i])
+  }
+  return out
+}
+
+pub fn big_zero() : BigInt {
+  return BigInt { sign: 0, limbs: [] }
+}
+
+pub fn big_one() : BigInt {
+  return BigInt { sign: 1, limbs: [1] }
+}
+
+pub fn big_from_i64(v: Int) : BigInt {
+  if v == 0 {
+    return big_zero()
+  }
+  let sgn = if v < 0 { -1 } else { 1 }
+  let rem = if v < 0 { 0 - v } else { v }
+  let base = limb_base()
+  let limbs = []
+  while rem > 0 {
+    let limbs = list_push(limbs, rem % base)
+    let rem = rem / base
+  }
+  return BigInt { sign: sgn, limbs: limbs }
+}
+
+pub fn big_neg(a: BigInt) : BigInt {
+  if a.sign == 0 {
+    return a
+  }
+  return BigInt { sign: 0 - a.sign, limbs: a.limbs }
+}
+
+pub fn big_abs(a: BigInt) : BigInt {
+  if a.sign == 0 {
+    return a
+  }
+  return BigInt { sign: 1, limbs: a.limbs }
+}
+
+fn cmp_abs_limbs(a: List<Int>, b: List<Int>) : Int {
+  let na = a.len()
+  let nb = b.len()
+  if na < nb {
+    return -1
+  }
+  if na > nb {
+    return 1
+  }
+  let i = na - 1
+  while i >= 0 {
+    if a[i] < b[i] {
+      return -1
+    }
+    if a[i] > b[i] {
+      return 1
+    }
+    let i = i - 1
+  }
+  return 0
+}
+
+pub fn big_cmp(a: BigInt, b: BigInt) : Int {
+  if a.sign < b.sign {
+    return -1
+  }
+  if a.sign > b.sign {
+    return 1
+  }
+  if a.sign == 0 {
+    return 0
+  }
+  let mag = cmp_abs_limbs(a.limbs, b.limbs)
+  if a.sign > 0 {
+    return mag
+  }
+  return 0 - mag
+}
+
+pub fn big_eq(a: BigInt, b: BigInt) : Bool {
+  return big_cmp(a, b) == 0
+}
+
+fn add_abs_limbs(a: List<Int>, b: List<Int>) : List<Int> {
+  let base = limb_base()
+  let na = a.len()
+  let nb = b.len()
+  let n = max(na, nb)
+  let out = []
+  let carry = 0
+  for i in 0..n {
+    let va = if i < na { a[i] } else { 0 }
+    let vb = if i < nb { b[i] } else { 0 }
+    let s = va + vb + carry
+    let out = list_push(out, s % base)
+    let carry = s / base
+  }
+  if carry > 0 {
+    let out = list_push(out, carry)
+  }
+  return trim_limbs(out)
+}
+
+/// Assumes |a| >= |b|.
+fn sub_abs_limbs(a: List<Int>, b: List<Int>) : List<Int> {
+  let base = limb_base()
+  let na = a.len()
+  let nb = b.len()
+  let out = []
+  let borrow = 0
+  for i in 0..na {
+    let va = a[i]
+    let vb = if i < nb { b[i] } else { 0 }
+    let diff = va - vb - borrow
+    if diff < 0 {
+      let diff = diff + base
+      let borrow = 1
+    } else {
+      let borrow = 0
+    }
+    let out = list_push(out, diff)
+  }
+  return trim_limbs(out)
+}
+
+pub fn big_add(a: BigInt, b: BigInt) : BigInt {
+  if a.sign == 0 {
+    return b
+  }
+  if b.sign == 0 {
+    return a
+  }
+  if a.sign == b.sign {
+    return BigInt {
+      sign: a.sign,
+      limbs: add_abs_limbs(a.limbs, b.limbs),
+    }
+  }
+  let cmp = cmp_abs_limbs(a.limbs, b.limbs)
+  if cmp == 0 {
+    return big_zero()
+  }
+  if cmp > 0 {
+    return BigInt {
+      sign: a.sign,
+      limbs: sub_abs_limbs(a.limbs, b.limbs),
+    }
+  } else {
+    return BigInt {
+      sign: b.sign,
+      limbs: sub_abs_limbs(b.limbs, a.limbs),
+    }
+  }
+}
+
+pub fn big_sub(a: BigInt, b: BigInt) : BigInt {
+  return big_add(a, big_neg(b))
+}
+
+pub fn big_mul(a: BigInt, b: BigInt) : BigInt {
+  if a.sign == 0 || b.sign == 0 {
+    return big_zero()
+  }
+  let base = limb_base()
+  let na = a.limbs.len()
+  let nb = b.limbs.len()
+  let res = []
+  for _k in 0..(na + nb) {
+    let res = list_push(res, 0)
+  }
+  for i in 0..na {
+    let carry = 0
+    for j in 0..nb {
+      let cur = res[i + j] + a.limbs[i] * b.limbs[j] + carry
+      let res = list_set(res, i + j, cur % base)
+      let carry = cur / base
+    }
+    if carry > 0 {
+      let res = list_set(res, i + nb, res[i + nb] + carry)
+    }
+  }
+  let trimmed = trim_limbs(res)
+  if trimmed.len() == 0 {
+    return big_zero()
+  }
+  return BigInt {
+    sign: a.sign * b.sign,
+    limbs: trimmed,
+  }
+}
+
+fn mul_limbs_small(a: List<Int>, k: Int) : List<Int> {
+  if k == 0 {
+    return []
+  }
+  let base = limb_base()
+  let out = []
+  let carry = 0
+  for i in 0..a.len() {
+    let cur = a[i] * k + carry
+    let out = list_push(out, cur % base)
+    let carry = cur / base
+  }
+  if carry > 0 {
+    let out = list_push(out, carry)
+  }
+  return trim_limbs(out)
+}
+
+/// Exact quotient and remainder (truncated toward zero).
+pub fn big_div_mod(a: BigInt, b: BigInt) : (BigInt, BigInt) {
+  if b.sign == 0 || a.sign == 0 {
+    return (big_zero(), big_zero())
+  }
+  let cmp_mag = cmp_abs_limbs(a.limbs, b.limbs)
+  if cmp_mag < 0 {
+    return (big_zero(), a)
+  }
+  if cmp_mag == 0 {
+    let q = BigInt { sign: a.sign * b.sign, limbs: [1] }
+    return (q, big_zero())
+  }
+
+  let base = limb_base()
+  let na = a.limbs.len()
+  let q_rev = []
+  let rem_limbs = []
+
+  let idx = na - 1
+  while idx >= 0 {
+    let shifted = [a.limbs[idx]]
+    for k in 0..rem_limbs.len() {
+      let shifted = list_push(shifted, rem_limbs[k])
+    }
+    let rem_limbs = trim_limbs(shifted)
+
+    let lo = 0
+    let hi = base - 1
+    let best_d = 0
+    while lo <= hi {
+      let mid = lo + (hi - lo) / 2
+      let prod = mul_limbs_small(b.limbs, mid)
+      if cmp_abs_limbs(prod, rem_limbs) <= 0 {
+        let best_d = mid
+        let lo = mid + 1
+      } else {
+        let hi = mid - 1
+      }
+    }
+    let q_rev = list_push(q_rev, best_d)
+    if best_d > 0 {
+      let sub_val = mul_limbs_small(b.limbs, best_d)
+      let rem_limbs = sub_abs_limbs(rem_limbs, sub_val)
+    }
+    let idx = idx - 1
+  }
+
+  let nq = q_rev.len()
+  let q_limbs = []
+  let j = nq - 1
+  while j >= 0 {
+    let q_limbs = list_push(q_limbs, q_rev[j])
+    let j = j - 1
+  }
+  let q_trim = trim_limbs(q_limbs)
+  let r_trim = trim_limbs(rem_limbs)
+
+  let q_res = if q_trim.len() == 0 {
+    big_zero()
+  } else {
+    BigInt { sign: a.sign * b.sign, limbs: q_trim }
+  }
+  let r_res = if r_trim.len() == 0 {
+    big_zero()
+  } else {
+    BigInt { sign: a.sign, limbs: r_trim }
+  }
+  return (q_res, r_res)
+}
+
+pub fn big_gcd(a: BigInt, b: BigInt) : BigInt {
+  let x = big_abs(a)
+  let y = big_abs(b)
+  while y.sign != 0 {
+    let dm = big_div_mod(x, y)
+    let x = y
+    let y = dm[1]
+  }
+  if x.sign == 0 {
+    return big_one()
+  }
+  return x
+}
+
+pub fn big_pow(base_v: BigInt, exp: Int) : BigInt {
+  if exp <= 0 {
+    return big_one()
+  }
+  let res = big_one()
+  let b = base_v
+  let e = exp
+  while e > 0 {
+    if e % 2 == 1 {
+      let res = big_mul(res, b)
+    }
+    let e = e / 2
+    if e > 0 {
+      let b = big_mul(b, b)
+    }
+  }
+  return res
+}
+
+pub fn big_to_f64(a: BigInt) : Float {
+  if a.sign == 0 {
+    return 0.0
+  }
+  let base_f = 10000000.0
+  let acc = 0.0
+  let i = a.limbs.len() - 1
+  while i >= 0 {
+    let acc = acc * base_f + int_to_float(a.limbs[i])
+    let i = i - 1
+  }
+  if a.sign < 0 {
+    return 0.0 - acc
+  }
+  return acc
+}
+
+// ── Exact p/q Rational Arithmetic ──────────────────────────────────────────
+
+pub fn rat_new(num: BigInt, den: BigInt) : BigRat {
+  if num.sign == 0 {
+    return BigRat { num: big_zero(), den: big_one() }
+  }
+  let n = num
+  let d = den
+  if d.sign < 0 {
+    let n = big_neg(n)
+    let d = big_neg(d)
+  }
+  let g = big_gcd(n, d)
+  let n_red = big_div_mod(n, g)[0]
+  let d_red = big_div_mod(d, g)[0]
+  return BigRat { num: n_red, den: d_red }
+}
+
+pub fn rat_from_i64(p: Int, q: Int) : BigRat {
+  return rat_new(big_from_i64(p), big_from_i64(q))
+}
+
+pub fn rat_neg(a: BigRat) : BigRat {
+  return BigRat { num: big_neg(a.num), den: a.den }
+}
+
+pub fn rat_abs(a: BigRat) : BigRat {
+  return BigRat { num: big_abs(a.num), den: a.den }
+}
+
+pub fn rat_add(a: BigRat, b: BigRat) : BigRat {
+  let n = big_add(big_mul(a.num, b.den), big_mul(b.num, a.den))
+  let d = big_mul(a.den, b.den)
+  return rat_new(n, d)
+}
+
+pub fn rat_sub(a: BigRat, b: BigRat) : BigRat {
+  let n = big_sub(big_mul(a.num, b.den), big_mul(b.num, a.den))
+  let d = big_mul(a.den, b.den)
+  return rat_new(n, d)
+}
+
+pub fn rat_mul(a: BigRat, b: BigRat) : BigRat {
+  return rat_new(big_mul(a.num, b.num), big_mul(a.den, b.den))
+}
+
+pub fn rat_div(a: BigRat, b: BigRat) : BigRat {
+  return rat_new(big_mul(a.num, b.den), big_mul(a.den, b.num))
+}
+
+pub fn rat_cmp(a: BigRat, b: BigRat) : Int {
+  let lhs = big_mul(a.num, b.den)
+  let rhs = big_mul(b.num, a.den)
+  return big_cmp(lhs, rhs)
+}
+
+pub fn rat_eq(a: BigRat, b: BigRat) : Bool {
+  return rat_cmp(a, b) == 0
+}
+
+pub fn rat_pow(a: BigRat, exp: Int) : BigRat {
+  if exp == 0 {
+    return rat_from_i64(1, 1)
+  }
+  if exp > 0 {
+    return rat_new(big_pow(a.num, exp), big_pow(a.den, exp))
+  }
+  let pos_e = 0 - exp
+  return rat_new(big_pow(a.den, pos_e), big_pow(a.num, pos_e))
+}
+
+pub fn rat_to_f64(a: BigRat) : Float {
+  return big_to_f64(a.num) / big_to_f64(a.den)
+}
+
+// ── Continued Fractions & Best Rational Approximation ──────────────────────
+
+pub fn to_continued_fraction(r: BigRat) : List<BigInt> {
+  let cf = []
+  let p = r.num
+  let q = r.den
+  let first = true
+  while q.sign != 0 {
+    let dm = big_div_mod(p, q)
+    let quot = dm[0]
+    let rem = dm[1]
+    if first {
+      if rem.sign < 0 {
+        let quot = big_sub(quot, big_one())
+        let rem = big_add(rem, q)
+      }
+      let first = false
+    }
+    let cf = list_push(cf, quot)
+    let p = q
+    let q = rem
+  }
+  return cf
+}
+
+pub fn from_continued_fraction(cf: List<BigInt>) : BigRat {
+  let n = cf.len()
+  if n == 0 {
+    return rat_from_i64(0, 1)
+  }
+  let acc = rat_new(cf[n - 1], big_one())
+  let i = n - 2
+  while i >= 0 {
+    let inv = BigRat { num: acc.den, den: acc.num }
+    let term = rat_new(cf[i], big_one())
+    let acc = rat_add(term, inv)
+    let i = i - 1
+  }
+  return acc
+}
+
+pub fn convergents(cf: List<BigInt>) : List<BigRat> {
+  let out = []
+  let n = cf.len()
+  if n == 0 {
+    return out
+  }
+  let p_prev2 = big_zero()
+  let p_prev1 = big_one()
+  let q_prev2 = big_one()
+  let q_prev1 = big_zero()
+  for i in 0..n {
+    let a = cf[i]
+    let p_cur = big_add(big_mul(a, p_prev1), p_prev2)
+    let q_cur = big_add(big_mul(a, q_prev1), q_prev2)
+    let out = list_push(out, rat_new(p_cur, q_cur))
+    let p_prev2 = p_prev1
+    let p_prev1 = p_cur
+    let q_prev2 = q_prev1
+    let q_prev1 = q_cur
+  }
+  return out
+}
+
+pub fn best_approx_with_max_denom(r: BigRat, max_q: BigInt) : BigRat {
+  let cf = to_continued_fraction(r)
+  let n = cf.len()
+  if n == 0 {
+    return rat_from_i64(0, 1)
+  }
+  let p_prev2 = big_zero()
+  let p_prev1 = big_one()
+  let q_prev2 = big_one()
+  let q_prev1 = big_zero()
+
+  for i in 0..n {
+    let a = cf[i]
+    let p_cur = big_add(big_mul(a, p_prev1), p_prev2)
+    let q_cur = big_add(big_mul(a, q_prev1), q_prev2)
+    if big_cmp(q_cur, max_q) > 0 {
+      if q_prev1.sign == 0 {
+        return rat_new(p_prev1, q_prev1)
+      }
+      let avail = big_sub(max_q, q_prev2)
+      let k = big_div_mod(avail, q_prev1)[0]
+      let p_semi = big_add(big_mul(k, p_prev1), p_prev2)
+      let q_semi = big_add(big_mul(k, q_prev1), q_prev2)
+      let cand1 = rat_new(p_prev1, q_prev1)
+      if q_semi.sign <= 0 {
+        return cand1
+      }
+      let cand2 = rat_new(p_semi, q_semi)
+      let err1 = rat_abs(rat_sub(r, cand1))
+      let err2 = rat_abs(rat_sub(r, cand2))
+      if rat_cmp(err2, err1) < 0 {
+        return cand2
+      } else {
+        return cand1
+      }
+    }
+    let p_prev2 = p_prev1
+    let p_prev1 = p_cur
+    let q_prev2 = q_prev1
+    let q_prev1 = q_cur
+  }
+  return rat_new(p_prev1, q_prev1)
+}

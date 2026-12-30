@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/2pc-3pc-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Two-Phase and Three-Phase Commit laws: all-commit-or-all-abort, durable vote preconditions, non-blocking pre-commit timeouts, coordinator failover safety, and orphan-tx resolution."
+license = "MIT OR Apache-2.0"
+keywords = ["2pc", "3pc", "atomic-commit", "consensus", "failover", "wal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+AllCommitOrAllAbort = "forall t: (CommitCount(t) == 0 && AbortCount(t) == ParticipantCount(t)) || (AbortCount(t) == 0 && CommitCount(t) == ParticipantCount(t)) || (CommitCount(t) == 0 && AbortCount(t) == 0)"
+DurableVotePrecondition = "forall t: CommitCount(t) == 0 || (DurableYesVotes(t) >= ParticipantCount(t) && DurableNoVotes(t) == 0)"
+ThreePcPreCommitBeforeCommit = "forall t: CommitCount(t) == 0 || PreCommitAcked(t) >= ParticipantCount(t)"
+CoordinatorEpochMonotonic = "forall t: CoordinatorEpoch(t) >= PrevCoordinatorEpoch(t)"
+OrphanTxResolved = "forall t: OrphanTxUnresolved(t) == 0"

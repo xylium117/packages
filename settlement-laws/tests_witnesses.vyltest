@@ -1,0 +1,72 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/settlement-laws`.
+
+use std::temporal
+use std::time
+use src::lib
+
+branch finalize_dvp_t1(trade_t: Int, settle_t: Int, cash: Int, asset: Int) {
+  commit ~> TradeTick(t + 1) = trade_t
+  commit ~> SettlementTick(t + 1) = settle_t
+  commit ~> SettlementCycle(t + 1) = 1
+  commit ~> CashDelivered(t + 1) = cash
+  commit ~> AssetDelivered(t + 1) = asset
+  commit ~> DvPMatched(t + 1) = 1
+  commit ~> Finalized(t + 1) = 1
+  revert ~> TradeTick(t + 1) = TradeTick(t)
+  revert ~> SettlementTick(t + 1) = SettlementTick(t)
+  revert ~> SettlementCycle(t + 1) = SettlementCycle(t)
+  revert ~> CashDelivered(t + 1) = CashDelivered(t)
+  revert ~> AssetDelivered(t + 1) = AssetDelivered(t)
+  revert ~> DvPMatched(t + 1) = DvPMatched(t)
+  revert ~> Finalized(t + 1) = Finalized(t)
+}
+
+test witness_temporal_dvp_finality {
+  finalize_dvp_t1(20, 21, 5000, 5000)
+  assert SettlementTick(1) == 21
+  assert CashDelivered(1) == AssetDelivered(1)
+  assert Finalized(1) == 1
+}
+
+test witness_dvp_pvp_and_finality_trace {
+  let inst = SettlementInstruction {
+    trade_tick: 100,
+    settle_tick: 101,
+    cycle: SettlementCycleKind::T1,
+    cash_units: 10000,
+    asset_units: 500,
+    status: SettlementStatus::Settled,
+    cutoff_tick: 110,
+    submit_tick: 105,
+  }
+  assert dvp_instruction_valid(inst)
+  assert pvp_legs_atomic(true, true)
+  assert pvp_legs_atomic(false, false)
+  assert finality_irrevocable_trace([0, 0, 1, 1, 1])
+
+  let c1 = lamport_tick(lamport_new())
+  let c2 = lamport_tick(c1)
+  assert causal_settlement_order(c1, c2)
+}
+
+test witness_ftd_corp_actions_and_calendar {
+  let rec = FtdRecord {
+    notional_cents: 1000000,
+    fail_days: 3,
+    daily_penalty_bps: 10,
+    accrued_penalty_cents: 3000,
+  }
+  assert ftd_penalty_valid(rec)
+
+  let split = CorpActionEvent {
+    kind: CorpActionKind::StockSplit,
+    ex_date_tick: 50,
+    record_date_tick: 51,
+    ratio_num: 2,
+    ratio_den: 1,
+    cash_per_share_cents: 0,
+  }
+  assert corp_action_dates_valid(split)
+  assert corp_action_adjusted_qty(100, split) == 200
+  assert cutoff_calendar_valid(95, 100, 102, [100, 101])
+}

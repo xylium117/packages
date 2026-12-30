@@ -1,0 +1,323 @@
+/// `@veyll/bayes-updater` — Discrete, Conjugate, Variational & Particle-Filter Inference (Weave).
+
+use std::math
+use std::collections
+use std::decimal
+use std::stats
+
+state UpdateStep(t) : Int = 0
+state PriorSumMicro(t) : Int = 1000000
+state PosteriorSumMicro(t) : Int = 1000000
+state EffectiveSampleSize(t) : Int = 100
+state MinEssThreshold(t) : Int = 10
+state ParityGapBps(t) : Int = 0
+state MaxParityGapBps(t) : Int = 1000
+
+constraint StepNonNeg {
+  forall t: UpdateStep(t) >= 0
+}
+
+constraint PriorNormalized {
+  forall t: PriorSumMicro(t) >= 999000 && PriorSumMicro(t) <= 1001000
+}
+
+constraint PosteriorNormalized {
+  forall t: PosteriorSumMicro(t) >= 999000 && PosteriorSumMicro(t) <= 1001000
+}
+
+constraint EssAboveFloor {
+  forall t: EffectiveSampleSize(t) >= MinEssThreshold(t)
+}
+
+constraint ParityBounded {
+  forall t: ParityGapBps(t) >= 0 && ParityGapBps(t) <= MaxParityGapBps(t)
+}
+
+branch record_bayes_update(steps: Int, prior_u: Int, post_u: Int, ess: Int, gap_bps: Int) {
+  commit ~> UpdateStep(t + 1) = UpdateStep(t) + steps
+  commit ~> PriorSumMicro(t + 1) = prior_u
+  commit ~> PosteriorSumMicro(t + 1) = post_u
+  commit ~> EffectiveSampleSize(t + 1) = ess
+  commit ~> ParityGapBps(t + 1) = gap_bps
+  revert ~> UpdateStep(t + 1) = UpdateStep(t)
+  revert ~> PriorSumMicro(t + 1) = PriorSumMicro(t)
+  revert ~> PosteriorSumMicro(t + 1) = PosteriorSumMicro(t)
+  revert ~> EffectiveSampleSize(t + 1) = EffectiveSampleSize(t)
+  revert ~> ParityGapBps(t + 1) = ParityGapBps(t)
+}
+
+pub struct BetaPosterior {
+  alpha: Float,
+  beta: Float,
+}
+
+pub struct NormalPosterior {
+  mean: Float,
+  variance: Float,
+}
+
+pub struct CredibleInterval {
+  lower: Float,
+  upper: Float,
+  mass: Float,
+}
+
+pub struct VariationalFit {
+  mu_q: Float,
+  sigma_q: Float,
+  elbo: Float,
+}
+
+pub struct ParticleFilter {
+  states: List<Float>,
+  weights: List<Float>,
+  ess: Float,
+}
+
+fn max_f(a: Float, b: Float) : Float {
+  if a > b { a } else { b }
+}
+
+fn min_f(a: Float, b: Float) : Float {
+  if a < b { a } else { b }
+}
+
+pub fn normalize_probs(probs: List<Float>) : List<Float> {
+  let n = probs.len()
+  if n == 0 {
+    return []
+  }
+  let sum = 0.0
+  let i = 0
+  while i < n {
+    let p = max_f(0.0, probs[i])
+    let sum = sum + p
+    let i = i + 1
+  }
+  let out : List<Float> = []
+  if sum <= 0.000000001 {
+    let uni = 1.0 / int_to_float(n)
+    let j = 0
+    while j < n {
+      let out = push(out, uni)
+      let j = j + 1
+    }
+    return out
+  }
+  let k = 0
+  while k < n {
+    let out = push(out, max_f(0.0, probs[k]) / sum)
+    let k = k + 1
+  }
+  out
+}
+
+pub fn discrete_bayes_update(prior: List<Float>, likelihood: List<Float>) : List<Float> {
+  let n = min_f_int(prior.len(), likelihood.len())
+  let unnorm : List<Float> = []
+  let i = 0
+  while i < n {
+    let unnorm = push(unnorm, max_f(0.0, prior[i]) * max_f(0.0, likelihood[i]))
+    let i = i + 1
+  }
+  normalize_probs(unnorm)
+}
+
+fn min_f_int(a: Int, b: Int) : Int {
+  if a < b { a } else { b }
+}
+
+pub fn discrete_credible_interval(
+grid: List<Float>,
+posterior: List<Float>,
+alpha_tail: Float
+) : CredibleInterval {
+  let n = min_f_int(grid.len(), posterior.len())
+  if n == 0 {
+    return CredibleInterval { lower: 0.0, upper: 0.0, mass: 0.0 }
+  }
+  let lo_idx = 0
+  let hi_idx = n - 1
+  let cdf = 0.0
+  let found_lo = false
+  let i = 0
+  while i < n {
+    let cdf = cdf + posterior[i]
+    if !found_lo && cdf >= alpha_tail {
+      let lo_idx = i
+      let found_lo = true
+    }
+    if cdf <= 1.0 - alpha_tail {
+      let hi_idx = i
+    }
+    let i = i + 1
+  }
+  CredibleInterval {
+    lower: grid[lo_idx],
+    upper: grid[hi_idx],
+    mass: 1.0 - 2.0 * alpha_tail,
+  }
+}
+
+pub fn update_beta_binomial(
+prior: BetaPosterior,
+successes: Int,
+trials: Int
+) : BetaPosterior {
+  let s = if successes < 0 { 0 } else { successes }
+  let f = if trials > s { trials - s } else { 0 }
+  BetaPosterior {
+    alpha: prior.alpha + int_to_float(s),
+    beta: prior.beta + int_to_float(f),
+  }
+}
+
+pub fn beta_mean(p: BetaPosterior) : Float {
+  p.alpha / max_f(0.000001, p.alpha + p.beta)
+}
+
+pub fn beta_credible_95(p: BetaPosterior) : CredibleInterval {
+  let m = beta_mean(p)
+  let ab = p.alpha + p.beta
+  let var = (p.alpha * p.beta) / (ab * ab * (ab + 1.0))
+  let sd = sqrt_f(max_f(0.0, var))
+  CredibleInterval {
+    lower: max_f(0.0, m - 1.96 * sd),
+    upper: min_f(1.0, m + 1.96 * sd),
+    mass: 0.95,
+  }
+}
+
+pub fn update_normal_normal(
+prior: NormalPosterior,
+obs_mean: Float,
+obs_var: Float,
+n_obs: Int
+) : NormalPosterior {
+  if n_obs <= 0 {
+    return prior
+  }
+  let tau0 = 1.0 / max_f(0.000001, prior.variance)
+  let tau_obs = int_to_float(n_obs) / max_f(0.000001, obs_var)
+  let tau_post = tau0 + tau_obs
+  let post_mean = (tau0 * prior.mean + tau_obs * obs_mean) / tau_post
+  NormalPosterior {
+    mean: post_mean,
+    variance: 1.0 / tau_post,
+  }
+}
+
+pub fn vi_fit_gaussian_mean_field(
+prior: NormalPosterior,
+obs: List<Float>,
+obs_var: Float,
+iters: Int,
+lr: Float
+) : VariationalFit {
+  let mu_q = prior.mean
+  let log_sig = 0.0
+  let n = obs.len()
+  let obs_sum = 0.0
+  let i = 0
+  while i < n {
+    let obs_sum = obs_sum + obs[i]
+    let i = i + 1
+  }
+  let n_f = int_to_float(n)
+  let inv_v0 = 1.0 / max_f(0.000001, prior.variance)
+  let inv_vo = 1.0 / max_f(0.000001, obs_var)
+
+  let it = 0
+  while it < iters {
+    let sig = exp(log_sig)
+    let sig2 = sig * sig
+    let grad_mu = -inv_v0 * (mu_q - prior.mean) + inv_vo * (obs_sum - n_f * mu_q)
+    let grad_log_sig = 1.0 - sig2 * (inv_v0 + n_f * inv_vo)
+    let mu_q = mu_q + lr * grad_mu
+    let log_sig = min_f(4.0, max_f(-6.0, log_sig + lr * grad_log_sig))
+    let it = it + 1
+  }
+
+  let sig_final = exp(log_sig)
+  let sig2_final = sig_final * sig_final
+  let kl = 0.5 * ((sig2_final + (mu_q - prior.mean) * (mu_q - prior.mean)) * inv_v0 - 1.0 + ln(prior.variance / max_f(0.000001, sig2_final)))
+  let recon = -0.5 * n_f * sig2_final * inv_vo
+  VariationalFit {
+    mu_q: mu_q,
+    sigma_q: sig_final,
+    elbo: recon - kl,
+  }
+}
+
+pub fn effective_sample_size(weights: List<Float>) : Float {
+  let sum_w2 = 0.0
+  let i = 0
+  while i < weights.len() {
+    let w = weights[i]
+    let sum_w2 = sum_w2 + w * w
+    let i = i + 1
+  }
+  if sum_w2 <= 0.000000001 {
+    return 0.0
+  }
+  1.0 / sum_w2
+}
+
+pub fn systematic_resample(pf: ParticleFilter, offset_u: Float) : ParticleFilter {
+  let n = pf.states.len()
+  if n == 0 {
+    return pf
+  }
+  let step = 1.0 / int_to_float(n)
+  let u0 = max_f(0.0, min_f(0.999999, offset_u)) * step
+  let new_states : List<Float> = []
+  let new_weights : List<Float> = []
+  let cdf = pf.weights[0]
+  let idx = 0
+  let m = 0
+  while m < n {
+    let u = u0 + int_to_float(m) * step
+    while u > cdf && idx + 1 < n {
+      let idx = idx + 1
+      let cdf = cdf + pf.weights[idx]
+    }
+    let new_states = push(new_states, pf.states[idx])
+    let new_weights = push(new_weights, step)
+    let m = m + 1
+  }
+  ParticleFilter {
+    states: new_states,
+    weights: new_weights,
+    ess: int_to_float(n),
+  }
+}
+
+pub fn pf_update_gaussian(
+pf: ParticleFilter,
+obs: Float,
+obs_std: Float,
+resample_thresh: Float
+) : ParticleFilter {
+  let n = pf.states.len()
+  let raw_w : List<Float> = []
+  let var2 = 2.0 * obs_std * obs_std
+  let i = 0
+  while i < n {
+    let diff = obs - pf.states[i]
+    let lik = exp(-(diff * diff) / max_f(0.000001, var2))
+    let raw_w = push(raw_w, pf.weights[i] * lik)
+    let i = i + 1
+  }
+  let norm_w = normalize_probs(raw_w)
+  let ess = effective_sample_size(norm_w)
+  let updated = ParticleFilter {
+    states: pf.states,
+    weights: norm_w,
+    ess: ess,
+  }
+  if ess < resample_thresh {
+    systematic_resample(updated, 0.37)
+  } else {
+    updated
+  }
+}

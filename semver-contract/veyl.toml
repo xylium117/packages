@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/semver-contract"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Package export subset rules (required <= exported), breaking-change classification, constraint-strengthening vs. weakening proofs, and yank legality."
+license = "MIT OR Apache-2.0"
+keywords = ["semver", "contract", "exports", "breaking-change", "yank", "compatibility"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+ExportSubsetPreserved = "forall t: MissingRequiredExports(t) == 0"
+MajorBumpOnBreaking = "forall t: UnbumpedBreakingChanges(t) == 0"
+PreconditionNotStrengthened = "forall t: PreconditionStrengthened(t) == 0"
+PostconditionNotWeakened = "forall t: PostconditionWeakened(t) == 0"
+SemverMonotonic = "forall t: VersionRegressionCount(t) == 0"
+YankLegalityEnforced = "forall t: IllegalYankCount(t) == 0"

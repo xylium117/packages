@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/oauth-state"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Complete OAuth 2.1 / OIDC / PKCE / Device-Flow / Token-Exchange state machine with replay and CSRF proofs"
+
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/uniqueness" = { version = "1.0.0", path = "../uniqueness" }
+"@veyll/deadline-rules" = { version = "1.0.0", path = "../deadline-rules" }
+
+[constraints]
+pkce_s256_only = "OAuth 2.1 authorization code flows must enforce PKCE S256 and reject plain downgrade"
+csrf_and_nonce_bound = "CSRF token and OIDC nonce must match the initiating session and never be replayed"
+single_use_auth_code = "Authorization codes and device codes must be single-use and invalidated on exchange"
+deadline_enforced = "All authorization codes, device codes, and sessions must fail after expires_sec"
+device_poll_throttled = "Device flow polling must respect poll_interval_sec"

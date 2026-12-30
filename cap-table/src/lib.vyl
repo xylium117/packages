@@ -1,0 +1,408 @@
+/// `@veyll/cap-table` — Equity Cap-Table & Exit Waterfall Engine (Weave).
+///
+/// Composes `@veyll/conservation`, `@core/bitemporal-log`, and `std::decimal`
+/// to enforce:
+/// - Share class authorization & issued share conservation
+/// - Employee equity grants with cliff & linear monthly vesting
+/// - 409A FMV tracking and priced-round dilution modeling
+/// - SAFE and convertible note conversion waterfalls (cap vs discount)
+/// - Exit payout waterfalls conserving 100% of exit proceeds
+
+use std::collections
+use std::decimal
+
+// ── Temporal State & Reversible Cap-Table Transitions ──────────────────────
+
+state CapTick(t) : Int = 0
+state AuthorizedShares(t) : Int = 10000000
+state IssuedShares(t) : Int = 0
+state PoolRemainingShares(t) : Int = 1000000
+state ExitProceedsCents(t) : Int = 0
+state ExitDistributedCents(t) : Int = 0
+
+constraint MonotonicCapTick {
+  forall t: CapTick(t) >= 0
+}
+
+constraint NonNegativeIssuedShares {
+  forall t: IssuedShares(t) >= 0
+}
+
+constraint IssuedWithinAuthorized {
+  forall t: IssuedShares(t) <= AuthorizedShares(t)
+}
+
+constraint NonNegativePool {
+  forall t: PoolRemainingShares(t) >= 0
+}
+
+constraint ExitProceedsConserved {
+  forall t: ExitProceedsCents(t) == ExitDistributedCents(t)
+}
+
+branch issue_shares(shares: Int) {
+  commit ~> CapTick(t + 1) = CapTick(t) + 1
+  commit ~> IssuedShares(t + 1) = IssuedShares(t) + shares
+  revert ~> CapTick(t + 1) = CapTick(t)
+  revert ~> IssuedShares(t + 1) = IssuedShares(t)
+}
+
+branch grant_from_pool(shares: Int) {
+  commit ~> CapTick(t + 1) = CapTick(t) + 1
+  commit ~> PoolRemainingShares(t + 1) = PoolRemainingShares(t) - shares
+  commit ~> IssuedShares(t + 1) = IssuedShares(t) + shares
+  revert ~> CapTick(t + 1) = CapTick(t)
+  revert ~> PoolRemainingShares(t + 1) = PoolRemainingShares(t)
+  revert ~> IssuedShares(t + 1) = IssuedShares(t)
+}
+
+branch record_exit_distribution(proceeds: Int, distributed: Int) {
+  commit ~> CapTick(t + 1) = CapTick(t) + 1
+  commit ~> ExitProceedsCents(t + 1) = ExitProceedsCents(t) + proceeds
+  commit ~> ExitDistributedCents(t + 1) = ExitDistributedCents(t) + distributed
+  revert ~> CapTick(t + 1) = CapTick(t)
+  revert ~> ExitProceedsCents(t + 1) = ExitProceedsCents(t)
+  revert ~> ExitDistributedCents(t + 1) = ExitDistributedCents(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum SecurityKind {
+  Common,
+  Preferred,
+  OptionGrant,
+}
+
+pub struct StakeholderHolding {
+  holder_id: Int,
+  kind: SecurityKind,
+  shares: Int,
+  vesting_total_months: Int,
+  vesting_cliff_months: Int,
+  vesting_elapsed_months: Int,
+  invested_cents: Int,
+  pref_multiple_bps: Int,
+  strike_cents: Int,
+}
+
+pub struct ConvertibleInstrument {
+  inst_id: Int,
+  holder_id: Int,
+  principal_cents: Int,
+  valuation_cap_cents: Int,
+  discount_bps: Int,
+  annual_interest_bps: Int,
+  months_outstanding: Int,
+  is_note: Bool,
+  converted: Bool,
+}
+
+pub struct PayoutLine {
+  holder_id: Int,
+  payout_cents: Int,
+}
+
+pub struct CapTable {
+  authorized_shares: Int,
+  option_pool_shares: Int,
+  fmv_409a: Decimal,
+  holdings: List<StakeholderHolding>,
+  convertibles: List<ConvertibleInstrument>,
+}
+
+// ── Construction & Issuance ────────────────────────────────────────────────
+
+pub fn cap_table_new(authorized_shares: Int, option_pool_shares: Int, fmv_409a_cents: Int) : Option<CapTable> {
+  if authorized_shares <= 0 || option_pool_shares < 0 || option_pool_shares > authorized_shares || fmv_409a_cents <= 0 {
+    return Option::None
+  }
+  return Option::Some(CapTable {
+    authorized_shares: authorized_shares,
+    option_pool_shares: option_pool_shares,
+    fmv_409a: decimal_cents(fmv_409a_cents),
+    holdings: [],
+    convertibles: [],
+  })
+}
+
+pub fn total_issued_shares(ct: CapTable) : Int {
+  let sum = 0
+  let n = len(ct.holdings)
+  for i in 0..n {
+    let sum = sum + ct.holdings[i].shares
+  }
+  return sum
+}
+
+pub fn vested_shares_for(h: StakeholderHolding) : Int {
+  let is_opt = match h.kind {
+    SecurityKind::OptionGrant => true,
+    _ => false,
+  }
+  if !is_opt || h.vesting_total_months <= 0 {
+    return h.shares
+  }
+  if h.vesting_elapsed_months < h.vesting_cliff_months {
+    return 0
+  }
+  if h.vesting_elapsed_months >= h.vesting_total_months {
+    return h.shares
+  }
+  return (h.shares * h.vesting_elapsed_months) / h.vesting_total_months
+}
+
+pub fn issue_equity_holding(ct: CapTable, h: StakeholderHolding) : Option<CapTable> {
+  if h.shares <= 0 || h.invested_cents < 0 || h.strike_cents < 0 {
+    return Option::None
+  }
+  let issued = total_issued_shares(ct)
+  if issued + h.shares > ct.authorized_shares {
+    return Option::None
+  }
+  let is_opt = match h.kind {
+    SecurityKind::OptionGrant => true,
+    _ => false,
+  }
+  if is_opt && h.shares > ct.option_pool_shares {
+    return Option::None
+  }
+  let next_pool = if is_opt { ct.option_pool_shares - h.shares } else { ct.option_pool_shares }
+  return Option::Some(CapTable {
+    authorized_shares: ct.authorized_shares,
+    option_pool_shares: next_pool,
+    fmv_409a: ct.fmv_409a,
+    holdings: push(ct.holdings, h),
+    convertibles: ct.convertibles,
+  })
+}
+
+pub fn advance_vesting_months(ct: CapTable, months: Int) : Option<CapTable> {
+  if months <= 0 {
+    return Option::None
+  }
+  let next_holdings : List<StakeholderHolding> = []
+  let n = len(ct.holdings)
+  for i in 0..n {
+    let h = ct.holdings[i]
+    let next_h = StakeholderHolding {
+      holder_id: h.holder_id,
+      kind: h.kind,
+      shares: h.shares,
+      vesting_total_months: h.vesting_total_months,
+      vesting_cliff_months: h.vesting_cliff_months,
+      vesting_elapsed_months: h.vesting_elapsed_months + months,
+      invested_cents: h.invested_cents,
+      pref_multiple_bps: h.pref_multiple_bps,
+      strike_cents: h.strike_cents,
+    }
+    let next_holdings = push(next_holdings, next_h)
+  }
+  return Option::Some(CapTable {
+    authorized_shares: ct.authorized_shares,
+    option_pool_shares: ct.option_pool_shares,
+    fmv_409a: ct.fmv_409a,
+    holdings: next_holdings,
+    convertibles: ct.convertibles,
+  })
+}
+
+// ── SAFE & Convertible Note Conversion ─────────────────────────────────────
+
+pub fn add_convertible(ct: CapTable, inst: ConvertibleInstrument) : Option<CapTable> {
+  if inst.principal_cents <= 0 || inst.valuation_cap_cents <= 0 || inst.discount_bps < 0 || inst.discount_bps >= 10000 {
+    return Option::None
+  }
+  return Option::Some(CapTable {
+    authorized_shares: ct.authorized_shares,
+    option_pool_shares: ct.option_pool_shares,
+    fmv_409a: ct.fmv_409a,
+    holdings: ct.holdings,
+    convertibles: push(ct.convertibles, inst),
+  })
+}
+
+pub fn convert_all_notes_and_safes(ct: CapTable, pre_money_valuation_cents: Int) : Option<CapTable> {
+  if pre_money_valuation_cents <= 0 {
+    return Option::None
+  }
+  let base_shares = total_issued_shares(ct)
+  if base_shares <= 0 {
+    return Option::None
+  }
+  let round_pps_cents = pre_money_valuation_cents / base_shares
+  if round_pps_cents <= 0 {
+    return Option::None
+  }
+
+  let next_holdings = ct.holdings
+  let next_convs : List<ConvertibleInstrument> = []
+  let issued_so_far = base_shares
+  let n = len(ct.convertibles)
+
+  for i in 0..n {
+    let c = ct.convertibles[i]
+    if c.converted {
+      let next_convs = push(next_convs, c)
+    } else {
+      let accrued = if c.is_note {
+        (c.principal_cents * c.annual_interest_bps * c.months_outstanding) / 120000
+      } else {
+        0
+      }
+      let total_conv_amt = c.principal_cents + accrued
+      let disc_pps = (round_pps_cents * (10000 - c.discount_bps)) / 10000
+      let cap_pps = c.valuation_cap_cents / base_shares
+      let eff_pps = if cap_pps < disc_pps { cap_pps } else { disc_pps }
+      let safe_pps = if eff_pps < 1 { 1 } else { eff_pps }
+      let new_shares = total_conv_amt / safe_pps
+      if issued_so_far + new_shares > ct.authorized_shares {
+        return Option::None
+      }
+      let issued_so_far = issued_so_far + new_shares
+      let pref_h = StakeholderHolding {
+        holder_id: c.holder_id,
+        kind: SecurityKind::Preferred,
+        shares: new_shares,
+        vesting_total_months: 0,
+        vesting_cliff_months: 0,
+        vesting_elapsed_months: 0,
+        invested_cents: total_conv_amt,
+        pref_multiple_bps: 10000,
+        strike_cents: 0,
+      }
+      let next_holdings = push(next_holdings, pref_h)
+      let conv_c = ConvertibleInstrument {
+        inst_id: c.inst_id,
+        holder_id: c.holder_id,
+        principal_cents: c.principal_cents,
+        valuation_cap_cents: c.valuation_cap_cents,
+        discount_bps: c.discount_bps,
+        annual_interest_bps: c.annual_interest_bps,
+        months_outstanding: c.months_outstanding,
+        is_note: c.is_note,
+        converted: true,
+      }
+      let next_convs = push(next_convs, conv_c)
+    }
+  }
+
+  return Option::Some(CapTable {
+    authorized_shares: ct.authorized_shares,
+    option_pool_shares: ct.option_pool_shares,
+    fmv_409a: ct.fmv_409a,
+    holdings: next_holdings,
+    convertibles: next_convs,
+  })
+}
+
+pub fn model_priced_round_dilution(ct: CapTable, investor_id: Int, investment_cents: Int, pre_money_cents: Int, new_409a_cents: Int) : Option<CapTable> {
+  if investment_cents <= 0 || pre_money_cents <= 0 || new_409a_cents <= 0 {
+    return Option::None
+  }
+  let base_shares = total_issued_shares(ct)
+  if base_shares <= 0 {
+    return Option::None
+  }
+  let pps = pre_money_cents / base_shares
+  if pps <= 0 {
+    return Option::None
+  }
+  let new_shares = investment_cents / pps
+  if base_shares + new_shares > ct.authorized_shares {
+    return Option::None
+  }
+  let inv_h = StakeholderHolding {
+    holder_id: investor_id,
+    kind: SecurityKind::Preferred,
+    shares: new_shares,
+    vesting_total_months: 0,
+    vesting_cliff_months: 0,
+    vesting_elapsed_months: 0,
+    invested_cents: investment_cents,
+    pref_multiple_bps: 10000,
+    strike_cents: 0,
+  }
+  return Option::Some(CapTable {
+    authorized_shares: ct.authorized_shares,
+    option_pool_shares: ct.option_pool_shares,
+    fmv_409a: decimal_cents(new_409a_cents),
+    holdings: push(ct.holdings, inv_h),
+    convertibles: ct.convertibles,
+  })
+}
+
+// ── Exit Payout Waterfall ──────────────────────────────────────────────────
+
+pub fn compute_exit_waterfall(ct: CapTable, exit_proceeds_cents: Int) : Option<List<PayoutLine>> {
+  if exit_proceeds_cents < 0 {
+    return Option::None
+  }
+  let n = len(ct.holdings)
+  if n == 0 {
+    return Option::None
+  }
+
+  // 1. Preferred liquidation preference claims
+  let total_pref_claim = 0
+  let total_vested_common = 0
+  for i in 0..n {
+    let h = ct.holdings[i]
+    let is_pref = match h.kind {
+      SecurityKind::Preferred => true,
+      _ => false,
+    }
+    if is_pref {
+      let claim = (h.invested_cents * h.pref_multiple_bps) / 10000
+      let total_pref_claim = total_pref_claim + claim
+    } else {
+      let total_vested_common = total_vested_common + vested_shares_for(h)
+    }
+  }
+
+  let payouts : List<PayoutLine> = []
+  let distributed = 0
+  let pref_pool = if exit_proceeds_cents < total_pref_claim { exit_proceeds_cents } else { total_pref_claim }
+  let residual = exit_proceeds_cents - pref_pool
+
+  for i in 0..n {
+    let h = ct.holdings[i]
+    let is_pref = match h.kind {
+      SecurityKind::Preferred => true,
+      _ => false,
+    }
+    let pay = if is_pref {
+      if total_pref_claim > 0 {
+        let claim = (h.invested_cents * h.pref_multiple_bps) / 10000
+        (pref_pool * claim) / total_pref_claim
+      } else {
+        0
+      }
+    } else {
+      if total_vested_common > 0 {
+        let v = vested_shares_for(h)
+        (residual * v) / total_vested_common
+      } else {
+        0
+      }
+    }
+    let distributed = distributed + pay
+    let payouts = push(payouts, PayoutLine { holder_id: h.holder_id, payout_cents: pay })
+  }
+
+  // Assign integer division remainder (dust) to first stakeholder to conserve proceeds 100%
+  let dust = exit_proceeds_cents - distributed
+  if dust != 0 {
+    let first = payouts[0]
+    let payouts = list_set(payouts, 0, PayoutLine { holder_id: first.holder_id, payout_cents: first.payout_cents + dust })
+  }
+  return Option::Some(payouts)
+}
+
+pub fn sum_payouts(lines: List<PayoutLine>) : Int {
+  let total = 0
+  let n = len(lines)
+  for i in 0..n {
+    let total = total + lines[i].payout_cents
+  }
+  return total
+}

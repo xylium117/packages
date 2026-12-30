@@ -1,0 +1,56 @@
+/// End-to-end demonstration of `@veyll/config-registry`.
+
+use src::lib
+
+fn run_config_registry_demo() : Bool {
+  let reg = registry_new()
+  let rules = [
+  SchemaRule { key: "pool_size", kind: ValueKind::IntVal, required: true, min_int: 1, max_int: 256, },
+  SchemaRule { key: "log_level", kind: ValueKind::StringVal, required: true, min_int: 0, max_int: 0, },
+  ]
+  let reg = register_schema(reg, "base", rules)
+  let reg = register_schema(reg, "prod", rules)
+
+  let base_entries = [
+  ConfigEntry { key: "pool_size", kind: ValueKind::IntVal, str_val: "", int_val: 16, bool_val: false, },
+  ConfigEntry { key: "log_level", kind: ValueKind::StringVal, str_val: "info", int_val: 0, bool_val: false, },
+  ]
+  let pub1 = publish_revision(reg, "base", "", base_entries, "alice", 10)
+  let reg = pub1[0]
+  let v1_opt = pub1[1]
+  if v1_opt.is_none() { return false }
+
+  let prod_entries = [
+  ConfigEntry { key: "pool_size", kind: ValueKind::IntVal, str_val: "", int_val: 64, bool_val: false, },
+  ConfigEntry { key: "log_level", kind: ValueKind::StringVal, str_val: "warn", int_val: 0, bool_val: false, },
+  ]
+  let pub2 = publish_revision(reg, "prod", "base", prod_entries, "bob", 20)
+  let reg = pub2[0]
+  let v2_opt = pub2[1]
+  if v2_opt.is_none() { return false }
+
+  let effective = resolve_effective_config(reg, "prod")
+  if effective.len() != 2 { return false }
+
+  let prod_v3_entries = [
+  ConfigEntry { key: "pool_size", kind: ValueKind::IntVal, str_val: "", int_val: 128, bool_val: false, },
+  ConfigEntry { key: "log_level", kind: ValueKind::StringVal, str_val: "warn", int_val: 0, bool_val: false, },
+  ]
+  let pub3 = publish_revision(reg, "prod", "base", prod_v3_entries, "bob", 30)
+  let reg = pub3[0]
+  let v3_opt = pub3[1]
+  let v2 = match v2_opt { Option::Some(v) => v, Option::None => 0 }
+  let v3 = match v3_opt { Option::Some(v) => v, Option::None => 0 }
+  let diffs = diff_revisions(reg, v2, v3)
+  if diffs.len() != 1 { return false }
+
+  let rolled_opt = atomic_rollback(reg, "prod", v2)
+  return match rolled_opt {
+    Option::Some(r) => registry_invariants_hold(r),
+    Option::None => false,
+  }
+}
+
+test demo_config_registry {
+  assert run_config_registry_demo()
+}

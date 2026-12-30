@@ -1,0 +1,320 @@
+/// `@veyll/unit-bounds` — SI, Imperial & CGS Dimensional Analysis and Uncertainty Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::physics` and `std::decimal`.
+/// Covers:
+/// - 7-base SI dimensional algebra (L, M, T, I, Theta, N, J)
+/// - Exact SI / Imperial / CGS conversion factors in `Decimal`
+/// - Physical non-negativity laws (mass, Kelvin temperature, length, pressure)
+/// - Linear & relative uncertainty-propagation bounds
+
+use std::decimal
+use std::math
+use std::physics
+
+// ── Dimensional Algebra Types ─────────────────────────────────────────────
+
+/// 7-component SI base dimension exponents: [L, M, T, I, Theta, N, J].
+pub struct Dim {
+  length: Int,
+  mass: Int,
+  time: Int,
+  current: Int,
+  temperature: Int,
+  amount: Int,
+  luminous: Int,
+}
+
+pub enum UnitSystem {
+  SI,
+  CGS,
+  Imperial,
+}
+
+pub enum LengthUnit {
+  Meter,
+  Centimeter,
+  Millimeter,
+  Kilometer,
+  Inch,
+  Foot,
+  Yard,
+  Mile,
+}
+
+pub enum MassUnit {
+  Kilogram,
+  Gram,
+  Milligram,
+  PoundMass,
+  Ounce,
+}
+
+pub enum TempUnit {
+  Kelvin,
+  Celsius,
+  Fahrenheit,
+}
+
+pub struct Quantity {
+  value: Decimal,
+  uncertainty: Decimal,
+  dim: Dim,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state DimensionMismatchCount(t) : Int = 0
+state ConversionDriftBps(t) : Int = 0
+state MassMilligrams(t) : Int = 1000000
+state TempMillikelvin(t) : Int = 293150
+state LengthMicrometers(t) : Int = 1000000
+state PressurePascals(t) : Int = 101325
+state UncertaintyBoundMicro(t) : Int = 500
+state PropagatedSumErr(t) : Int = 200
+state ErrA(t) : Int = 100
+state ErrB(t) : Int = 100
+state RelErrProdBps(t) : Int = 30
+state RelErrABps(t) : Int = 15
+state RelErrBBps(t) : Int = 15
+state NonDimensionlessTranscendental(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// All additive/relational operations must be dimensionally homogeneous.
+constraint DimensionHomogeneous {
+  forall t: DimensionMismatchCount(t) == 0
+}
+
+/// Unit conversion scale factors must exhibit zero drift.
+constraint ConversionScaleExact {
+  forall t: ConversionDriftBps(t) == 0
+}
+
+/// Inertial/gravitational mass must be strictly non-negative.
+constraint MassNonNegative {
+  forall t: MassMilligrams(t) >= 0
+}
+
+/// Absolute thermodynamic temperature in Kelvin must be non-negative.
+constraint KelvinNonNegative {
+  forall t: TempMillikelvin(t) >= 0
+}
+
+/// Geometric length / distance must be non-negative.
+constraint LengthNonNegative {
+  forall t: LengthMicrometers(t) >= 0
+}
+
+/// Absolute thermodynamic pressure must be non-negative.
+constraint PressureNonNegative {
+  forall t: PressurePascals(t) >= 0
+}
+
+/// Measurement uncertainty magnitudes must be non-negative.
+constraint UncertaintyNonNegative {
+  forall t: UncertaintyBoundMicro(t) >= 0
+}
+
+/// First-order additive uncertainty bound: delta(a +- b) <= delta(a) + delta(b).
+constraint AdditiveUncertaintyBound {
+  forall t: PropagatedSumErr(t) <= ErrA(t) + ErrB(t)
+}
+
+/// First-order multiplicative relative error bound: rel(a * b) <= rel(a) + rel(b).
+constraint MultiplicativeRelErrBound {
+  forall t: RelErrProdBps(t) <= RelErrABps(t) + RelErrBBps(t)
+}
+
+/// Arguments to transcendental functions (sin, cos, exp, ln) must be dimensionless.
+constraint DimensionlessTranscendental {
+  forall t: NonDimensionlessTranscendental(t) == 0
+}
+
+// ── Base & Derived Dimension Constructors ─────────────────────────────────
+
+pub fn dim_dimensionless() : Dim {
+  return Dim { length: 0, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_length() : Dim {
+  return Dim { length: 1, mass: 0, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_mass() : Dim {
+  return Dim { length: 0, mass: 1, time: 0, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_time() : Dim {
+  return Dim { length: 0, mass: 0, time: 1, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_velocity() : Dim {
+  return Dim { length: 1, mass: 0, time: -1, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_acceleration() : Dim {
+  return Dim { length: 1, mass: 0, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_force() : Dim {
+  return Dim { length: 1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_energy() : Dim {
+  return Dim { length: 2, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_pressure() : Dim {
+  return Dim { length: -1, mass: 1, time: -2, current: 0, temperature: 0, amount: 0, luminous: 0 }
+}
+
+pub fn dim_temperature() : Dim {
+  return Dim { length: 0, mass: 0, time: 0, current: 0, temperature: 1, amount: 0, luminous: 0 }
+}
+
+// ── Dimensional Algebra Operations ────────────────────────────────────────
+
+pub fn dim_eq(a: Dim, b: Dim) : Bool {
+  return a.length == b.length
+  && a.mass == b.mass
+  && a.time == b.time
+  && a.current == b.current
+  && a.temperature == b.temperature
+  && a.amount == b.amount
+  && a.luminous == b.luminous
+}
+
+pub fn dim_is_dimensionless(d: Dim) : Bool {
+  return dim_eq(d, dim_dimensionless())
+}
+
+pub fn dim_mul(a: Dim, b: Dim) : Dim {
+  return Dim {
+    length: a.length + b.length,
+    mass: a.mass + b.mass,
+    time: a.time + b.time,
+    current: a.current + b.current,
+    temperature: a.temperature + b.temperature,
+    amount: a.amount + b.amount,
+    luminous: a.luminous + b.luminous,
+  }
+}
+
+pub fn dim_div(a: Dim, b: Dim) : Dim {
+  return Dim {
+    length: a.length - b.length,
+    mass: a.mass - b.mass,
+    time: a.time - b.time,
+    current: a.current - b.current,
+    temperature: a.temperature - b.temperature,
+    amount: a.amount - b.amount,
+    luminous: a.luminous - b.luminous,
+  }
+}
+
+pub fn dim_pow(d: Dim, exp: Int) : Dim {
+  return Dim {
+    length: d.length * exp,
+    mass: d.mass * exp,
+    time: d.time * exp,
+    current: d.current * exp,
+    temperature: d.temperature * exp,
+    amount: d.amount * exp,
+    luminous: d.luminous * exp,
+  }
+}
+
+// ── Exact SI / Imperial / CGS Conversion Factors ──────────────────────────
+
+/// Exact conversion factor to meters (`Decimal`).
+pub fn length_to_meters_factor(u: LengthUnit) : Decimal {
+  return match u {
+    LengthUnit::Meter => decimal_from_int(1),
+    LengthUnit::Centimeter => decimal_new(1, 2),
+    LengthUnit::Millimeter => decimal_new(1, 3),
+    LengthUnit::Kilometer => decimal_from_int(1000),
+    LengthUnit::Inch => decimal_new(254, 4),
+    LengthUnit::Foot => decimal_new(3048, 4),
+    LengthUnit::Yard => decimal_new(9144, 4),
+    LengthUnit::Mile => decimal_new(1609344, 3),
+  }
+}
+
+/// Convert a length `val` from `from_unit` to meters.
+pub fn length_to_meters(val: Decimal, from_unit: LengthUnit) : Decimal {
+  return dec_mul(val, length_to_meters_factor(from_unit))
+}
+
+/// Exact conversion factor to kilograms (`Decimal`).
+pub fn mass_to_kg_factor(u: MassUnit) : Decimal {
+  return match u {
+    MassUnit::Kilogram => decimal_from_int(1),
+    MassUnit::Gram => decimal_new(1, 3),
+    MassUnit::Milligram => decimal_new(1, 6),
+    MassUnit::PoundMass => decimal_new(45359237, 8),
+    MassUnit::Ounce => decimal_new(28349523125, 12),
+  }
+}
+
+/// Convert a mass `val` from `from_unit` to kilograms.
+pub fn mass_to_kg(val: Decimal, from_unit: MassUnit) : Decimal {
+  return dec_mul(val, mass_to_kg_factor(from_unit))
+}
+
+/// Convert temperature to Kelvin (`Decimal`, exact affine offset).
+pub fn temp_to_kelvin(val: Decimal, u: TempUnit) : Decimal {
+  return match u {
+    TempUnit::Kelvin => val,
+    TempUnit::Celsius => dec_add(val, decimal_new(27315, 2)),
+    TempUnit::Fahrenheit => dec_add(
+    dec_mul(dec_sub(val, decimal_from_int(32)), dec_div(decimal_from_int(5), decimal_from_int(9), 6, RoundingMode::HalfEven)),
+    decimal_new(27315, 2)
+    ),
+  }
+}
+
+// ── Physical Non-Negativity & Uncertainty Propagation ─────────────────────
+
+/// Verify that a physical quantity with non-negative domain (mass, length, Kelvin, pressure) is >= 0 and has uncertainty >= 0.
+pub fn non_negative_quantity_valid(q: Quantity) : Bool {
+  return dec_ge(q.value, decimal_new(0, q.value.scale))
+  && dec_ge(q.uncertainty, decimal_new(0, q.uncertainty.scale))
+}
+
+/// Verify additive uncertainty propagation: `res.dim == a.dim == b.dim` and `res.uncertainty <= a.uncertainty + b.uncertainty`.
+pub fn additive_uncertainty_valid(a: Quantity, b: Quantity, res: Quantity) : Bool {
+  if !dim_eq(a.dim, b.dim) || !dim_eq(res.dim, a.dim) {
+    return false
+  }
+  if dec_is_negative(a.uncertainty) || dec_is_negative(b.uncertainty) || dec_is_negative(res.uncertainty) {
+    return false
+  }
+  let bound = dec_add(a.uncertainty, b.uncertainty)
+  return dec_le(res.uncertainty, bound)
+}
+
+/// Verify multiplicative uncertainty propagation for `Float` measurements:
+/// `|du / u| <= |da / a| + |db / b| + tol`.
+pub fn multiplicative_rel_uncertainty_valid(
+a: Float, da: Float,
+b: Float, db: Float,
+u: Float, du: Float,
+tol: Float
+) : Bool {
+  if da < 0.0 || db < 0.0 || du < 0.0 || tol < 0.0 {
+    return false
+  }
+  if abs_float(a) <= 0.0 || abs_float(b) <= 0.0 || abs_float(u) <= 0.0 {
+    return false
+  }
+  let rel_a = da / abs_float(a)
+  let rel_b = db / abs_float(b)
+  let rel_u = du / abs_float(u)
+  return rel_u <= rel_a + rel_b + tol
+}
+
+/// Verify Euclidean vector magnitude of a 3D force/velocity is non-negative and finite.
+pub fn vec3_magnitude_non_negative(v: Vec3) : Bool {
+  let n = v.norm()
+  return is_finite(n) && n >= 0.0
+}

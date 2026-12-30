@@ -1,0 +1,41 @@
+use src::lib
+
+test adversarial_parallel_edges_not_bridges {
+  let g = ugraph_new(3)
+  let g = ugraph_add_edge(g, 0, 1)
+  let g = ugraph_add_edge(g, 0, 1)
+  let g = ugraph_add_edge(g, 1, 2)
+
+  let res = find_cut_vertices_and_bridges(g)
+  assert res.bridges.len() == 1
+  assert res.bridges[0].u == 1
+  assert res.bridges[0].v == 2
+}
+
+test adversarial_unsatisfiable_two_sat {
+  let sat = two_sat_new(2)
+  let sat = two_sat_add_clause(sat, 0, true, 1, true)
+  let sat = two_sat_add_clause(sat, 0, true, 1, false)
+  let sat = two_sat_add_clause(sat, 0, false, 1, true)
+  let sat = two_sat_add_clause(sat, 0, false, 1, false)
+
+  let res = two_sat_solve(sat)
+  assert !res.satisfiable
+}
+
+test adversarial_self_loops_and_unreachable_dominators {
+  let g = digraph_new(4)
+  let g = digraph_add_edge(g, 0, 0)
+  let g = digraph_add_edge(g, 0, 1)
+  let g = digraph_add_edge(g, 2, 3)
+
+  let scc = tarjan_scc(g)
+  assert scc.count == 4
+
+  let dom = lengauer_tarjan_dominators(g, 0)
+  assert dom.reachable[0]
+  assert dom.reachable[1]
+  assert !dom.reachable[2]
+  assert !dom.reachable[3]
+  assert dom.idom[2] == -1
+}

@@ -1,0 +1,66 @@
+use src::lib
+
+fn make_chain() : List<EchelonState> {
+  return [
+    EchelonState {
+      name: "Store",
+      day: 0,
+      on_hand: 100,
+      backorder: 0,
+      pipeline: [],
+      total_demand: 0,
+      total_fulfilled: 0,
+      stockout_days: 0,
+      last_order_qty: 0,
+    },
+    EchelonState {
+      name: "DC",
+      day: 0,
+      on_hand: 250,
+      backorder: 0,
+      pipeline: [],
+      total_demand: 0,
+      total_fulfilled: 0,
+      stockout_days: 0,
+      last_order_qty: 0,
+    },
+  ]
+}
+
+fn make_policies() : List<EchelonPolicy> {
+  return [
+    EchelonPolicy {
+      kind: PolicyKind::SQ,
+      reorder_point_s: 50,
+      order_qty_q: 80,
+      review_period_r: 1,
+      order_up_to_s: 0,
+      base_lead_days: 2,
+      lead_jitter_days: 0,
+    },
+    EchelonPolicy {
+      kind: PolicyKind::RS,
+      reorder_point_s: 0,
+      order_qty_q: 0,
+      review_period_r: 4,
+      order_up_to_s: 260,
+      base_lead_days: 2,
+      lead_jitter_days: 1,
+    },
+  ]
+}
+
+test integration_replenishment_and_bullwhip {
+  let chain = make_chain()
+  let pols = make_policies()
+  let sim = run_monte_carlo_stockout_sim(chain, pols, 25, 4, 15, 2, 1337)
+  assert sim.mean_fill_rate > 0.85
+  assert sim.stockout_prob >= 0.0
+  assert sim.stockout_prob <= 1.0
+  assert sim.bullwhip_ratio >= 1.0
+
+  record_inventory_step(25, 180, 80, 0, 9500, 1500)
+  assert SimDay(1) == 25
+  assert TotalInTransit(1) == 80
+  assert CumulativeBackorders(1) == 0
+}

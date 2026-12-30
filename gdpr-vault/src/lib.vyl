@@ -1,0 +1,354 @@
+use std::collections
+use std::string
+
+pub struct ConsentRecord {
+  subject_id: String,
+  purpose: String,
+  granted: Bool,
+  lawful_basis: String,
+  updated_sec: Int,
+  version: Int,
+}
+
+pub struct PersonalRecord {
+  record_id: String,
+  subject_id: String,
+  purpose: String,
+  category: String,
+  payload_summary: String,
+  created_sec: Int,
+  retention_until_sec: Int,
+  legal_hold: Bool,
+  erased: Bool,
+  erased_at_sec: Int,
+}
+
+pub struct AuditEvent {
+  seq: Int,
+  action: String,
+  subject_id: String,
+  record_id: String,
+  timestamp_sec: Int,
+  detail: String,
+}
+
+pub struct DsarExport {
+  subject_id: String,
+  generated_sec: Int,
+  record_ids: List<String>,
+  purposes: List<String>,
+  record_count: Int,
+}
+
+pub struct ErasureProof {
+  subject_id: String,
+  erased_count: Int,
+  skipped_hold_count: Int,
+  proof_token: String,
+  verified_at_sec: Int,
+}
+
+pub struct GdprVault {
+  consents: Map<String, ConsentRecord>,
+  records: List<PersonalRecord>,
+  audit_log: List<AuditEvent>,
+}
+
+pub struct VaultActionResult {
+  ok: Bool,
+  error_code: String,
+  vault: GdprVault,
+}
+
+pub struct ErasureResult {
+  ok: Bool,
+  proof: ErasureProof,
+  vault: GdprVault,
+}
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = "0123456789"
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn consent_key(subject_id: String, purpose: String) : String {
+  return subject_id + "::" + purpose
+}
+
+pub fn new_gdpr_vault() : GdprVault {
+  return GdprVault {
+    consents: map_new(),
+    records: [],
+    audit_log: [],
+  }
+}
+
+fn append_audit(
+log: List<AuditEvent>,
+action: String,
+subject_id: String,
+record_id: String,
+now_sec: Int,
+detail: String
+) : List<AuditEvent> {
+  let ev = AuditEvent {
+    seq: len(log) + 1,
+    action: action,
+    subject_id: subject_id,
+    record_id: record_id,
+    timestamp_sec: now_sec,
+    detail: detail,
+  }
+  return push(log, ev)
+}
+
+pub fn set_consent(
+vault: GdprVault,
+subject_id: String,
+purpose: String,
+granted: Bool,
+lawful_basis: String,
+now_sec: Int
+) : GdprVault {
+  let key = consent_key(subject_id, purpose)
+  let prev_ver = match map_get(vault.consents, key) {
+    Option::Some(c) => c.version,
+    Option::None => 0,
+  }
+  let rec = ConsentRecord {
+    subject_id: subject_id,
+    purpose: purpose,
+    granted: granted,
+    lawful_basis: lawful_basis,
+    updated_sec: now_sec,
+    version: prev_ver + 1,
+  }
+  let next_consents = map_set(vault.consents, key, rec)
+  let status_txt = if granted { "granted" } else { "withdrawn" }
+  let next_log = append_audit(
+  vault.audit_log,
+  "CONSENT_UPDATE",
+  subject_id,
+  purpose,
+  now_sec,
+  "Consent " + status_txt + " (" + lawful_basis + ")"
+  )
+  return GdprVault {
+    consents: next_consents,
+    records: vault.records,
+    audit_log: next_log,
+  }
+}
+
+pub fn has_valid_consent(vault: GdprVault, subject_id: String, purpose: String) : Bool {
+  let key = consent_key(subject_id, purpose)
+  match map_get(vault.consents, key) {
+    Option::Some(c) => {
+      if c.lawful_basis == "legal_obligation" || c.lawful_basis == "contract" {
+        return true
+      }
+      return c.granted
+    }
+    Option::None => {
+      return false
+    }
+  }
+}
+
+pub fn ingest_record(
+vault: GdprVault,
+record_id: String,
+subject_id: String,
+purpose: String,
+category: String,
+payload_summary: String,
+now_sec: Int,
+retention_sec: Int,
+legal_hold: Bool
+) : VaultActionResult {
+  if retention_sec <= 0 {
+    return VaultActionResult {
+      ok: false,
+      error_code: "INVALID_RETENTION",
+      vault: vault,
+    }
+  }
+  if !has_valid_consent(vault, subject_id, purpose) {
+    return VaultActionResult {
+      ok: false,
+      error_code: "CONSENT_REQUIRED",
+      vault: vault,
+    }
+  }
+  let rec = PersonalRecord {
+    record_id: record_id,
+    subject_id: subject_id,
+    purpose: purpose,
+    category: category,
+    payload_summary: payload_summary,
+    created_sec: now_sec,
+    retention_until_sec: now_sec + retention_sec,
+    legal_hold: legal_hold,
+    erased: false,
+    erased_at_sec: 0,
+  }
+  let next_records = push(vault.records, rec)
+  let next_log = append_audit(
+  vault.audit_log,
+  "RECORD_INGEST",
+  subject_id,
+  record_id,
+  now_sec,
+  "Purpose=" + purpose + " Category=" + category
+  )
+  let next_vault = GdprVault {
+    consents: vault.consents,
+    records: next_records,
+    audit_log: next_log,
+  }
+  return VaultActionResult {
+    ok: true,
+    error_code: "OK",
+    vault: next_vault,
+  }
+}
+
+pub fn build_dsar_export(vault: GdprVault, subject_id: String, now_sec: Int) : DsarExport {
+  let ids: List<String> = []
+  let purposes: List<String> = []
+  let i = 0
+  while i < len(vault.records) {
+    let r = vault.records[i]
+    if r.subject_id == subject_id && !r.erased {
+      let ids = push(ids, r.record_id)
+      let purposes = push(purposes, r.purpose)
+    }
+    let i = i + 1
+  }
+  return DsarExport {
+    subject_id: subject_id,
+    generated_sec: now_sec,
+    record_ids: ids,
+    purposes: purposes,
+    record_count: len(ids),
+  }
+}
+
+pub fn execute_erasure(vault: GdprVault, subject_id: String, now_sec: Int) : ErasureResult {
+  let next_records = vault.records
+  let erased_n = 0
+  let hold_n = 0
+  let i = 0
+  while i < len(next_records) {
+    let r = next_records[i]
+    if r.subject_id == subject_id && !r.erased {
+      if r.legal_hold {
+        let hold_n = hold_n + 1
+      } else {
+        let wiped = PersonalRecord {
+          record_id: r.record_id,
+          subject_id: r.subject_id,
+          purpose: r.purpose,
+          category: r.category,
+          payload_summary: "[ERASED]",
+          created_sec: r.created_sec,
+          retention_until_sec: r.retention_until_sec,
+          legal_hold: false,
+          erased: true,
+          erased_at_sec: now_sec,
+        }
+        let next_records = list_set(next_records, i, wiped)
+        let erased_n = erased_n + 1
+      }
+    }
+    let i = i + 1
+  }
+  let next_log = append_audit(
+  vault.audit_log,
+  "DSAR_ERASURE",
+  subject_id,
+  "*",
+  now_sec,
+  "Erased=" + fmt_int(erased_n) + " SkippedHold=" + fmt_int(hold_n)
+  )
+  let next_vault = GdprVault {
+    consents: vault.consents,
+    records: next_records,
+    audit_log: next_log,
+  }
+  let proof = ErasureProof {
+    subject_id: subject_id,
+    erased_count: erased_n,
+    skipped_hold_count: hold_n,
+    proof_token: "erasure_proof_" + subject_id + "_" + fmt_int(now_sec) + "_" + fmt_int(erased_n),
+    verified_at_sec: now_sec,
+  }
+  return ErasureResult {
+    ok: true,
+    proof: proof,
+    vault: next_vault,
+  }
+}
+
+pub fn enforce_retention_sweep(vault: GdprVault, now_sec: Int) : GdprVault {
+  let next_records = vault.records
+  let swept = 0
+  let i = 0
+  while i < len(next_records) {
+    let r = next_records[i]
+    if !r.erased && !r.legal_hold && now_sec >= r.retention_until_sec {
+      let wiped = PersonalRecord {
+        record_id: r.record_id,
+        subject_id: r.subject_id,
+        purpose: r.purpose,
+        category: r.category,
+        payload_summary: "[RETENTION_EXPIRED]",
+        created_sec: r.created_sec,
+        retention_until_sec: r.retention_until_sec,
+        legal_hold: false,
+        erased: true,
+        erased_at_sec: now_sec,
+      }
+      let next_records = list_set(next_records, i, wiped)
+      let swept = swept + 1
+    }
+    let i = i + 1
+  }
+  let next_log = append_audit(
+  vault.audit_log,
+  "RETENTION_SWEEP",
+  "*",
+  "*",
+  now_sec,
+  "Swept=" + fmt_int(swept)
+  )
+  return GdprVault {
+    consents: vault.consents,
+    records: next_records,
+    audit_log: next_log,
+  }
+}
+
+state ErasedRecords(t) : Int = 0
+state RetainedRecords(t) : Int = 0
+
+branch GdprErasureStep {
+  commit ~> ErasedRecords(t + 1) = ErasedRecords(t) + 1
+  revert ~> RetainedRecords(t + 1) = RetainedRecords(t) + 1
+}

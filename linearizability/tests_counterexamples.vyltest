@@ -1,0 +1,108 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/linearizability`.
+
+use std::time
+use std::temporal
+use src::lib
+
+branch adversarial_lin_outside_interval() {
+  commit ~> InvokeTick(t + 1) = 5
+  commit ~> ResponseTick(t + 1) = 8
+  commit ~> LinTick(t + 1) = 10
+  revert ~> InvokeTick(t + 1) = InvokeTick(t)
+  revert ~> ResponseTick(t + 1) = ResponseTick(t)
+  revert ~> LinTick(t + 1) = LinTick(t)
+}
+
+branch adversarial_write_skew_conflict() {
+  commit ~> ConcurrentWriteConflicts(t + 1) = 1
+  revert ~> ConcurrentWriteConflicts(t + 1) = 0
+}
+
+branch adversarial_stale_register_read() {
+  commit ~> ObservedRegisterValue(t + 1) = 99
+  commit ~> ExpectedSeqValue(t + 1) = 42
+  revert ~> ObservedRegisterValue(t + 1) = ObservedRegisterValue(t)
+  revert ~> ExpectedSeqValue(t + 1) = ExpectedSeqValue(t)
+}
+
+test pruned_adversarial_linearizability_branches {
+  adversarial_lin_outside_interval()
+  assert LinTick(1) == 1
+  adversarial_write_skew_conflict()
+  assert ConcurrentWriteConflicts(2) == 0
+  adversarial_stale_register_read()
+  assert ObservedRegisterValue(3) == 0
+}
+
+test counterexamples_linearizability_and_si_violations {
+  // Lin point outside [start, end)
+  let bad_op = LinearizableOp {
+    op_id: 1,
+    kind: OpKind::Read,
+    interval: time_range_new(2, 5),
+    lin_tick: 5,
+    expected_val: 0,
+    arg_val: 0,
+    return_val: 0,
+  }
+  assert !lin_point_in_interval(bad_op)
+
+  // Real-time precedence violated: op1 ends at 4 <= op2 starts at 4, but lin1=6 > lin2=5
+  let op1 = LinearizableOp {
+    op_id: 1,
+    kind: OpKind::Write,
+    interval: time_range_new(0, 4),
+    lin_tick: 6,
+    expected_val: 0,
+    arg_val: 1,
+    return_val: 1,
+  }
+  let op2 = LinearizableOp {
+    op_id: 2,
+    kind: OpKind::Read,
+    interval: time_range_new(4, 8),
+    lin_tick: 5,
+    expected_val: 0,
+    arg_val: 0,
+    return_val: 1,
+  }
+  assert !real_time_precedence_valid(op1, op2)
+
+  // Sequential spec violation: read returns stale 0 after write(10)
+  let w = LinearizableOp {
+    op_id: 1,
+    kind: OpKind::Write,
+    interval: time_range_new(0, 3),
+    lin_tick: 1,
+    expected_val: 0,
+    arg_val: 10,
+    return_val: 10,
+  }
+  let stale_r = LinearizableOp {
+    op_id: 2,
+    kind: OpKind::Read,
+    interval: time_range_new(3, 6),
+    lin_tick: 4,
+    expected_val: 0,
+    arg_val: 0,
+    return_val: 0,
+  }
+  assert !sequential_register_valid([w, stale_r], 0)
+
+  // Snapshot isolation write-write conflict on key 2
+  let tx_a = StrictTx {
+    tx_id: 1,
+    interval: time_range_new(1, 6),
+    commit_tick: 5,
+    snapshot_tick: 1,
+    write_keys: [1, 2],
+  }
+  let tx_b = StrictTx {
+    tx_id: 2,
+    interval: time_range_new(3, 8),
+    commit_tick: 7,
+    snapshot_tick: 2,
+    write_keys: [2, 3],
+  }
+  assert !snapshot_isolation_pair_valid(SnapshotTxPair { tx_a: tx_a, tx_b: tx_b })
+}

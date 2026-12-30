@@ -1,0 +1,36 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/leader-lease`.
+
+use src::lib
+
+test pruned_split_brain_and_negative_term {
+  elect_leader(1)
+  // Negative term violates NonNegativeTerm -> pruned, revert keeps Term == 1
+  elect_leader(-3)
+  assert Term(2) == 1
+
+  // Negative step_down / expire_leader_lease when already stepped down
+  step_down()
+  assert LeaderCount(3) == 0
+  assert LeaseActive(3) == 0
+}
+
+test adversarial_partitioned_prevote_and_higher_term_fencing {
+  let c0 = leader_cluster_new("n1", ["n2", "n3"], 5)
+  let c1 = leader_start_prevote(c0)
+  // Partitioned node gets two rejections -> stays at term 0 (no term inflation!)
+  let c2 = leader_record_prevote(c1, "n2", false)
+  let c3 = leader_record_prevote(c2, "n3", false)
+  assert c3.term == 0
+  assert !leader_is_lease_valid(c3)
+
+  // Higher remote term forces immediate step-down
+  let d1 = leader_start_prevote(c3)
+  let d2 = leader_record_prevote(d1, "n2", true)
+  let d3 = leader_record_vote(d2, "n2", true)
+  assert leader_is_lease_valid(d3)
+
+  let d4 = leader_observe_higher_term(d3, 10)
+  assert d4.term == 10
+  assert !leader_is_lease_valid(d4)
+  assert d4.step_downs == 1
+}

@@ -1,0 +1,402 @@
+/// `@veyll/graph-laws` — Formal Graph Theory & Topological Invariant Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::graph`.
+/// Covers:
+/// - DAG acyclicity & Kahn topological stability
+/// - k-vertex / k-edge connectivity & reachability
+/// - Planarity Euler characteristic & Kuratowski edge bounds
+/// - Bipartiteness & 2-coloring validity
+/// - Degree bounds & handshaking lemma
+/// - Dominator & post-dominator control-flow invariants
+
+use std::collections
+use std::graph
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum PartitionColor {
+  Left,
+  Right,
+}
+
+pub struct PlanarGraphMetrics {
+  vertices: Int,
+  edges: Int,
+  faces: Int,
+  components: Int,
+  is_simple: Bool,
+  is_triangle_free: Bool,
+}
+
+pub struct DegreeSpec {
+  min_in_degree: Int,
+  max_in_degree: Int,
+  min_out_degree: Int,
+  max_out_degree: Int,
+}
+
+pub struct DominatorPair {
+  dominator: String,
+  node: String,
+}
+
+pub struct ColoredEdge {
+  u: String,
+  v: String,
+  color_u: PartitionColor,
+  color_v: PartitionColor,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state CycleCount(t) : Int = 0
+state MinVertexCut(t) : Int = 2
+state RequiredK(t) : Int = 2
+state PlanarVertices(t) : Int = 4
+state PlanarEdges(t) : Int = 6
+state PlanarFaces(t) : Int = 4
+state SamePartitionEdges(t) : Int = 0
+state MaxObservedDegree(t) : Int = 3
+state MaxAllowedDegree(t) : Int = 4
+state DegreeSum(t) : Int = 12
+state UndirectedEdges(t) : Int = 6
+state UnreachableFromEntry(t) : Int = 0
+state NodesWithoutExitPath(t) : Int = 0
+state BackEdgeViolations(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// Directed acyclic graphs must contain zero cycles.
+constraint DagAcyclic {
+  forall t: CycleCount(t) == 0
+}
+
+/// Minimum vertex cut must meet or exceed the required connectivity k.
+constraint KVertexConnected {
+  forall t: MinVertexCut(t) >= RequiredK(t)
+}
+
+/// Simple connected planar graphs with V >= 3 satisfy E <= 3V - 6.
+constraint PlanarEdgeBound {
+  forall t: PlanarEdges(t) <= 3 * PlanarVertices(t) - 6
+}
+
+/// Euler's polyhedral formula V - E + F == 2 for connected planar embeddings.
+constraint PlanarEulerCharacteristic {
+  forall t: PlanarVertices(t) - PlanarEdges(t) + PlanarFaces(t) == 2
+}
+
+/// Bipartite graphs have zero edges connecting nodes in the same partition.
+constraint BipartiteTwoColored {
+  forall t: SamePartitionEdges(t) == 0
+}
+
+/// Observed maximum node degree must not exceed the configured bound.
+constraint DegreeBounded {
+  forall t: MaxObservedDegree(t) <= MaxAllowedDegree(t)
+}
+
+/// Handshaking lemma: sum of vertex degrees equals 2 * |E|.
+constraint HandshakingLemma {
+  forall t: DegreeSum(t) == 2 * UndirectedEdges(t)
+}
+
+/// Every reachable node in a CFG must be reachable from the entry node.
+constraint EntryDominatesAll {
+  forall t: UnreachableFromEntry(t) == 0
+}
+
+/// Every node in a well-formed CFG must have a path to the exit node.
+constraint PostDominatorExit {
+  forall t: NodesWithoutExitPath(t) == 0
+}
+
+/// Topological ordering must have zero back-edge violations.
+constraint TopoOrderStable {
+  forall t: BackEdgeViolations(t) == 0
+}
+
+// ── Pure Helper Functions ─────────────────────────────────────────────────
+
+fn index_of_str(xs: List<String>, target: String) : Int {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] == target {
+      return i
+    }
+  }
+  return -1
+}
+
+fn contains_str_local(xs: List<String>, target: String) : Bool {
+  return index_of_str(xs, target) >= 0
+}
+
+fn color_eq(a: PartitionColor, b: PartitionColor) : Bool {
+  return match a {
+    PartitionColor::Left => match b {
+      PartitionColor::Left => true,
+      PartitionColor::Right => false,
+    },
+    PartitionColor::Right => match b {
+      PartitionColor::Left => false,
+      PartitionColor::Right => true,
+    },
+  }
+}
+
+// ── Acyclicity & Topological Stability Validators ─────────────────────────
+
+/// Return `true` if `g` has no self-loops and `graph_topo_sort(g)` succeeds.
+pub fn is_dag(g: Graph) : Bool {
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  for i in 0..n {
+    if graph_has_edge(g, nodes[i], nodes[i]) {
+      return false
+    }
+  }
+  return match graph_topo_sort(g) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+/// Verify that `order` is a valid topological ordering of all nodes in `g`.
+pub fn topo_order_valid(g: Graph, order: List<String>) : Bool {
+  let nodes = graph_nodes(g)
+  if order.len() != nodes.len() {
+    return false
+  }
+  let n = nodes.len()
+  for i in 0..n {
+    if !contains_str_local(order, nodes[i]) {
+      return false
+    }
+  }
+  for i in 0..n {
+    let u = order[i]
+    let ns = graph_neighbors(g, u)
+    let m = ns.len()
+    for j in 0..m {
+      let v = ns[j]
+      let pos_u = index_of_str(order, u)
+      let pos_v = index_of_str(order, v)
+      if pos_u < 0 || pos_v < 0 || pos_u >= pos_v {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// Verify DAG topological stability: `graph_topo_sort(g)` is deterministic and valid.
+pub fn dag_topo_stable(g: Graph) : Bool {
+  return match graph_topo_sort(g) {
+    Result::Ok(order1) => match graph_topo_sort(g) {
+      Result::Ok(order2) => order1.len() == order2.len() && topo_order_valid(g, order1),
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  }
+}
+
+// ── Connectivity & Reachability Validators ────────────────────────────────
+
+/// Return `true` if every node in `g` is reachable from `root`.
+pub fn all_reachable_from(g: Graph, root: String) : Bool {
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  if n == 0 {
+    return true
+  }
+  let reached = graph_bfs_reachable(g, root)
+  return reached.len() == n
+}
+
+/// Return `true` if `g` remains connected (all nodes reachable from `root`) after removing `removed_node`.
+pub fn survives_node_removal(g: Graph, root: String, removed_node: String) : Bool {
+  if root == removed_node {
+    return false
+  }
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  let filtered = graph_new()
+  for i in 0..n {
+    let u = nodes[i]
+    if u != removed_node {
+      let filtered = graph_add_node(filtered, u)
+      let ns = graph_neighbors(g, u)
+      let m = ns.len()
+      for j in 0..m {
+        let v = ns[j]
+        if v != removed_node {
+          let filtered = graph_add_edge(filtered, u, v)
+        }
+      }
+    }
+  }
+  return all_reachable_from(filtered, root)
+}
+
+/// Verify 2-vertex-connectivity from `root` by checking removal of every non-root node.
+pub fn is_2_connected_from_root(g: Graph, root: String) : Bool {
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  if n < 3 {
+    return false
+  }
+  if !all_reachable_from(g, root) {
+    return false
+  }
+  for i in 0..n {
+    let u = nodes[i]
+    if u != root {
+      if !survives_node_removal(g, root, u) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// ── Planarity Validators ──────────────────────────────────────────────────
+
+/// Validate Euler's formula and Kuratowski edge bounds for a planar graph embedding.
+pub fn planar_metrics_valid(m: PlanarGraphMetrics) : Bool {
+  if m.vertices < 0 || m.edges < 0 || m.faces < 0 || m.components < 1 {
+    return false
+  }
+  if m.vertices == 0 {
+    return m.edges == 0 && m.faces == 1
+  }
+  if m.vertices - m.edges + m.faces != 1 + m.components {
+    return false
+  }
+  if m.is_simple && m.vertices >= 3 {
+    if m.edges > 3 * m.vertices - 6 {
+      return false
+    }
+    if m.is_triangle_free && m.edges > 2 * m.vertices - 4 {
+      return false
+    }
+  }
+  return true
+}
+
+// ── Bipartiteness Validators ──────────────────────────────────────────────
+
+/// Verify that every colored edge connects vertices of opposite partitions and no self-loops exist.
+pub fn bipartite_coloring_valid(edges: List<ColoredEdge>) : Bool {
+  let n = edges.len()
+  for i in 0..n {
+    let e = edges[i]
+    if e.u == e.v {
+      return false
+    }
+    if color_eq(e.color_u, e.color_v) {
+      return false
+    }
+  }
+  return true
+}
+
+// ── Degree Bounds & Handshaking Validators ────────────────────────────────
+
+/// Verify that every node in `g` satisfies the configured in/out degree bounds.
+pub fn degrees_within_bounds(g: Graph, spec: DegreeSpec) : Bool {
+  if spec.min_in_degree < 0 || spec.min_out_degree < 0 {
+    return false
+  }
+  if spec.max_in_degree < spec.min_in_degree || spec.max_out_degree < spec.min_out_degree {
+    return false
+  }
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  for i in 0..n {
+    let u = nodes[i]
+    let indeg = graph_in_degree(g, u)
+    let outdeg = graph_out_degree(g, u)
+    if indeg < spec.min_in_degree || indeg > spec.max_in_degree {
+      return false
+    }
+    if outdeg < spec.min_out_degree || outdeg > spec.max_out_degree {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify the directed handshaking lemma: sum(in_degree) == sum(out_degree) == total edges.
+pub fn directed_handshaking_holds(g: Graph) : Bool {
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  let total_in = 0
+  let total_out = 0
+  for i in 0..n {
+    let u = nodes[i]
+    let total_in = total_in + graph_in_degree(g, u)
+    let total_out = total_out + graph_out_degree(g, u)
+  }
+  return total_in == total_out
+}
+
+// ── Dominator & Post-Dominator Validators ─────────────────────────────────
+
+/// Verify `dom` dominates `target` from `entry`: `target` is reachable from `entry`,
+/// and removing `dom` makes `target` unreachable from `entry` (unless `dom == entry` or `dom == target`).
+pub fn dominates(g: Graph, entry: String, dom: String, target: String) : Bool {
+  if !graph_has_path(g, entry, target) {
+    return false
+  }
+  if dom == target || dom == entry {
+    return graph_has_path(g, entry, dom)
+  }
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  let without_dom = graph_new()
+  for i in 0..n {
+    let u = nodes[i]
+    if u != dom {
+      let without_dom = graph_add_node(without_dom, u)
+      let ns = graph_neighbors(g, u)
+      let m = ns.len()
+      for j in 0..m {
+        let v = ns[j]
+        if v != dom {
+          let without_dom = graph_add_edge(without_dom, u, v)
+        }
+      }
+    }
+  }
+  return !graph_has_path(without_dom, entry, target)
+}
+
+/// Verify `pdom` post-dominates `node` with respect to `exit`: `exit` is reachable from `node`,
+/// and removing `pdom` makes `exit` unreachable from `node` (unless `pdom == node` or `pdom == exit`).
+pub fn post_dominates(g: Graph, exit: String, pdom: String, node: String) : Bool {
+  if !graph_has_path(g, node, exit) {
+    return false
+  }
+  if pdom == node || pdom == exit {
+    return graph_has_path(g, pdom, exit)
+  }
+  let nodes = graph_nodes(g)
+  let n = nodes.len()
+  let without_pdom = graph_new()
+  for i in 0..n {
+    let u = nodes[i]
+    if u != pdom {
+      let without_pdom = graph_add_node(without_pdom, u)
+      let ns = graph_neighbors(g, u)
+      let m = ns.len()
+      for j in 0..m {
+        let v = ns[j]
+        if v != pdom {
+          let without_pdom = graph_add_edge(without_pdom, u, v)
+        }
+      }
+    }
+  }
+  return !graph_has_path(without_pdom, node, exit)
+}

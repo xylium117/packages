@@ -1,0 +1,478 @@
+/// `@core/bitemporal-log` — Full Valid-Time × Transaction-Time Database Strand.
+///
+/// Implements a deterministic bitemporal fact log with:
+/// - Orthogonal valid-time `[valid_from, valid_to)` and transaction-time `[tx_from, tx_to)`
+/// - `as_of(key, valid_t, tx_t)` point-in-time queries
+/// - `as_between(key, v_start, v_end, tx_t)` valid-time range queries
+/// - Retroactive corrections (`bilog_correct_retroactive`) with interval splitting
+/// - Retractions (`bilog_retract`) preserving full transaction-time audit history
+/// - Structural audit diffs (`bilog_audit_diff`) between two transaction times
+/// - Point-in-time equijoins (`bilog_point_in_time_join`) across two bitemporal logs
+
+use std::collections
+use std::hash
+
+/// Open-ended upper bound sentinel for active transaction-time or unbounded valid-time.
+pub const OPEN_END : Int = 1000000000
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state TxClock(t) : Int = 0
+state ActiveFactCount(t) : Int = 0
+state TotalFactCount(t) : Int = 0
+state CorrectionCount(t) : Int = 0
+state AuditIntegrity(t) : Int = 1
+
+constraint MonotonicTxClock {
+  forall t: TxClock(t) >= 0
+}
+
+constraint NonNegativeActiveFacts {
+  forall t: ActiveFactCount(t) >= 0
+}
+
+constraint TotalFactsDominateActive {
+  forall t: TotalFactCount(t) >= ActiveFactCount(t)
+}
+
+constraint NonNegativeCorrections {
+  forall t: CorrectionCount(t) >= 0
+}
+
+constraint AuditIntegrityHolds {
+  forall t: AuditIntegrity(t) == 1
+}
+
+branch record_fact(delta_active: Int, delta_total: Int) {
+  commit ~> TxClock(t + 1) = TxClock(t) + 1
+  commit ~> ActiveFactCount(t + 1) = ActiveFactCount(t) + delta_active
+  commit ~> TotalFactCount(t + 1) = TotalFactCount(t) + delta_total
+  revert ~> TxClock(t + 1) = TxClock(t)
+  revert ~> ActiveFactCount(t + 1) = ActiveFactCount(t)
+  revert ~> TotalFactCount(t + 1) = TotalFactCount(t)
+}
+
+branch retroactive_correct(new_versions: Int, active_delta: Int) {
+  commit ~> TxClock(t + 1) = TxClock(t) + 1
+  commit ~> CorrectionCount(t + 1) = CorrectionCount(t) + 1
+  commit ~> ActiveFactCount(t + 1) = ActiveFactCount(t) + active_delta
+  commit ~> TotalFactCount(t + 1) = TotalFactCount(t) + new_versions
+  revert ~> TxClock(t + 1) = TxClock(t)
+  revert ~> CorrectionCount(t + 1) = CorrectionCount(t)
+  revert ~> ActiveFactCount(t + 1) = ActiveFactCount(t)
+  revert ~> TotalFactCount(t + 1) = TotalFactCount(t)
+}
+
+branch retract_fact(removed_active: Int) {
+  commit ~> TxClock(t + 1) = TxClock(t) + 1
+  commit ~> ActiveFactCount(t + 1) = ActiveFactCount(t) - removed_active
+  revert ~> TxClock(t + 1) = TxClock(t)
+  revert ~> ActiveFactCount(t + 1) = ActiveFactCount(t)
+}
+
+// ── Bitemporal Data Structures ─────────────────────────────────────────────
+
+pub struct BiRecord {
+  key: String,
+  val: Int,
+  valid_from: Int,
+  valid_to: Int,
+  tx_from: Int,
+  tx_to: Int,
+}
+
+pub struct BiLog {
+  tx_tick: Int,
+  records: List<BiRecord>,
+}
+
+pub struct BiSlice {
+  key: String,
+  val: Int,
+  valid_from: Int,
+  valid_to: Int,
+}
+
+pub enum AuditDiffKind {
+  Added,
+  Removed,
+  Modified,
+}
+
+pub struct AuditDiffEntry {
+  key: String,
+  kind: AuditDiffKind,
+  old_val: Option<Int>,
+  new_val: Option<Int>,
+}
+
+pub struct JoinRow {
+  key: String,
+  left_val: Int,
+  right_val: Int,
+}
+
+// ── Constructors & Interval Helpers ────────────────────────────────────────
+
+/// Create an empty `BiLog` at transaction tick `0`.
+pub fn bilog_new() : BiLog {
+  return BiLog {
+    tx_tick: 0,
+    records: [],
+  }
+}
+
+fn intervals_overlap(a_start: Int, a_end: Int, b_start: Int, b_end: Int) : Bool {
+  return a_start < b_end && b_start < a_end
+}
+
+fn record_visible_at_tx(r: BiRecord, tx_t: Int) : Bool {
+  return r.tx_from <= tx_t && tx_t < r.tx_to
+}
+
+fn record_visible_at(r: BiRecord, valid_t: Int, tx_t: Int) : Bool {
+  if !record_visible_at_tx(r, tx_t) {
+    return false
+  }
+  return r.valid_from <= valid_t && valid_t < r.valid_to
+}
+
+/// Apply an interval supersede/split over `[valid_from, valid_to)` for `key` at `tx_tick`.
+fn close_and_split_key(
+records: List<BiRecord>,
+key: String,
+valid_from: Int,
+valid_to: Int,
+tx_tick: Int
+) : List<BiRecord> {
+  let out : List<BiRecord> = []
+  let n = records.len()
+  for i in 0..n {
+    let r = records[i]
+    let is_target = r.key == key && r.tx_to == OPEN_END
+    if is_target {
+      if intervals_overlap(r.valid_from, r.valid_to, valid_from, valid_to) {
+        // Close the existing record at `tx_tick` (only if it started before `tx_tick`)
+        if r.tx_from < tx_tick {
+          let closed = BiRecord {
+            key: r.key,
+            val: r.val,
+            valid_from: r.valid_from,
+            valid_to: r.valid_to,
+            tx_from: r.tx_from,
+            tx_to: tx_tick,
+          }
+          let out = list_push(out, closed)
+        }
+        // Preserve non-overlapping left prefix in valid-time at `tx_tick`
+        if r.valid_from < valid_from {
+          let left_slice = BiRecord {
+            key: r.key,
+            val: r.val,
+            valid_from: r.valid_from,
+            valid_to: valid_from,
+            tx_from: tx_tick,
+            tx_to: OPEN_END,
+          }
+          let out = list_push(out, left_slice)
+        }
+        // Preserve non-overlapping right suffix in valid-time at `tx_tick`
+        if r.valid_to > valid_to {
+          let right_slice = BiRecord {
+            key: r.key,
+            val: r.val,
+            valid_from: valid_to,
+            valid_to: r.valid_to,
+            tx_from: tx_tick,
+            tx_to: OPEN_END,
+          }
+          let out = list_push(out, right_slice)
+        }
+      } else {
+        let out = list_push(out, r)
+      }
+    } else {
+      let out = list_push(out, r)
+    }
+  }
+  return out
+}
+
+// ── Core Bitemporal Mutations ──────────────────────────────────────────────
+
+/// Insert a new fact `key -> val` valid over `[valid_from, valid_to)` at transaction `tx_tick`.
+/// Rejects `tx_tick <= log.tx_tick` (when non-empty) or `valid_from >= valid_to`.
+pub fn bilog_insert(
+log: BiLog,
+key: String,
+val: Int,
+valid_from: Int,
+valid_to: Int,
+tx_tick: Int
+) : Option<BiLog> {
+  if valid_from >= valid_to || tx_tick < 0 || tx_tick < log.tx_tick {
+    return Option::None
+  }
+  let base = close_and_split_key(log.records, key, valid_from, valid_to, tx_tick)
+  let rec = BiRecord {
+    key: key,
+    val: val,
+    valid_from: valid_from,
+    valid_to: valid_to,
+    tx_from: tx_tick,
+    tx_to: OPEN_END,
+  }
+  return Option::Some(BiLog {
+    tx_tick: tx_tick,
+    records: list_push(base, rec),
+  })
+}
+
+/// Retroactively correct `key -> new_val` over `[valid_from, valid_to)` at `tx_tick`.
+/// Closes overlapping active facts in transaction time and splits any partial valid-time tails.
+pub fn bilog_correct_retroactive(
+log: BiLog,
+key: String,
+new_val: Int,
+valid_from: Int,
+valid_to: Int,
+tx_tick: Int
+) : Option<BiLog> {
+  if valid_from >= valid_to || tx_tick < log.tx_tick {
+    return Option::None
+  }
+  let base = close_and_split_key(log.records, key, valid_from, valid_to, tx_tick)
+  let corrected = BiRecord {
+    key: key,
+    val: new_val,
+    valid_from: valid_from,
+    valid_to: valid_to,
+    tx_from: tx_tick,
+    tx_to: OPEN_END,
+  }
+  return Option::Some(BiLog {
+    tx_tick: tx_tick,
+    records: list_push(base, corrected),
+  })
+}
+
+/// Retract `key` over valid-time `[valid_from, valid_to)` at transaction `tx_tick`.
+pub fn bilog_retract(
+log: BiLog,
+key: String,
+valid_from: Int,
+valid_to: Int,
+tx_tick: Int
+) : Option<BiLog> {
+  if valid_from >= valid_to || tx_tick < log.tx_tick {
+    return Option::None
+  }
+  let base = close_and_split_key(log.records, key, valid_from, valid_to, tx_tick)
+  return Option::Some(BiLog {
+    tx_tick: tx_tick,
+    records: base,
+  })
+}
+
+// ── Bitemporal Queries: as_of, as_between, audit_diff, join ────────────────
+
+/// Point-in-time query: value of `key` at valid time `valid_t` as known at transaction time `tx_t`.
+pub fn bilog_as_of(log: BiLog, key: String, valid_t: Int, tx_t: Int) : Option<Int> {
+  let n = log.records.len()
+  for i in 0..n {
+    let r = log.records[i]
+    if r.key == key {
+      if record_visible_at(r, valid_t, tx_t) {
+        return Option::Some(r.val)
+      }
+    }
+  }
+  return Option::None
+}
+
+fn sort_slices_by_valid_from(xs: List<BiSlice>) : List<BiSlice> {
+  let out : List<BiSlice> = []
+  let n = xs.len()
+  for i in 0..n {
+    let item = xs[i]
+    let m = out.len()
+    let next : List<BiSlice> = []
+    let inserted = false
+    for j in 0..m {
+      if !inserted {
+        if item.valid_from < out[j].valid_from {
+          let next = list_push(next, item)
+          let inserted = true
+        }
+      }
+      let next = list_push(next, out[j])
+    }
+    if !inserted {
+      let next = list_push(next, item)
+    }
+    let out = next
+  }
+  return out
+}
+
+/// Valid-time range query: all slices for `key` intersecting `[v_start, v_end)` as known at `tx_t`.
+pub fn bilog_as_between(
+log: BiLog,
+key: String,
+v_start: Int,
+v_end: Int,
+tx_t: Int
+) : List<BiSlice> {
+  let out : List<BiSlice> = []
+  if v_end <= v_start {
+    return out
+  }
+  let n = log.records.len()
+  for i in 0..n {
+    let r = log.records[i]
+    if r.key == key {
+      if record_visible_at_tx(r, tx_t) {
+        if intervals_overlap(r.valid_from, r.valid_to, v_start, v_end) {
+          let cs = if r.valid_from > v_start { r.valid_from } else { v_start }
+          let ce = if r.valid_to < v_end { r.valid_to } else { v_end }
+          let out = list_push(out, BiSlice {
+            key: r.key,
+            val: r.val,
+            valid_from: cs,
+            valid_to: ce,
+          })
+        }
+      }
+    }
+  }
+  return sort_slices_by_valid_from(out)
+}
+
+fn collect_sorted_keys(log: BiLog) : List<String> {
+  let s = strset_new()
+  let n = log.records.len()
+  for i in 0..n {
+    let s = strset_insert(s, log.records[i].key)
+  }
+  return strset_to_list(s)
+}
+
+/// Audit diff between transaction times `tx_a` and `tx_b` at valid time `valid_t`.
+pub fn bilog_audit_diff(
+log: BiLog,
+tx_a: Int,
+tx_b: Int,
+valid_t: Int
+) : List<AuditDiffEntry> {
+  let keys = collect_sorted_keys(log)
+  let out : List<AuditDiffEntry> = []
+  let n = keys.len()
+  for i in 0..n {
+    let k = keys[i]
+    let va = bilog_as_of(log, k, valid_t, tx_a)
+    let vb = bilog_as_of(log, k, valid_t, tx_b)
+    let next_out = match va {
+      Option::None => match vb {
+        Option::None => out,
+        Option::Some(nb) => list_push(out, AuditDiffEntry {
+          key: k,
+          kind: AuditDiffKind::Added,
+          old_val: Option::None,
+          new_val: Option::Some(nb),
+        }),
+      },
+      Option::Some(oa) => match vb {
+        Option::None => list_push(out, AuditDiffEntry {
+          key: k,
+          kind: AuditDiffKind::Removed,
+          old_val: Option::Some(oa),
+          new_val: Option::None,
+        }),
+        Option::Some(nb) => if oa != nb {
+          list_push(out, AuditDiffEntry {
+            key: k,
+            kind: AuditDiffKind::Modified,
+            old_val: Option::Some(oa),
+            new_val: Option::Some(nb),
+          })
+        } else {
+          out
+        },
+      },
+    }
+    let out = next_out
+  }
+  return out
+}
+
+/// Point-in-time equijoin of `left` and `right` on `key` at `(valid_t, tx_t)`.
+pub fn bilog_point_in_time_join(
+left: BiLog,
+right: BiLog,
+valid_t: Int,
+tx_t: Int
+) : List<JoinRow> {
+  let lkeys = collect_sorted_keys(left)
+  let out : List<JoinRow> = []
+  let n = lkeys.len()
+  for i in 0..n {
+    let k = lkeys[i]
+    let lv = bilog_as_of(left, k, valid_t, tx_t)
+    let rv = bilog_as_of(right, k, valid_t, tx_t)
+    let next_out = match lv {
+      Option::Some(lval) => match rv {
+        Option::Some(rval) => list_push(out, JoinRow {
+          key: k,
+          left_val: lval,
+          right_val: rval,
+        }),
+        Option::None => out,
+      },
+      Option::None => out,
+    }
+    let out = next_out
+  }
+  return out
+}
+
+/// Deterministic BLAKE3 Merkle digest of all records visible at transaction time `tx_t`.
+pub fn bilog_digest(log: BiLog, tx_t: Int) : String {
+  let leaves : List<String> = []
+  let n = log.records.len()
+  for i in 0..n {
+    let r = log.records[i]
+    if record_visible_at_tx(r, tx_t) {
+      let leaves = list_push(leaves, hash_state(r))
+    }
+  }
+  return merkle_root(leaves)
+}
+
+/// Verify bitemporal structural invariants:
+/// 1. `tx_tick >= 0` and every record has `valid_from < valid_to` and `tx_from < tx_to`.
+/// 2. No two distinct records for the same key overlap in BOTH valid-time and transaction-time.
+pub fn bilog_invariants_hold(log: BiLog) : Bool {
+  if log.tx_tick < 0 {
+    return false
+  }
+  let n = log.records.len()
+  for i in 0..n {
+    let a = log.records[i]
+    if a.valid_from >= a.valid_to || a.tx_from >= a.tx_to || a.tx_from < 0 {
+      return false
+    }
+    for j in (i + 1)..n {
+      let b = log.records[j]
+      if a.key == b.key {
+        let v_ov = intervals_overlap(a.valid_from, a.valid_to, b.valid_from, b.valid_to)
+        let t_ov = intervals_overlap(a.tx_from, a.tx_to, b.tx_from, b.tx_to)
+        if v_ov {
+          if t_ov {
+            return false
+          }
+        }
+      }
+    }
+  }
+  return true
+}

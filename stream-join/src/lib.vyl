@@ -1,0 +1,493 @@
+/// `@veyll/stream-join` — Temporal Window & ASOF Stream Join (Strand).
+
+use std::time
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LeftBuffered(t) : Int = 0
+state RightBuffered(t) : Int = 0
+state MatchedPairs(t) : Int = 0
+state OuterUnmatched(t) : Int = 0
+
+constraint LeftBufNonNegative {
+  forall t: LeftBuffered(t) >= 0
+}
+
+constraint RightBufNonNegative {
+  forall t: RightBuffered(t) >= 0
+}
+
+constraint MatchedNonNegative {
+  forall t: MatchedPairs(t) >= 0
+}
+
+constraint OuterNonNegative {
+  forall t: OuterUnmatched(t) >= 0
+}
+
+branch buffer_left_state(delta: Int) {
+  commit ~> LeftBuffered(t + 1) = LeftBuffered(t) + delta
+  revert ~> LeftBuffered(t + 1) = LeftBuffered(t)
+}
+
+branch buffer_right_state(delta: Int) {
+  commit ~> RightBuffered(t + 1) = RightBuffered(t) + delta
+  revert ~> RightBuffered(t + 1) = RightBuffered(t)
+}
+
+branch emit_match_state(delta: Int) {
+  commit ~> MatchedPairs(t + 1) = MatchedPairs(t) + delta
+  revert ~> MatchedPairs(t + 1) = MatchedPairs(t)
+}
+
+branch evict_outer_state(delta: Int) {
+  commit ~> OuterUnmatched(t + 1) = OuterUnmatched(t) + delta
+  revert ~> OuterUnmatched(t + 1) = OuterUnmatched(t)
+}
+
+// ── Data Types ─────────────────────────────────────────────────────────────
+
+pub enum JoinKind {
+  Inner,
+  LeftOuter,
+  FullOuter,
+  Asof,
+}
+
+pub struct StreamRecord {
+  seq_id: Int,
+  join_key: Int,
+  event_time_ms: Int,
+  payload: Int,
+  matched: Bool,
+}
+
+pub struct JoinedRow {
+  join_key: Int,
+  left_seq: Int,
+  left_time_ms: Int,
+  left_payload: Int,
+  has_left: Bool,
+  right_seq: Int,
+  right_time_ms: Int,
+  right_payload: Int,
+  has_right: Bool,
+}
+
+pub struct JoinConfig {
+  kind: JoinKind,
+  lower_bound_ms: Int,
+  upper_bound_ms: Int,
+  asof_tolerance_ms: Int,
+  allowed_lateness_ms: Int,
+}
+
+pub struct StreamJoiner {
+  config: JoinConfig,
+  next_seq_id: Int,
+  left_buf: List<StreamRecord>,
+  right_buf: List<StreamRecord>,
+  output: List<JoinedRow>,
+  dropped_late: Int,
+}
+
+pub fn new_stream_joiner(
+kind: JoinKind,
+lower_bound_ms: Int,
+upper_bound_ms: Int,
+asof_tolerance_ms: Int,
+allowed_lateness_ms: Int,
+) : StreamJoiner {
+  return StreamJoiner {
+    config: JoinConfig {
+      kind: kind,
+      lower_bound_ms: clamp_int(lower_bound_ms, 0, 86400000),
+      upper_bound_ms: clamp_int(upper_bound_ms, 0, 86400000),
+      asof_tolerance_ms: clamp_int(asof_tolerance_ms, 0, 86400000),
+      allowed_lateness_ms: clamp_int(allowed_lateness_ms, 0, 86400000),
+    },
+    next_seq_id: 1,
+    left_buf: [],
+    right_buf: [],
+    output: [],
+    dropped_late: 0,
+  }
+}
+
+fn sort_records(xs: List<StreamRecord>) : List<StreamRecord> {
+  let res = xs
+  let n = res.len()
+  let i = 1
+  while i < n {
+    let key = res[i]
+    let j = i - 1
+    let moving = true
+    while moving {
+      if j < 0 {
+        let moving = false
+      } else {
+        let cur = res[j]
+        let swap = false
+        if cur.event_time_ms > key.event_time_ms {
+          let swap = true
+        } else {
+          if cur.event_time_ms == key.event_time_ms {
+            if cur.seq_id > key.seq_id {
+              let swap = true
+            }
+          }
+        }
+        if swap {
+          let res = list_set(res, j + 1, cur)
+          let j = j - 1
+        } else {
+          let moving = false
+        }
+      }
+    }
+    let res = list_set(res, j + 1, key)
+    let i = i + 1
+  }
+  return res
+}
+
+fn is_asof_kind(k: JoinKind) : Bool {
+  return match k {
+    JoinKind::Asof => true,
+    _ => false,
+  }
+}
+
+fn is_left_outer(k: JoinKind) : Bool {
+  return match k {
+    JoinKind::LeftOuter => true,
+    JoinKind::FullOuter => true,
+    _ => false,
+  }
+}
+
+fn is_full_outer(k: JoinKind) : Bool {
+  return match k {
+    JoinKind::FullOuter => true,
+    _ => false,
+  }
+}
+
+pub fn ingest_left(
+j: StreamJoiner,
+join_key: Int,
+event_time_ms: Int,
+payload: Int,
+watermark_ms: Int,
+) : StreamJoiner {
+  let horizon = event_time_ms + j.config.upper_bound_ms + j.config.allowed_lateness_ms
+  if horizon < watermark_ms {
+    return StreamJoiner {
+      config: j.config,
+      next_seq_id: j.next_seq_id,
+      left_buf: j.left_buf,
+      right_buf: j.right_buf,
+      output: j.output,
+      dropped_late: j.dropped_late + 1,
+    }
+  }
+
+  let seq = j.next_seq_id
+  let rec = StreamRecord {
+    seq_id: seq,
+    join_key: join_key,
+    event_time_ms: event_time_ms,
+    payload: payload,
+    matched: false,
+  }
+
+  let next_right = j.right_buf
+  let next_out = j.output
+
+  if !is_asof_kind(j.config.kind) {
+    let min_r = event_time_ms - j.config.lower_bound_ms
+    let max_r = event_time_ms + j.config.upper_bound_ms
+    let n = next_right.len()
+    for i in 0..n {
+      let r = next_right[i]
+      if r.join_key == join_key {
+        if r.event_time_ms >= min_r {
+          if r.event_time_ms <= max_r {
+            let row = JoinedRow {
+              join_key: join_key,
+              left_seq: seq,
+              left_time_ms: event_time_ms,
+              left_payload: payload,
+              has_left: true,
+              right_seq: r.seq_id,
+              right_time_ms: r.event_time_ms,
+              right_payload: r.payload,
+              has_right: true,
+            }
+            let next_out = list_push(next_out, row)
+            let rec = StreamRecord {
+              seq_id: rec.seq_id,
+              join_key: rec.join_key,
+              event_time_ms: rec.event_time_ms,
+              payload: rec.payload,
+              matched: true,
+            }
+            let upd_r = StreamRecord {
+              seq_id: r.seq_id,
+              join_key: r.join_key,
+              event_time_ms: r.event_time_ms,
+              payload: r.payload,
+              matched: true,
+            }
+            let next_right = list_set(next_right, i, upd_r)
+          }
+        }
+      }
+    }
+  }
+
+  let next_left = sort_records(list_push(j.left_buf, rec))
+  return StreamJoiner {
+    config: j.config,
+    next_seq_id: seq + 1,
+    left_buf: next_left,
+    right_buf: next_right,
+    output: next_out,
+    dropped_late: j.dropped_late,
+  }
+}
+
+pub fn ingest_right(
+j: StreamJoiner,
+join_key: Int,
+event_time_ms: Int,
+payload: Int,
+watermark_ms: Int,
+) : StreamJoiner {
+  let horizon = event_time_ms + j.config.lower_bound_ms + j.config.allowed_lateness_ms
+  if horizon < watermark_ms {
+    return StreamJoiner {
+      config: j.config,
+      next_seq_id: j.next_seq_id,
+      left_buf: j.left_buf,
+      right_buf: j.right_buf,
+      output: j.output,
+      dropped_late: j.dropped_late + 1,
+    }
+  }
+
+  let seq = j.next_seq_id
+  let rec = StreamRecord {
+    seq_id: seq,
+    join_key: join_key,
+    event_time_ms: event_time_ms,
+    payload: payload,
+    matched: false,
+  }
+
+  let next_left = j.left_buf
+  let next_out = j.output
+
+  if !is_asof_kind(j.config.kind) {
+    let min_l = event_time_ms - j.config.upper_bound_ms
+    let max_l = event_time_ms + j.config.lower_bound_ms
+    let n = next_left.len()
+    for i in 0..n {
+      let l = next_left[i]
+      if l.join_key == join_key {
+        if l.event_time_ms >= min_l {
+          if l.event_time_ms <= max_l {
+            let row = JoinedRow {
+              join_key: join_key,
+              left_seq: l.seq_id,
+              left_time_ms: l.event_time_ms,
+              left_payload: l.payload,
+              has_left: true,
+              right_seq: seq,
+              right_time_ms: event_time_ms,
+              right_payload: payload,
+              has_right: true,
+            }
+            let next_out = list_push(next_out, row)
+            let rec = StreamRecord {
+              seq_id: rec.seq_id,
+              join_key: rec.join_key,
+              event_time_ms: rec.event_time_ms,
+              payload: rec.payload,
+              matched: true,
+            }
+            let upd_l = StreamRecord {
+              seq_id: l.seq_id,
+              join_key: l.join_key,
+              event_time_ms: l.event_time_ms,
+              payload: l.payload,
+              matched: true,
+            }
+            let next_left = list_set(next_left, i, upd_l)
+          }
+        }
+      }
+    }
+  }
+
+  let next_right = sort_records(list_push(j.right_buf, rec))
+  return StreamJoiner {
+    config: j.config,
+    next_seq_id: seq + 1,
+    left_buf: next_left,
+    right_buf: next_right,
+    output: next_out,
+    dropped_late: j.dropped_late,
+  }
+}
+
+fn find_best_asof_right(
+l: StreamRecord,
+rights: List<StreamRecord>,
+tol_ms: Int,
+) : Int {
+  let n = rights.len()
+  let best_idx = -1
+  let best_time = -1
+  let best_seq = 0
+  for i in 0..n {
+    let r = rights[i]
+    if r.join_key == l.join_key {
+      if r.event_time_ms <= l.event_time_ms {
+        if l.event_time_ms - r.event_time_ms <= tol_ms {
+          if best_idx == -1 {
+            let best_idx = i
+            let best_time = r.event_time_ms
+            let best_seq = r.seq_id
+          } else {
+            if r.event_time_ms > best_time {
+              let best_idx = i
+              let best_time = r.event_time_ms
+              let best_seq = r.seq_id
+            } else {
+              if r.event_time_ms == best_time {
+                if r.seq_id < best_seq {
+                  let best_idx = i
+                  let best_seq = r.seq_id
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return best_idx
+}
+
+pub fn advance_watermark(j: StreamJoiner, watermark_ms: Int) : StreamJoiner {
+  let kept_left : List<StreamRecord> = []
+  let kept_right : List<StreamRecord> = []
+  let next_out = j.output
+
+  let asof_mode = is_asof_kind(j.config.kind)
+  let left_outer = is_left_outer(j.config.kind)
+  let full_outer = is_full_outer(j.config.kind)
+
+  let nl = j.left_buf.len()
+  for i in 0..nl {
+    let l = j.left_buf[i]
+    let l_horizon = l.event_time_ms + j.config.upper_bound_ms + j.config.allowed_lateness_ms
+    if asof_mode {
+      let l_horizon = l.event_time_ms + j.config.allowed_lateness_ms
+    }
+    if l_horizon <= watermark_ms {
+      if asof_mode {
+        let r_idx = find_best_asof_right(l, j.right_buf, j.config.asof_tolerance_ms)
+        if r_idx >= 0 {
+          let r = j.right_buf[r_idx]
+          let row = JoinedRow {
+            join_key: l.join_key,
+            left_seq: l.seq_id,
+            left_time_ms: l.event_time_ms,
+            left_payload: l.payload,
+            has_left: true,
+            right_seq: r.seq_id,
+            right_time_ms: r.event_time_ms,
+            right_payload: r.payload,
+            has_right: true,
+          }
+          let next_out = list_push(next_out, row)
+        } else {
+          let row = JoinedRow {
+            join_key: l.join_key,
+            left_seq: l.seq_id,
+            left_time_ms: l.event_time_ms,
+            left_payload: l.payload,
+            has_left: true,
+            right_seq: 0,
+            right_time_ms: 0,
+            right_payload: 0,
+            has_right: false,
+          }
+          let next_out = list_push(next_out, row)
+        }
+      } else {
+        if !l.matched {
+          if left_outer {
+            let row = JoinedRow {
+              join_key: l.join_key,
+              left_seq: l.seq_id,
+              left_time_ms: l.event_time_ms,
+              left_payload: l.payload,
+              has_left: true,
+              right_seq: 0,
+              right_time_ms: 0,
+              right_payload: 0,
+              has_right: false,
+            }
+            let next_out = list_push(next_out, row)
+          }
+        }
+      }
+    } else {
+      let kept_left = list_push(kept_left, l)
+    }
+  }
+
+  let nr = j.right_buf.len()
+  for k in 0..nr {
+    let r = j.right_buf[k]
+    let r_horizon = r.event_time_ms + j.config.lower_bound_ms + j.config.allowed_lateness_ms
+    if asof_mode {
+      let r_horizon = r.event_time_ms + j.config.asof_tolerance_ms + j.config.allowed_lateness_ms
+    }
+    if r_horizon <= watermark_ms {
+      if !asof_mode {
+        if !r.matched {
+          if full_outer {
+            let row = JoinedRow {
+              join_key: r.join_key,
+              left_seq: 0,
+              left_time_ms: 0,
+              left_payload: 0,
+              has_left: false,
+              right_seq: r.seq_id,
+              right_time_ms: r.event_time_ms,
+              right_payload: r.payload,
+              has_right: true,
+            }
+            let next_out = list_push(next_out, row)
+          }
+        }
+      }
+    } else {
+      let kept_right = list_push(kept_right, r)
+    }
+  }
+
+  return StreamJoiner {
+    config: j.config,
+    next_seq_id: j.next_seq_id,
+    left_buf: kept_left,
+    right_buf: kept_right,
+    output: next_out,
+    dropped_late: j.dropped_late,
+  }
+}

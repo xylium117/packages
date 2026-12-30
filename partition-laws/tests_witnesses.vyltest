@@ -1,0 +1,68 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/partition-laws`.
+
+use std::sync
+use std::graph
+use src::lib
+
+branch valid_leader_failover(new_token: Int) {
+  commit ~> StaleFenceToken(t + 1) = ActiveFenceToken(t)
+  commit ~> ActiveFenceToken(t + 1) = ActiveFenceToken(t) + new_token
+  commit ~> PrimaryWritable(t + 1) = 1
+  commit ~> MinorityWrites(t + 1) = 0
+  commit ~> ActiveLeaseCount(t + 1) = 1
+  commit ~> DivergentReplicasAfterHeal(t + 1) = 0
+  revert ~> StaleFenceToken(t + 1) = StaleFenceToken(t)
+  revert ~> ActiveFenceToken(t + 1) = ActiveFenceToken(t)
+  revert ~> PrimaryWritable(t + 1) = PrimaryWritable(t)
+  revert ~> MinorityWrites(t + 1) = MinorityWrites(t)
+  revert ~> ActiveLeaseCount(t + 1) = ActiveLeaseCount(t)
+  revert ~> DivergentReplicasAfterHeal(t + 1) = DivergentReplicasAfterHeal(t)
+}
+
+test witness_temporal_failover {
+  valid_leader_failover(5)
+  assert ActiveFenceToken(1) == 15
+  assert StaleFenceToken(1) == 10
+  assert PrimaryWritable(1) == 1
+}
+
+test witness_quorum_fencing_and_graph {
+  assert quorum_size_majority(5) == 3
+  assert split_brain_impossible(3, 2, 5)
+  assert is_majority_quorum(3, 5)
+  assert !is_majority_quorum(2, 5)
+
+  let maj = PartitionGroup {
+    name: "majority",
+    nodes: ["n1", "n2", "n3"],
+    total_cluster: 5,
+    has_quorum: true,
+    write_enabled: true,
+    fence_token: 11,
+  }
+  let min = PartitionGroup {
+    name: "minority",
+    nodes: ["n4", "n5"],
+    total_cluster: 5,
+    has_quorum: false,
+    write_enabled: false,
+    fence_token: 10,
+  }
+  assert minority_degradation_valid(maj)
+  assert minority_degradation_valid(min)
+  assert fencing_allows_write(11, 11)
+  assert !fencing_allows_write(11, 10)
+
+  let g = graph_add_edge(graph_add_edge(graph_new(), "n1", "n2"), "n2", "n1")
+  assert !is_asymmetric_partition(g, "n1", "n2")
+  assert cluster_is_fully_connected(g, ["n1", "n2"])
+
+  let l1 = lease_new("n1", 0, 10)
+  let l2 = lease_new("n2", 10, 10)
+  assert lease_exclusivity_holds(l1, l2, 5)
+  assert lease_exclusivity_holds(l1, l2, 10)
+  assert heal_converged([777, 777, 777, 777, 777])
+
+  let q = quorum_approve(quorum_approve(quorum_approve(quorum_new(5, 3))))
+  assert quorum_is_reached(q)
+}

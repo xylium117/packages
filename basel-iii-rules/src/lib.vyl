@@ -1,0 +1,293 @@
+/// `@veyll/basel-iii-rules` — Formal Basel III Capital, Liquidity & Stress-Test Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal`
+/// and `std::stats`.
+
+use std::decimal
+use std::stats
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum BankRegime {
+  BaselIII_Standard,
+  BaselIII_GSIB,
+  US_EnhancedSLR,
+}
+
+pub enum AssetRiskClass {
+  Sovereign0,
+  Bank20,
+  Mortgage35,
+  Corporate100,
+  Subordinated150,
+}
+
+pub struct CapitalPosition {
+  cet1: Decimal,
+  at1: Decimal,
+  tier2: Decimal,
+  rwa: Decimal,
+  ccb_bps: Int,
+  gsib_surcharge_bps: Int,
+}
+
+pub struct LiquidityPosition {
+  hqla_level1: Decimal,
+  hqla_level2a: Decimal,
+  hqla_level2b: Decimal,
+  net_cash_outflows_30d: Decimal,
+  available_stable_funding: Decimal,
+  required_stable_funding: Decimal,
+}
+
+pub struct LeveragePosition {
+  tier1_capital: Decimal,
+  on_balance_exposures: Decimal,
+  derivative_add_on: Decimal,
+  off_balance_commitments: Decimal,
+}
+
+pub struct ExposureItem {
+  amount: Decimal,
+  risk_class: AssetRiskClass,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state Cet1Bps(t) : Int = 1100
+state Tier1Bps(t) : Int = 1250
+state TotalCapitalBps(t) : Int = 1500
+state CapitalConservationBufferBps(t) : Int = 250
+state GsibSurchargeBps(t) : Int = 150
+state LcrBps(t) : Int = 12000
+state NsfrBps(t) : Int = 11200
+state LeverageBps(t) : Int = 550
+state RwaAfterShock(t) : Int = 100000
+state RwaBaseline(t) : Int = 100000
+state StressedCet1Bps(t) : Int = 750
+state Cet1Amount(t) : Int = 11000
+state Tier1Amount(t) : Int = 12500
+state TotalCapitalAmount(t) : Int = 15000
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Basel III CET1 ratio >= 4.50% (450 bps).
+constraint Cet1RatioMinimum {
+  forall t: Cet1Bps(t) >= 450
+}
+
+/// Basel III Tier 1 capital ratio >= 6.00% (600 bps).
+constraint Tier1RatioMinimum {
+  forall t: Tier1Bps(t) >= 600
+}
+
+/// Basel III Total capital ratio >= 8.00% (800 bps).
+constraint TotalCapitalRatioMinimum {
+  forall t: TotalCapitalBps(t) >= 800
+}
+
+/// Combined CET1 requirement including Capital Conservation Buffer and G-SIB surcharge.
+constraint CapitalBufferSatisfied {
+  forall t: Cet1Bps(t) >= 450 + CapitalConservationBufferBps(t) + GsibSurchargeBps(t)
+}
+
+/// Liquidity Coverage Ratio (LCR) >= 100.00% (10000 bps).
+constraint LcrCoverageMinimum {
+  forall t: LcrBps(t) >= 10000
+}
+
+/// Net Stable Funding Ratio (NSFR) >= 100.00% (10000 bps).
+constraint NsfrFundingMinimum {
+  forall t: NsfrBps(t) >= 10000
+}
+
+/// Basel III Tier 1 Leverage Ratio >= 3.00% (300 bps).
+constraint LeverageRatioMinimum {
+  forall t: LeverageBps(t) >= 300
+}
+
+/// Risk-weighted assets under stress/downgrade shock must not fall below baseline RWA.
+constraint RwaMonotonicity {
+  forall t: RwaAfterShock(t) >= RwaBaseline(t)
+}
+
+/// Post-stress CET1 ratio must remain at or above the 4.50% regulatory floor.
+constraint StressTestCet1Floor {
+  forall t: StressedCet1Bps(t) >= 450
+}
+
+/// Capital tier hierarchy: CET1 <= Tier 1 <= Total Capital.
+constraint TierHierarchyOrdered {
+  forall t: Cet1Amount(t) <= Tier1Amount(t) && Tier1Amount(t) <= TotalCapitalAmount(t)
+}
+
+// ── Pure Domain Predicates & Invariant Evaluators ──────────────────────────
+
+/// Return standard Basel III risk weight in basis points (10000 = 100%).
+pub fn risk_weight_bps(cls: AssetRiskClass) : Int {
+  return match cls {
+    AssetRiskClass::Sovereign0 => 0,
+    AssetRiskClass::Bank20 => 2000,
+    AssetRiskClass::Mortgage35 => 3500,
+    AssetRiskClass::Corporate100 => 10000,
+    AssetRiskClass::Subordinated150 => 15000,
+  }
+}
+
+/// Compute ratio `num / den` in basis points (floored).
+pub fn ratio_bps_floor(num: Decimal, den: Decimal) : Option<Int> {
+  if !dec_is_positive(den) || dec_is_negative(num) {
+    return Option::None
+  }
+  let scaled = dec_mul(num, decimal_from_int(10000))
+  return match dec_checked_div(scaled, den, 0, RoundingMode::Floor) {
+    Option::Some(d) => Option::Some(d.mantissa),
+    Option::None => Option::None,
+  }
+}
+
+/// Verify CET1, Tier 1, Total Capital ratios and buffer requirements under the given regime.
+pub fn capital_ratios_valid(pos: CapitalPosition, regime: BankRegime) : Bool {
+  if dec_is_negative(pos.cet1) || dec_is_negative(pos.at1) || dec_is_negative(pos.tier2) {
+    return false
+  }
+  if !dec_is_positive(pos.rwa) || pos.ccb_bps < 0 || pos.gsib_surcharge_bps < 0 {
+    return false
+  }
+  let tier1 = dec_add(pos.cet1, pos.at1)
+  let total_cap = dec_add(tier1, pos.tier2)
+  let min_cet1_req = match regime {
+    BankRegime::BaselIII_Standard => 450 + pos.ccb_bps,
+    BankRegime::BaselIII_GSIB => 450 + pos.ccb_bps + pos.gsib_surcharge_bps,
+    BankRegime::US_EnhancedSLR => 450 + pos.ccb_bps + pos.gsib_surcharge_bps,
+  }
+  let cet1_ok = match ratio_bps_floor(pos.cet1, pos.rwa) {
+    Option::Some(bps) => bps >= min_cet1_req,
+    Option::None => false,
+  }
+  let t1_ok = match ratio_bps_floor(tier1, pos.rwa) {
+    Option::Some(bps) => bps >= 600,
+    Option::None => false,
+  }
+  let tot_ok = match ratio_bps_floor(total_cap, pos.rwa) {
+    Option::Some(bps) => bps >= 800,
+    Option::None => false,
+  }
+  return cet1_ok && t1_ok && tot_ok
+}
+
+/// Compute effective HQLA with Basel III haircuts (L1: 0%, L2A: 15%, L2B: 50%) and 40% L2 cap.
+pub fn effective_hqla(liq: LiquidityPosition) : Option<Decimal> {
+  if dec_is_negative(liq.hqla_level1) || dec_is_negative(liq.hqla_level2a) || dec_is_negative(liq.hqla_level2b) {
+    return Option::None
+  }
+  let l2a_haircut = match dec_percent_bps(liq.hqla_level2a, 8500, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let l2b_haircut = match dec_percent_bps(liq.hqla_level2b, 5000, RoundingMode::Floor) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  let l2_total = dec_add(l2a_haircut, l2b_haircut)
+  // Level 2 assets cannot exceed 40% of total HQLA (i.e. L2 <= 2/3 of L1)
+  let max_l2 = dec_div(dec_mul(liq.hqla_level1, decimal_from_int(2)), decimal_from_int(3), liq.hqla_level1.scale, RoundingMode::Floor)
+  let l2_capped = dec_min(l2_total, max_l2)
+  return Option::Some(dec_add(liq.hqla_level1, l2_capped))
+}
+
+/// Verify Liquidity Coverage Ratio (LCR >= 100%).
+pub fn lcr_valid(liq: LiquidityPosition) : Bool {
+  if !dec_is_positive(liq.net_cash_outflows_30d) {
+    return false
+  }
+  return match effective_hqla(liq) {
+    Option::Some(hqla) => dec_ge(hqla, liq.net_cash_outflows_30d),
+    Option::None => false,
+  }
+}
+
+/// Verify Net Stable Funding Ratio (NSFR >= 100%).
+pub fn nsfr_valid(liq: LiquidityPosition) : Bool {
+  if dec_is_negative(liq.available_stable_funding) || !dec_is_positive(liq.required_stable_funding) {
+    return false
+  }
+  return dec_ge(liq.available_stable_funding, liq.required_stable_funding)
+}
+
+/// Verify Basel III Leverage Ratio (>= 3.00% standard, >= 5.00% for US_EnhancedSLR).
+pub fn leverage_ratio_valid(lev: LeveragePosition, regime: BankRegime) : Bool {
+  if dec_is_negative(lev.tier1_capital) || dec_is_negative(lev.on_balance_exposures) {
+    return false
+  }
+  if dec_is_negative(lev.derivative_add_on) || dec_is_negative(lev.off_balance_commitments) {
+    return false
+  }
+  let total_exp = dec_add(
+  dec_add(lev.on_balance_exposures, lev.derivative_add_on),
+  lev.off_balance_commitments,
+  )
+  let min_bps = match regime {
+    BankRegime::BaselIII_Standard => 300,
+    BankRegime::BaselIII_GSIB => 350,
+    BankRegime::US_EnhancedSLR => 500,
+  }
+  return match ratio_bps_floor(lev.tier1_capital, total_exp) {
+    Option::Some(bps) => bps >= min_bps,
+    Option::None => false,
+  }
+}
+
+/// Compute total Risk-Weighted Assets across an exposure list.
+pub fn compute_rwa(items: List<ExposureItem>) : Option<Decimal> {
+  let acc = decimal_zero()
+  let n = items.len()
+  for i in 0..n {
+    let it = items[i]
+    if dec_is_negative(it.amount) {
+      return Option::None
+    }
+    let rw = risk_weight_bps(it.risk_class)
+    let weighted = match dec_percent_bps(it.amount, rw, RoundingMode::HalfEven) {
+      Option::Some(v) => v,
+      Option::None => decimal_zero(),
+    }
+    let acc = dec_add(acc, weighted)
+  }
+  return Option::Some(acc)
+}
+
+/// Verify RWA monotonicity: shocked RWA >= baseline RWA.
+pub fn rwa_monotonic(base_items: List<ExposureItem>, shocked_items: List<ExposureItem>) : Bool {
+  return match compute_rwa(base_items) {
+    Option::Some(base_rwa) => match compute_rwa(shocked_items) {
+      Option::Some(shock_rwa) => dec_ge(shock_rwa, base_rwa),
+      Option::None => false,
+    },
+    Option::None => false,
+  }
+}
+
+/// Verify stress-test loss distribution bounds using `std::stats`.
+pub fn stress_loss_stats_valid(
+losses: List<Float>,
+max_mean_loss: Float,
+max_tail_loss: Float
+) : Bool {
+  if losses.len() == 0 {
+    return false
+  }
+  let mean_ok = match stats_mean(losses) {
+    Result::Ok(m) => m >= 0.0 && m <= max_mean_loss,
+    Result::Err(e) => false,
+  }
+  let max_ok = match stats_max(losses) {
+    Result::Ok(mx) => mx <= max_tail_loss,
+    Result::Err(e) => false,
+  }
+  let std_ok = match stats_stddev(losses) {
+    Result::Ok(sd) => sd >= 0.0,
+    Result::Err(e) => false,
+  }
+  return mean_ok && max_ok && std_ok
+}

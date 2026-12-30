@@ -1,0 +1,45 @@
+/// End-to-end demonstration of `@veyll/distributed-lock`.
+
+use src::lib
+
+fn run_lock_demo() : Bool {
+  let s0 = lock_service_new()
+  let s1_opt = lock_register_resource(s0, "db-primary", 1)
+  if s1_opt.is_none() {
+    return false
+  }
+  let s1 = match s1_opt {
+    Option::Some(s) => s,
+    Option::None => s0,
+  }
+  let s2_opt = lock_register_resource(s1, "worker-pool", 3)
+  if s2_opt.is_none() {
+    return false
+  }
+  let s2 = match s2_opt {
+    Option::Some(s) => s,
+    Option::None => s1,
+  }
+
+  let r1 = lock_acquire(s2, "db-primary", "node-a", 10)
+  let r2 = lock_acquire(r1.service, "db-primary", "node-b", 10)
+  let s3_opt = lock_release(r2.service, "db-primary", "node-a", r1.fencing_token)
+  if s3_opt.is_none() {
+    return false
+  }
+  let s3 = match s3_opt {
+    Option::Some(s) => s,
+    Option::None => r2.service,
+  }
+  let sem1 = lock_acquire(s3, "worker-pool", "w1", 20)
+  let sem2 = lock_acquire(sem1.service, "worker-pool", "w2", 20)
+
+  let ok_r1 = match r1.status { AcquireStatus::Granted => true, _ => false }
+  let ok_r2 = match r2.status { AcquireStatus::Queued => true, _ => false }
+  let ok_sem = match sem2.status { AcquireStatus::Granted => true, _ => false }
+  return ok_r1 && ok_r2 && ok_sem && verify_audit_replay_monotonic(sem2.service.audit_log)
+}
+
+test demo_distributed_lock_service {
+  assert run_lock_demo()
+}

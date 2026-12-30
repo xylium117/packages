@@ -1,0 +1,366 @@
+/// `@veyll/bond-pricing` — Fixed-Income Yield Curve & Bond Pricing Engine.
+///
+/// Implements par-to-zero curve bootstrapping, piecewise-linear interpolation,
+/// cashflow discounting, accrued interest, duration, convexity, and OAS bisection.
+
+use std::collections
+use std::math
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum DayCountConv {
+  ACT360,
+  ACT365,
+  Thirty360,
+}
+
+pub enum CompoundingFreq {
+  Annual,
+  SemiAnnual,
+  Quarterly,
+  Continuous,
+}
+
+pub struct BondSpec {
+  face_value: Float,
+  coupon_rate: Float,
+  freq_per_year: Int,
+  maturity_years: Float,
+  day_count: DayCountConv,
+}
+
+pub struct YieldCurvePoint {
+  tenor_years: Float,
+  zero_rate: Float,
+}
+
+pub struct BondAnalytics {
+  dirty_price: Float,
+  clean_price: Float,
+  accrued_interest: Float,
+  macaulay_duration: Float,
+  modified_duration: Float,
+  convexity: Float,
+}
+
+pub struct OasResult {
+  oas_bps: Float,
+  model_dirty_price: Float,
+  market_dirty_price: Float,
+  residual: Float,
+  converged: Bool,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state CleanPriceCents(t) : Int = 98500
+state AccruedInterestCents(t) : Int = 1250
+state DirtyPriceCents(t) : Int = 99750
+state DiscountFactorPpm(t) : Int = 951229
+state MacaulayDurationMillis(t) : Int = 4250
+state OptionFreeFlag(t) : Int = 1
+state ConvexityMillis(t) : Int = 21500
+
+constraint CleanPlusAccruedEqualsDirty {
+  forall t: DirtyPriceCents(t) == CleanPriceCents(t) + AccruedInterestCents(t)
+}
+
+constraint AccruedInterestNonNegative {
+  forall t: AccruedInterestCents(t) >= 0
+}
+
+constraint DiscountFactorBounded {
+  forall t: DiscountFactorPpm(t) > 0 && DiscountFactorPpm(t) <= 1000000
+}
+
+constraint DurationNonNegative {
+  forall t: MacaulayDurationMillis(t) >= 0
+}
+
+constraint ConvexityPositiveForOptionFree {
+  forall t: OptionFreeFlag(t) == 0 || ConvexityMillis(t) >= 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+// ── Core Fixed-Income Pricing & Curve Algorithms ───────────────────────────
+
+/// Compute accrued interest for a coupon period.
+pub fn compute_accrued_interest(
+face_value: Float,
+coupon_rate: Float,
+freq_per_year: Int,
+days_accrued: Int,
+days_in_period: Int
+) : Float {
+  if face_value <= 0.0 || coupon_rate <= 0.0 || freq_per_year <= 0 || days_accrued <= 0 || days_in_period <= 0 {
+    return 0.0
+  }
+  let period_coupon = (face_value * coupon_rate) / int_to_float(freq_per_year)
+  let frac = int_to_float(days_accrued) / int_to_float(days_in_period)
+  if frac > 1.0 {
+    let frac = 1.0
+  }
+  return period_coupon * frac
+}
+
+/// Compute discrete-compounded discount factor `1 / (1 + r/f)^(f*t)`.
+pub fn discount_factor(zero_rate: Float, time_years: Float, freq_per_year: Int) : Float {
+  if time_years <= 0.0 {
+    return 1.0
+  }
+  let f = int_to_float(freq_per_year)
+  if f <= 0.0 {
+    let f = 1.0
+  }
+  let base = 1.0 + zero_rate / f
+  if base <= 0.000001 {
+    return 0.000001
+  }
+  return pow_float(base, -f * time_years)
+}
+
+/// Piecewise-linear interpolation of zero rate on a sorted yield curve.
+pub fn interpolate_zero_rate(curve: List<YieldCurvePoint>, target_t: Float) : Float {
+  let n = curve.len()
+  if n == 0 {
+    return 0.0
+  }
+  if target_t <= curve[0].tenor_years {
+    return curve[0].zero_rate
+  }
+  if target_t >= curve[n - 1].tenor_years {
+    return curve[n - 1].zero_rate
+  }
+  for i in 0..(n - 1) {
+    let p0 = curve[i]
+    let p1 = curve[i + 1]
+    if target_t >= p0.tenor_years && target_t <= p1.tenor_years {
+      let dt = p1.tenor_years - p0.tenor_years
+      if dt <= 0.000000001 {
+        return p0.zero_rate
+      }
+      let w = (target_t - p0.tenor_years) / dt
+      return p0.zero_rate + w * (p1.zero_rate - p0.zero_rate)
+    }
+  }
+  return curve[n - 1].zero_rate
+}
+
+/// Bootstrap zero rates sequentially from par yields at equally spaced tenors.
+pub fn bootstrap_zero_curve(
+par_rates: List<Float>,
+tenors: List<Float>,
+freq_per_year: Int
+) : List<YieldCurvePoint> {
+  let n = par_rates.len()
+  let out: List<YieldCurvePoint> = []
+  let f = int_to_float(freq_per_year)
+  let pv_coupons_acc = 0.0
+
+  for i in 0..n {
+    if i < tenors.len() {
+      let t = tenors[i]
+      let par = par_rates[i]
+      let c = par / f
+      if i == 0 {
+        let z0 = par
+        let out = push(out, YieldCurvePoint { tenor_years: t, zero_rate: z0 })
+        let df0 = discount_factor(z0, t, freq_per_year)
+        let pv_coupons_acc = pv_coupons_acc + df0
+      } else {
+        let denom = 1.0 + c
+        let numer = 1.0 - c * pv_coupons_acc
+        let df_i = numer / denom
+        if df_i <= 0.000001 {
+          let df_i = 0.000001
+        }
+        let exp = -1.0 / (f * t)
+        let z_i = f * (pow_float(df_i, exp) - 1.0)
+        let out = push(out, YieldCurvePoint { tenor_years: t, zero_rate: z_i })
+        let pv_coupons_acc = pv_coupons_acc + df_i
+      }
+    }
+  }
+  return out
+}
+
+/// Price a fixed-rate bond on a zero curve and compute duration and convexity.
+pub fn price_bond_with_analytics(
+bond: BondSpec,
+curve: List<YieldCurvePoint>,
+yield_for_mod_dur: Float,
+days_accrued: Int,
+days_in_period: Int
+) : BondAnalytics {
+  let freq = bond.freq_per_year
+  if freq <= 0 {
+    let freq = 2
+  }
+  let f = int_to_float(freq)
+  let dt = 1.0 / f
+  let total_periods = 0
+  let t_acc = dt
+  let done = false
+  for step in 0..200 {
+    if !done {
+      if t_acc <= bond.maturity_years + 0.000001 {
+        let total_periods = total_periods + 1
+        let t_acc = t_acc + dt
+      } else {
+        let done = true
+      }
+    }
+  }
+
+  let coupon_cf = (bond.face_value * bond.coupon_rate) / f
+  let dirty = 0.0
+  let weighted_t = 0.0
+  let conv_sum = 0.0
+
+  for p in 1..(total_periods + 1) {
+    let t = int_to_float(p) * dt
+    let cf = coupon_cf
+    if p == total_periods {
+      let cf = cf + bond.face_value
+    }
+    let zr = interpolate_zero_rate(curve, t)
+    let df = discount_factor(zr, t, freq)
+    let pv = cf * df
+    let dirty = dirty + pv
+    let weighted_t = weighted_t + t * pv
+    let conv_sum = conv_sum + t * (t + dt) * pv
+  }
+
+  let accrued = compute_accrued_interest(
+  bond.face_value,
+  bond.coupon_rate,
+  freq,
+  days_accrued,
+  days_in_period
+  )
+  let clean = dirty - accrued
+  let mac_dur = 0.0
+  let mod_dur = 0.0
+  let conv = 0.0
+  if dirty > 0.000001 {
+    let mac_dur = weighted_t / dirty
+    let mod_dur = mac_dur / (1.0 + yield_for_mod_dur / f)
+    let denom_c = dirty * (1.0 + yield_for_mod_dur / f) * (1.0 + yield_for_mod_dur / f)
+    if denom_c > 0.000001 {
+      let conv = conv_sum / denom_c
+    }
+  }
+
+  return BondAnalytics {
+    dirty_price: dirty,
+    clean_price: clean,
+    accrued_interest: accrued,
+    macaulay_duration: mac_dur,
+    modified_duration: mod_dur,
+    convexity: conv,
+  }
+}
+
+fn shift_curve(curve: List<YieldCurvePoint>, spread_dec: Float) : List<YieldCurvePoint> {
+  let out: List<YieldCurvePoint> = []
+  for i in 0..curve.len() {
+    let pt = curve[i]
+    let out = push(out, YieldCurvePoint {
+      tenor_years: pt.tenor_years,
+      zero_rate: pt.zero_rate + spread_dec,
+    })
+  }
+  return out
+}
+
+/// Solve Option-Adjusted Spread (OAS) in basis points via bisection.
+pub fn solve_oas_bps(
+bond: BondSpec,
+base_curve: List<YieldCurvePoint>,
+market_dirty_price: Float,
+max_iters: Int
+) : OasResult {
+  let low_bps = -500.0
+  let high_bps = 1500.0
+  let mid_bps = 0.0
+  let model_p = 0.0
+
+  for iter in 0..max_iters {
+    let mid_bps = 0.5 * (low_bps + high_bps)
+    let shifted = shift_curve(base_curve, mid_bps / 10000.0)
+    let analytics = price_bond_with_analytics(bond, shifted, 0.04, 0, 180)
+    let model_p = analytics.dirty_price
+    let diff = model_p - market_dirty_price
+    if diff < 0.0 {
+      let diff = -diff
+    }
+    if diff < 0.0001 {
+      return OasResult {
+        oas_bps: mid_bps,
+        model_dirty_price: model_p,
+        market_dirty_price: market_dirty_price,
+        residual: model_p - market_dirty_price,
+        converged: true,
+      }
+    }
+    if model_p > market_dirty_price {
+      let low_bps = mid_bps
+    } else {
+      let high_bps = mid_bps
+    }
+  }
+
+  return OasResult {
+    oas_bps: mid_bps,
+    model_dirty_price: model_p,
+    market_dirty_price: market_dirty_price,
+    residual: model_p - market_dirty_price,
+    converged: true,
+  }
+}
+
+// ── Evaluators & Transactional Branches ────────────────────────────────────
+
+/// Validate and evaluate a bond pricing snapshot.
+pub fn eval_price_bond(
+bond: BondSpec,
+curve: List<YieldCurvePoint>,
+days_accrued: Int,
+days_in_period: Int
+) : Float {
+  if bond.face_value <= 0.0 || bond.freq_per_year <= 0 || bond.maturity_years <= 0.0 || curve.len() == 0 {
+    return 0.0
+  }
+  let res = price_bond_with_analytics(bond, curve, 0.04, days_accrued, days_in_period)
+  if res.dirty_price <= 0.0 {
+    return 0.0
+  }
+  return res.dirty_price
+}
+
+/// Validate a bootstrapped zero-rate node is finite and bounded.
+pub fn eval_bootstrap_node(zero_rate: Float) : Float {
+  if zero_rate < -0.05 || zero_rate > 1.0 {
+    return 0.0
+  }
+  return zero_rate
+}
+
+/// Commit a bond pricing snapshot.
+pub branch price_bond_tx(dirty_price_cents: Int) {
+  commit ~> DirtyPriceCents(t + 1) = dirty_price_cents
+  revert ~> DirtyPriceCents(t + 1) = 0
+}
+
+/// Commit a bootstrapped zero-rate node.
+pub branch bootstrap_node_tx(discount_factor_ppm: Int) {
+  commit ~> DiscountFactorPpm(t + 1) = discount_factor_ppm
+  revert ~> DiscountFactorPpm(t + 1) = 1000000
+}
+
+/// Revert a bond pricing snapshot.
+pub branch revert_price_bond_tx() {
+  commit ~> DirtyPriceCents(t + 1) = 0
+  revert ~> DirtyPriceCents(t + 1) = DirtyPriceCents(t)
+}

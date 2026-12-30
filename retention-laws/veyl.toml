@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/retention-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Data retention and lifecycle laws: legal-hold overrides, tiered hot/warm/cold archive-before-delete proofs, min-audit retention, max-TTL purge deadlines, and cascade erasure completeness."
+license = "MIT OR Apache-2.0"
+keywords = ["retention", "legal-hold", "ttl", "erasure", "gdpr", "archive", "audit"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+LegalHoldOverridesDelete = "forall t: !(LegalHoldActive(t) == 1 && Deleted(t) == 1)"
+ArchiveBeforeDelete = "forall t: !(Deleted(t) == 1 && Archived(t) == 0)"
+MinAuditRetention = "forall t: !(Deleted(t) == 1 && AgeTicks(t) < MinAuditTicks(t))"
+MaxTtlPurgeDeadline = "forall t: !(LegalHoldActive(t) == 0 && AgeTicks(t) > MaxTtlTicks(t) && Deleted(t) == 0)"
+TierBounds = "forall t: StorageTier(t) >= 0 && StorageTier(t) <= 3"
+CascadeErasureComplete = "forall t: !(Deleted(t) == 1 && OrphanChildren(t) > 0)"

@@ -1,0 +1,92 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/payroll-laws`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch adversarial_unreconciled_net(net: Int) {
+  commit ~> NetPay(t + 1) = net
+  revert ~> NetPay(t + 1) = NetPay(t)
+}
+
+branch adversarial_sub_minimum_wage(hourly: Int) {
+  commit ~> EffectiveHourlyCents(t + 1) = hourly
+  revert ~> EffectiveHourlyCents(t + 1) = EffectiveHourlyCents(t)
+}
+
+branch adversarial_duplicate_period(dups: Int) {
+  commit ~> DuplicatePeriodCount(t + 1) = dups
+  revert ~> DuplicatePeriodCount(t + 1) = DuplicatePeriodCount(t)
+}
+
+test pruned_payroll_temporal_violations {
+  adversarial_unreconciled_net(9999)
+  assert NetPay(1) == 7500
+  adversarial_sub_minimum_wage(725)
+  assert EffectiveHourlyCents(2) == 2500
+  adversarial_duplicate_period(1)
+  assert DuplicatePeriodCount(3) == 0
+}
+
+test counterexamples_gross_to_net_and_caps {
+  for k in 1..21 {
+    let bad_stub = PayStub {
+      employee_id: k,
+      period_key: "101:2026-01",
+      frequency: PayFrequency::Monthly,
+      gross_pay: decimal_cents(500000),
+      taxes_withheld: decimal_cents(100000),
+      pre_tax_deductions: decimal_cents(20000),
+      post_tax_deductions: decimal_cents(0),
+      garnishments: decimal_cents(0),
+      net_pay: decimal_cents(380000 + k),
+    }
+    assert !gross_to_net_reconciled(bad_stub)
+
+    // Wage cap exceeded
+    assert !statutory_floor_and_cap_valid(
+      decimal_cents(2000),
+      decimal_cents(1500),
+      decimal_cents(16800000),
+      decimal_cents(16860000),
+      decimal_cents(60000 + k * 100),
+    )
+  }
+}
+
+test counterexamples_overtime_garnishments_retro_and_periods {
+  // Sub-1.5x overtime multiplier
+  let bad_ot = OvertimeEntry {
+    regular_hourly_rate: decimal_cents(4000),
+    ot_hours: decimal_from_int(4),
+    multiplier_bps: 12500,
+    paid_overtime: decimal_cents(20000),
+  }
+  assert !overtime_pay_valid(bad_ot)
+
+  // Out-of-order garnishments (Creditor before ChildSupport)
+  let bad_order = [
+    GarnishmentOrder { order_id: 1, kind: GarnishmentType::CreditorGarnishment, withheld_amount: decimal_cents(10000) },
+    GarnishmentOrder { order_id: 2, kind: GarnishmentType::ChildSupport, withheld_amount: decimal_cents(10000) },
+  ]
+  assert !garnishments_ordered_and_capped(bad_order, decimal_cents(100000), 5000)
+
+  // Exceeding disposable cap
+  let over_cap = [
+    GarnishmentOrder { order_id: 1, kind: GarnishmentType::ChildSupport, withheld_amount: decimal_cents(60000) },
+  ]
+  assert !garnishments_ordered_and_capped(over_cap, decimal_cents(100000), 5000)
+
+  // Retro diff mismatch
+  let bad_retro = RetroPayAdjustment {
+    employee_id: 101,
+    period_key: "101:2026-01",
+    old_gross: decimal_cents(400000),
+    new_gross: decimal_cents(440000),
+    retro_diff_paid: decimal_cents(39000),
+  }
+  assert !retro_pay_diff_valid(bad_retro)
+
+  // Duplicate pay period
+  assert !pay_periods_unique(["101:2026-01", "102:2026-01", "101:2026-01"])
+}

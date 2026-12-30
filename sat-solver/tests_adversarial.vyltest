@@ -1,0 +1,46 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/sat-solver`.
+
+use src::lib
+
+test pruned_cdcl_state_violations {
+  // Negative decision level violates DecisionLevelNonNeg -> pruned
+  record_cdcl_step(-1, 1, 1, 1)
+  assert DecisionLevel(1) == 0
+
+  // Negative learned clause delta violates LearnedClausesNonNeg -> pruned
+  record_cdcl_step(1, -2, 1, 1)
+  assert LearnedClauses(2) == 0
+
+  // Negative DRAT step delta violates DratStepsNonNeg -> pruned
+  record_cdcl_step(1, 0, -1, 1)
+  assert DratSteps(3) == 0
+
+  // Negative solver status violates SolverStateValid -> pruned
+  record_cdcl_step(1, 0, 0, -1)
+  assert SolverStatus(4) == 0
+}
+
+test adversarial_invalid_sat_and_smt_inputs {
+  // Out-of-range variable index in CNF clause
+  assert solve_cdcl_sat(2, [[1, 5]], 20).is_none()
+  assert solve_cdcl_sat(2, [[0, 1]], 20).is_none()
+
+  // Non-positive variable count or max_conflicts
+  assert solve_cdcl_sat(0, [[1]], 20).is_none()
+  assert solve_cdcl_sat(2, [[1]], 0).is_none()
+
+  // Explicit empty clause immediately yields UNSAT with empty-clause DRAT step
+  let empty_res = solve_cdcl_sat(2, [[]], 10)
+  let is_unsat = match empty_res {
+    Option::Some(r) => match r.outcome {
+      SatOutcome::Unsat => r.drat_proof.len() == 1,
+      _ => false,
+    },
+    Option::None => false,
+  }
+  assert is_unsat
+
+  // Out-of-bounds QF_IDL variable indices rejected
+  assert check_idl_theory(2, [DiffConstraint { u: 0, v: 3, bound: 1 }]).is_none()
+  assert check_idl_theory(0, []).is_none()
+}

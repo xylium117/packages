@@ -1,0 +1,508 @@
+/// `@veyll/merkle-log` — Transparency Log Engine (RFC 6962 / tlog-style, Weave).
+///
+/// Implements:
+/// - Append-only RFC 6962 Merkle tree with domain-separated leaf (`00:`) and node (`01:`) hashes
+/// - Signed Tree Heads (STH) with canonical checkpoint serialization and signature verification
+/// - RFC 6962 inclusion proofs and `SUBPROOF` consistency proofs
+/// - Witness cosigning, quorum verification, and split-view / equivocation detection via gossip
+
+use std::collections
+use std::crypto
+use std::encoding
+use std::hash
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state LogTreeSize(t) : Int = 0
+state PrevLogTreeSize(t) : Int = 0
+state SthValid(t) : Int = 1
+state WitnessCount(t) : Int = 2
+state RequiredWitnesses(t) : Int = 2
+
+constraint NonNegativeLogSize {
+  forall t: LogTreeSize(t) >= 0
+}
+
+constraint MonotonicLogAppend {
+  forall t: LogTreeSize(t) >= PrevLogTreeSize(t)
+}
+
+constraint ValidSignedTreeHead {
+  forall t: SthValid(t) == 1
+}
+
+constraint WitnessQuorumMet {
+  forall t: WitnessCount(t) >= RequiredWitnesses(t)
+}
+
+branch append_log_branch(new_size: Int, sth_ok: Int) {
+  commit ~> PrevLogTreeSize(t + 1) = LogTreeSize(t)
+  commit ~> LogTreeSize(t + 1) = new_size
+  commit ~> SthValid(t + 1) = sth_ok
+  revert ~> PrevLogTreeSize(t + 1) = PrevLogTreeSize(t)
+  revert ~> LogTreeSize(t + 1) = LogTreeSize(t)
+  revert ~> SthValid(t + 1) = SthValid(t)
+}
+
+branch record_witness_quorum(witness_cnt: Int, req_cnt: Int) {
+  commit ~> WitnessCount(t + 1) = witness_cnt
+  commit ~> RequiredWitnesses(t + 1) = req_cnt
+  revert ~> WitnessCount(t + 1) = WitnessCount(t)
+  revert ~> RequiredWitnesses(t + 1) = RequiredWitnesses(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub struct TreeHead {
+  origin: String,
+  tree_size: Int,
+  root_hash: String,
+  timestamp_ms: Int,
+}
+
+pub struct SignedTreeHead {
+  head: TreeHead,
+  signer_id: String,
+  signature: String,
+}
+
+pub struct LogInclusionProof {
+  leaf_index: Int,
+  tree_size: Int,
+  leaf_hash: String,
+  audit_path: List<String>,
+}
+
+pub struct LogConsistencyProof {
+  old_size: Int,
+  new_size: Int,
+  hashes: List<String>,
+}
+
+pub struct WitnessCosig {
+  witness_id: String,
+  tree_size: Int,
+  root_hash: String,
+  cosig_ts_ms: Int,
+  signature: String,
+}
+
+pub struct GossipReport {
+  accepted: Bool,
+  quorum_met: Bool,
+  split_view_detected: Bool,
+  valid_cosigs: Int,
+}
+
+pub struct TransparencyLog {
+  origin: String,
+  leaves: List<String>,
+  leaf_hashes: List<String>,
+  sth_history: List<SignedTreeHead>,
+}
+
+pub struct GossipRegistry {
+  quorum_threshold: Int,
+  seen_roots_by_size: Map<String, String>,
+  split_view_detected: Bool,
+}
+
+// ── RFC 6962 Domain-Separated Hashing & Subtree Root ──────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+pub fn tlog_leaf_hash(data: String) : String {
+  return blake3_str("00:" + data)
+}
+
+pub fn tlog_node_hash(left: String, right: String) : String {
+  return blake3_str("01:" + left + ":" + right)
+}
+
+fn largest_pow2_lt(n: Int) : Int {
+  let k = 1
+  for _i in 0..60 {
+    if k * 2 < n {
+      let k = k * 2
+    }
+  }
+  return k
+}
+
+fn slice_hashes(xs: List<String>, start: Int, end: Int) : List<String> {
+  let out : List<String> = []
+  for i in start..end {
+    let out = list_push(out, xs[i])
+  }
+  return out
+}
+
+/// RFC 6962 MTH(D[0:n]) root hash over a slice of leaf hashes.
+pub fn compute_mth(leaf_hashes: List<String>) : String {
+  let n = leaf_hashes.len()
+  if n == 0 {
+    return blake3_str("empty:")
+  }
+  if n == 1 {
+    return leaf_hashes[0]
+  }
+  let k = largest_pow2_lt(n)
+  let left = compute_mth(slice_hashes(leaf_hashes, 0, k))
+  let right = compute_mth(slice_hashes(leaf_hashes, k, n))
+  return tlog_node_hash(left, right)
+}
+
+// ── Signed Tree Head (STH) Checkpoint Codec & Verification ────────────────
+
+pub fn checkpoint_note(head: TreeHead) : String {
+  return head.origin + "\n" + fmt_int(head.tree_size) + "\n" + head.root_hash + "\n" + fmt_int(head.timestamp_ms)
+}
+
+pub fn sign_tree_head(head: TreeHead, signer_id: String, secret_key: String) : SignedTreeHead {
+  let msg = checkpoint_note(head)
+  let sig = blake3_str("sig:" + signer_id + ":" + secret_key + ":" + msg)
+  return SignedTreeHead {
+    head: head,
+    signer_id: signer_id,
+    signature: sig,
+  }
+}
+
+pub fn verify_sth(sth: SignedTreeHead, secret_key: String) : Bool {
+  if sth.head.tree_size < 0 || sth.signer_id == "" {
+    return false
+  }
+  let msg = checkpoint_note(sth.head)
+  let expected = blake3_str("sig:" + sth.signer_id + ":" + secret_key + ":" + msg)
+  return sth.signature == expected
+}
+
+// ── Log Construction & Append ─────────────────────────────────────────────
+
+pub fn tlog_new(origin: String) : TransparencyLog {
+  return TransparencyLog {
+    origin: origin,
+    leaves: [],
+    leaf_hashes: [],
+    sth_history: [],
+  }
+}
+
+pub fn tlog_append(
+log: TransparencyLog,
+entry: String,
+timestamp_ms: Int,
+signer_id: String,
+secret_key: String
+) : Option<TransparencyLog> {
+  if entry == "" || timestamp_ms < 0 {
+    return Option::None
+  }
+  let lh = tlog_leaf_hash(entry)
+  let next_leaves = list_push(log.leaves, entry)
+  let next_hashes = list_push(log.leaf_hashes, lh)
+  let new_size = next_hashes.len()
+  let root = compute_mth(next_hashes)
+  let head = TreeHead {
+    origin: log.origin,
+    tree_size: new_size,
+    root_hash: root,
+    timestamp_ms: timestamp_ms,
+  }
+  let sth = sign_tree_head(head, signer_id, secret_key)
+  return Option::Some(TransparencyLog {
+    origin: log.origin,
+    leaves: next_leaves,
+    leaf_hashes: next_hashes,
+    sth_history: list_push(log.sth_history, sth),
+  })
+}
+
+pub fn tlog_latest_sth(log: TransparencyLog) : Option<SignedTreeHead> {
+  let n = log.sth_history.len()
+  if n == 0 {
+    return Option::None
+  }
+  return Option::Some(log.sth_history[n - 1])
+}
+
+// ── RFC 6962 Inclusion Proofs ─────────────────────────────────────────────
+
+fn build_audit_path(hashes: List<String>, m: Int) : List<String> {
+  let n = hashes.len()
+  if n <= 1 {
+    return []
+  }
+  let k = largest_pow2_lt(n)
+  if m < k {
+    let sub = build_audit_path(slice_hashes(hashes, 0, k), m)
+    let right_root = compute_mth(slice_hashes(hashes, k, n))
+    return list_push(sub, right_root)
+  }
+  let sub = build_audit_path(slice_hashes(hashes, k, n), m - k)
+  let left_root = compute_mth(slice_hashes(hashes, 0, k))
+  return list_push(sub, left_root)
+}
+
+pub fn tlog_prove_inclusion(log: TransparencyLog, leaf_index: Int) : Option<LogInclusionProof> {
+  let n = log.leaf_hashes.len()
+  if leaf_index < 0 || leaf_index >= n {
+    return Option::None
+  }
+  let path = build_audit_path(log.leaf_hashes, leaf_index)
+  return Option::Some(LogInclusionProof {
+    leaf_index: leaf_index,
+    tree_size: n,
+    leaf_hash: log.leaf_hashes[leaf_index],
+    audit_path: path,
+  })
+}
+
+fn eval_inclusion_root(leaf_hash: String, idx: Int, size: Int, path: List<String>, depth: Int) : String {
+  if size <= 1 {
+    return leaf_hash
+  }
+  let k = largest_pow2_lt(size)
+  let sib = path[depth]
+  if idx < k {
+    let left_h = eval_inclusion_root(leaf_hash, idx, k, path, depth - 1)
+    return tlog_node_hash(left_h, sib)
+  }
+  let right_h = eval_inclusion_root(leaf_hash, idx - k, size - k, path, depth - 1)
+  return tlog_node_hash(sib, right_h)
+}
+
+pub fn tlog_verify_inclusion(root_hash: String, leaf_data: String, proof: LogInclusionProof) : Bool {
+  if proof.leaf_index < 0 || proof.leaf_index >= proof.tree_size || proof.tree_size <= 0 {
+    return false
+  }
+  let expected_lh = tlog_leaf_hash(leaf_data)
+  if expected_lh != proof.leaf_hash {
+    return false
+  }
+  if proof.tree_size == 1 {
+    return proof.audit_path.len() == 0 && expected_lh == root_hash
+  }
+  let depth = proof.audit_path.len() - 1
+  if depth < 0 {
+    return false
+  }
+  let computed = eval_inclusion_root(expected_lh, proof.leaf_index, proof.tree_size, proof.audit_path, depth)
+  return computed == root_hash
+}
+
+// ── RFC 6962 Consistency Proofs (SUBPROOF) ────────────────────────────────
+
+fn build_subproof(m: Int, hashes: List<String>, b: Bool) : List<String> {
+  let n = hashes.len()
+  if m == n {
+    if b {
+      return []
+    }
+    return [compute_mth(hashes)]
+  }
+  let k = largest_pow2_lt(n)
+  if m <= k {
+    let sub = build_subproof(m, slice_hashes(hashes, 0, k), b)
+    let right_root = compute_mth(slice_hashes(hashes, k, n))
+    return list_push(sub, right_root)
+  }
+  let sub = build_subproof(m - k, slice_hashes(hashes, k, n), false)
+  let left_root = compute_mth(slice_hashes(hashes, 0, k))
+  return list_push(sub, left_root)
+}
+
+pub fn tlog_prove_consistency(log: TransparencyLog, old_size: Int, new_size: Int) : Option<LogConsistencyProof> {
+  let total = log.leaf_hashes.len()
+  if old_size <= 0 || new_size < old_size || new_size > total {
+    return Option::None
+  }
+  if old_size == new_size {
+    return Option::Some(LogConsistencyProof {
+      old_size: old_size,
+      new_size: new_size,
+      hashes: [],
+    })
+  }
+  let sub = slice_hashes(log.leaf_hashes, 0, new_size)
+  let path = build_subproof(old_size, sub, true)
+  return Option::Some(LogConsistencyProof {
+    old_size: old_size,
+    new_size: new_size,
+    hashes: path,
+  })
+}
+
+pub fn tlog_verify_consistency(old_root: String, new_root: String, proof: LogConsistencyProof) : Bool {
+  let m = proof.old_size
+  let n = proof.new_size
+  if m <= 0 || n < m {
+    return false
+  }
+  if m == n {
+    return old_root == new_root && proof.hashes.len() == 0
+  }
+  let cnt = proof.hashes.len()
+  if cnt == 0 {
+    return false
+  }
+  // Check whether m is an exact power of 2
+  let m_is_pow2 = (largest_pow2_lt(m) * 2) == m || m == 1
+  let idx = 0
+  let fn_hash = if m_is_pow2 { old_root } else { proof.hashes[0] }
+  let sn_hash = fn_hash
+  let start_idx = if m_is_pow2 { 0 } else { 1 }
+  let fn_val = m - 1
+  let sn_val = n - 1
+
+  // Shift right while both LSBs are 1
+  for _s in 0..60 {
+    if (fn_val % 2) == 1 {
+      let fn_val = fn_val / 2
+      let sn_val = sn_val / 2
+    }
+  }
+
+  for i in start_idx..cnt {
+    let p = proof.hashes[i]
+    if sn_val == 0 {
+      return false
+    }
+    if (fn_val % 2) == 1 || fn_val == sn_val {
+      let fn_hash = tlog_node_hash(p, fn_hash)
+      let sn_hash = tlog_node_hash(p, sn_hash)
+      for _sh in 0..60 {
+        if fn_val != 0 && (fn_val % 2) == 0 {
+          let fn_val = fn_val / 2
+          let sn_val = sn_val / 2
+        }
+      }
+    } else {
+      let sn_hash = tlog_node_hash(sn_hash, p)
+    }
+    let fn_val = fn_val / 2
+    let sn_val = sn_val / 2
+  }
+
+  return fn_hash == old_root && sn_hash == new_root && sn_val == 0
+}
+
+// ── Witness Cosigning & Split-View Gossip ─────────────────────────────────
+
+pub fn witness_cosign(
+head: TreeHead,
+witness_id: String,
+witness_key: String,
+cosig_ts_ms: Int
+) : WitnessCosig {
+  let msg = witness_id + ":" + fmt_int(head.tree_size) + ":" + head.root_hash + ":" + fmt_int(cosig_ts_ms)
+  let sig = blake3_str("cosig:" + witness_key + ":" + msg)
+  return WitnessCosig {
+    witness_id: witness_id,
+    tree_size: head.tree_size,
+    root_hash: head.root_hash,
+    cosig_ts_ms: cosig_ts_ms,
+    signature: sig,
+  }
+}
+
+pub fn verify_witness_cosig(cosig: WitnessCosig, witness_key: String) : Bool {
+  let msg = cosig.witness_id + ":" + fmt_int(cosig.tree_size) + ":" + cosig.root_hash + ":" + fmt_int(cosig.cosig_ts_ms)
+  let expected = blake3_str("cosig:" + witness_key + ":" + msg)
+  return cosig.signature == expected
+}
+
+pub fn gossip_registry_new(quorum_threshold: Int) : Option<GossipRegistry> {
+  if quorum_threshold <= 0 {
+    return Option::None
+  }
+  return Option::Some(GossipRegistry {
+    quorum_threshold: quorum_threshold,
+    seen_roots_by_size: map_empty(),
+    split_view_detected: false,
+  })
+}
+
+pub fn gossip_submit_sth(
+reg: GossipRegistry,
+sth: SignedTreeHead,
+log_key: String,
+cosigs: List<WitnessCosig>,
+witness_keys: Map<String, String>
+) : GossipReport {
+  if !verify_sth(sth, log_key) {
+    return GossipReport {
+      accepted: false,
+      quorum_met: false,
+      split_view_detected: reg.split_view_detected,
+      valid_cosigs: 0,
+    }
+  }
+
+  let split_view = match map_get(reg.seen_roots_by_size, fmt_int(sth.head.tree_size)) {
+    Option::Some(prev_root) => prev_root != sth.head.root_hash,
+    Option::None => false,
+  }
+  if split_view {
+    return GossipReport {
+      accepted: false,
+      quorum_met: false,
+      split_view_detected: true,
+      valid_cosigs: 0,
+    }
+  }
+
+  let valid_cnt = 0
+  let seen_w : List<String> = []
+  let nc = cosigs.len()
+  for i in 0..nc {
+    let c = cosigs[i]
+    if c.tree_size == sth.head.tree_size && c.root_hash == sth.head.root_hash {
+      let already = false
+      for j in 0..seen_w.len() {
+        if seen_w[j] == c.witness_id {
+          let already = true
+        }
+      }
+      if !already {
+        let wk_opt = map_get(witness_keys, c.witness_id)
+        let ok = match wk_opt {
+          Option::Some(wk) => verify_witness_cosig(c, wk),
+          Option::None => false,
+        }
+        if ok {
+          let valid_cnt = valid_cnt + 1
+          let seen_w = list_push(seen_w, c.witness_id)
+        }
+      }
+    }
+  }
+
+  let q_met = valid_cnt >= reg.quorum_threshold
+  return GossipReport {
+    accepted: q_met,
+    quorum_met: q_met,
+    split_view_detected: false,
+    valid_cosigs: valid_cnt,
+  }
+}

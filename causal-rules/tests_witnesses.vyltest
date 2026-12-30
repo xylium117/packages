@@ -1,0 +1,73 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/causal-rules`.
+
+use std::time
+use src::lib
+
+branch causal_session_step(next_w: Int, next_r: Int, frontier: Int) {
+  commit ~> CauseClock(t + 1) = CauseClock(t) + 1
+  commit ~> EffectClock(t + 1) = CauseClock(t) + 2
+  commit ~> PrevWriteClock(t + 1) = CurrentWriteClock(t)
+  commit ~> CurrentWriteClock(t + 1) = next_w
+  commit ~> SessionLastWriteClock(t + 1) = next_w
+  commit ~> PrevReadClock(t + 1) = CurrentReadClock(t)
+  commit ~> CurrentReadClock(t + 1) = next_r
+  commit ~> SessionReadClock(t + 1) = next_r
+  commit ~> LastObservedReadClock(t + 1) = next_r
+  commit ~> WriteAfterReadClock(t + 1) = next_r + 1
+  commit ~> ObservedClock(t + 1) = next_r
+  commit ~> CausalFrontier(t + 1) = frontier
+  revert ~> CauseClock(t + 1) = CauseClock(t)
+  revert ~> EffectClock(t + 1) = EffectClock(t)
+  revert ~> PrevWriteClock(t + 1) = PrevWriteClock(t)
+  revert ~> CurrentWriteClock(t + 1) = CurrentWriteClock(t)
+  revert ~> SessionLastWriteClock(t + 1) = SessionLastWriteClock(t)
+  revert ~> PrevReadClock(t + 1) = PrevReadClock(t)
+  revert ~> CurrentReadClock(t + 1) = CurrentReadClock(t)
+  revert ~> SessionReadClock(t + 1) = SessionReadClock(t)
+  revert ~> LastObservedReadClock(t + 1) = LastObservedReadClock(t)
+  revert ~> WriteAfterReadClock(t + 1) = WriteAfterReadClock(t)
+  revert ~> ObservedClock(t + 1) = ObservedClock(t)
+  revert ~> CausalFrontier(t + 1) = CausalFrontier(t)
+}
+
+test witness_temporal_causal_session {
+  causal_session_step(2, 3, 5)
+  assert SessionReadClock(1) >= SessionLastWriteClock(1)
+  assert ObservedClock(1) <= CausalFrontier(1)
+}
+
+test witness_happens_before_and_transitivity {
+  let l0 = lamport_new()
+  let l1 = lamport_tick(l0)
+  let l2 = lamport_merge(l1, 2)
+
+  let vc0 = vclock_tick(vclock_new(), "n1")
+  let vc1 = vclock_tick(vclock_merge(vc0, vclock_new()), "n2")
+  let vc2 = vclock_tick(vc1, "n1")
+
+  let e1 = CausalEvent { event_id: 1, node_id: "n1", lamport: l1, vclock: vc0 }
+  let e2 = CausalEvent { event_id: 2, node_id: "n2", lamport: l2, vclock: vc1 }
+  assert happens_before_valid(e1, e2)
+  assert happens_before_transitive(vc0, vc1, vc2)
+}
+
+test witness_session_guarantees_and_causal_plus {
+  let vc_w1 = vclock_tick(vclock_new(), "n1")
+  let vc_r1 = vclock_tick(vc_w1, "n2")
+  let vc_w2 = vclock_tick(vc_r1, "n1")
+  let frontier = vclock_tick(vc_w2, "n3")
+
+  let s = SessionState {
+    session_id: "sess-1",
+    last_write_vc: vc_w1,
+    last_read_vc: vc_r1,
+    has_written: true,
+    has_read: true,
+  }
+  assert session_read_all_valid(s, CausalReadOp { read_vc: vc_r1, frontier_vc: frontier })
+  assert session_write_all_valid(s, vc_w2)
+
+  let a = vclock_tick(vclock_new(), "n1")
+  let b = vclock_tick(vclock_new(), "n2")
+  assert causal_plus_merge_valid(a, b)
+}

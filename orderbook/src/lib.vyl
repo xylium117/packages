@@ -1,0 +1,693 @@
+/// `@veyll/orderbook` — Institutional Central Limit Order Book (CLOB) Matching Engine.
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state BestBidPx(t) : Int = 0
+state BestAskPx(t) : Int = 100000000
+state BookHalted(t) : Int = 0
+state TotalBidQty(t) : Int = 0
+state TotalAskQty(t) : Int = 0
+state ExecutedQty(t) : Int = 0
+state NextOrderSeq(t) : Int = 1
+
+constraint NonCrossedBook {
+  forall t: BestBidPx(t) < BestAskPx(t)
+}
+
+constraint BookHaltedBinary {
+  forall t: BookHalted(t) == 0 || BookHalted(t) == 1
+}
+
+constraint NonNegativeBookQty {
+  forall t: TotalBidQty(t) >= 0 && TotalAskQty(t) >= 0 && ExecutedQty(t) >= 0
+}
+
+constraint PositiveOrderSeq {
+  forall t: NextOrderSeq(t) >= 1
+}
+
+branch ob_place_order_tx(bid_delta: Int, ask_delta: Int, next_bid: Int, next_ask: Int) {
+  commit ~> TotalBidQty(t + 1) = TotalBidQty(t) + bid_delta
+  commit ~> TotalAskQty(t + 1) = TotalAskQty(t) + ask_delta
+  commit ~> BestBidPx(t + 1) = next_bid
+  commit ~> BestAskPx(t + 1) = next_ask
+  commit ~> NextOrderSeq(t + 1) = NextOrderSeq(t) + 1
+  revert ~> TotalBidQty(t + 1) = TotalBidQty(t)
+  revert ~> TotalAskQty(t + 1) = TotalAskQty(t)
+  revert ~> BestBidPx(t + 1) = BestBidPx(t)
+  revert ~> BestAskPx(t + 1) = BestAskPx(t)
+  revert ~> NextOrderSeq(t + 1) = NextOrderSeq(t)
+}
+
+branch ob_match_fill_tx(fill_qty: Int, bid_delta: Int, ask_delta: Int, next_bid: Int, next_ask: Int) {
+  commit ~> ExecutedQty(t + 1) = ExecutedQty(t) + fill_qty
+  commit ~> TotalBidQty(t + 1) = TotalBidQty(t) + bid_delta
+  commit ~> TotalAskQty(t + 1) = TotalAskQty(t) + ask_delta
+  commit ~> BestBidPx(t + 1) = next_bid
+  commit ~> BestAskPx(t + 1) = next_ask
+  revert ~> ExecutedQty(t + 1) = ExecutedQty(t)
+  revert ~> TotalBidQty(t + 1) = TotalBidQty(t)
+  revert ~> TotalAskQty(t + 1) = TotalAskQty(t)
+  revert ~> BestBidPx(t + 1) = BestBidPx(t)
+  revert ~> BestAskPx(t + 1) = BestAskPx(t)
+}
+
+branch ob_halt_toggle_tx(next_halted: Int) {
+  commit ~> BookHalted(t + 1) = next_halted
+  revert ~> BookHalted(t + 1) = BookHalted(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum Side {
+  Buy,
+  Sell,
+}
+
+pub enum OrderType {
+  Limit,
+  Market,
+  IOC,
+  FOK,
+  Iceberg,
+  Stop,
+}
+
+pub enum StpMode {
+  CancelNewest,
+  CancelOldest,
+  CancelBoth,
+}
+
+pub enum BookPhase {
+  Continuous,
+  Auction,
+  Halted,
+}
+
+pub struct Order {
+  order_id: String,
+  trader_id: String,
+  side: Side,
+  otype: OrderType,
+  price: Int,
+  visible_qty: Int,
+  hidden_qty: Int,
+  peak_qty: Int,
+  stop_price: Int,
+  seq_id: Int,
+}
+
+pub struct Fill {
+  maker_id: String,
+  taker_id: String,
+  price: Int,
+  qty: Int,
+  seq_id: Int,
+}
+
+pub struct L2Level {
+  price: Int,
+  total_qty: Int,
+  order_count: Int,
+}
+
+pub struct OrderBook {
+  symbol: String,
+  tick_size: Int,
+  lot_size: Int,
+  phase: BookPhase,
+  ref_price: Int,
+  collar_bps: Int,
+  stp_mode: StpMode,
+  bids: List<Order>,
+  asks: List<Order>,
+  stops: List<Order>,
+  fills: List<Fill>,
+  next_seq: Int,
+  last_trade_px: Int,
+}
+
+// ── Constructors & Validation ─────────────────────────────────────────────
+
+pub fn ob_new(
+symbol: String,
+tick_size: Int,
+lot_size: Int,
+ref_price: Int,
+collar_bps: Int,
+stp_mode: StpMode,
+) : OrderBook {
+  return OrderBook {
+    symbol: symbol,
+    tick_size: if tick_size > 0 { tick_size } else { 1 },
+    lot_size: if lot_size > 0 { lot_size } else { 1 },
+    phase: BookPhase::Continuous,
+    ref_price: ref_price,
+    collar_bps: collar_bps,
+    stp_mode: stp_mode,
+    bids: [],
+    asks: [],
+    stops: [],
+    fills: [],
+    next_seq: 1,
+    last_trade_px: ref_price,
+  }
+}
+
+fn is_market_order(ot: OrderType) : Bool {
+  return match ot {
+    OrderType::Market => true,
+    _ => false,
+  }
+}
+
+fn is_stop_order(ot: OrderType) : Bool {
+  return match ot {
+    OrderType::Stop => true,
+    _ => false,
+  }
+}
+
+fn is_fok_order(ot: OrderType) : Bool {
+  return match ot {
+    OrderType::FOK => true,
+    _ => false,
+  }
+}
+
+fn is_ioc_order(ot: OrderType) : Bool {
+  return match ot {
+    OrderType::IOC => true,
+    _ => false,
+  }
+}
+
+pub fn ob_validate_order(book: OrderBook, o: Order) : Bool {
+  let total_qty = o.visible_qty + o.hidden_qty
+  if total_qty <= 0 || total_qty % book.lot_size != 0 {
+    return false
+  }
+  if is_market_order(o.otype) {
+    return true
+  }
+  if o.price <= 0 || o.price % book.tick_size != 0 {
+    return false
+  }
+  if book.collar_bps > 0 && book.ref_price > 0 {
+    let max_px = book.ref_price * (10000 + book.collar_bps) / 10000
+    let min_px = book.ref_price * (10000 - book.collar_bps) / 10000
+    if o.price > max_px || o.price < min_px {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn ob_best_bid(book: OrderBook) : Int {
+  if book.bids.len() == 0 {
+    return 0
+  }
+  return book.bids[0].price
+}
+
+pub fn ob_best_ask(book: OrderBook) : Int {
+  if book.asks.len() == 0 {
+    return 0
+  }
+  return book.asks[0].price
+}
+
+pub fn ob_set_phase(book: OrderBook, phase: BookPhase) : OrderBook {
+  return OrderBook {
+    symbol: book.symbol,
+    tick_size: book.tick_size,
+    lot_size: book.lot_size,
+    phase: phase,
+    ref_price: book.ref_price,
+    collar_bps: book.collar_bps,
+    stp_mode: book.stp_mode,
+    bids: book.bids,
+    asks: book.asks,
+    stops: book.stops,
+    fills: book.fills,
+    next_seq: book.next_seq,
+    last_trade_px: book.last_trade_px,
+  }
+}
+
+fn side_is_buy(s: Side) : Bool {
+  return match s {
+    Side::Buy => true,
+    Side::Sell => false,
+  }
+}
+
+fn price_crosses(taker_side: Side, taker_px: Int, maker_px: Int, is_mkt: Bool) : Bool {
+  if is_mkt {
+    return true
+  }
+  if side_is_buy(taker_side) {
+    return taker_px >= maker_px
+  }
+  return taker_px <= maker_px
+}
+
+pub fn ob_available_contra_qty(book: OrderBook, side: Side, limit_px: Int, is_mkt: Bool) : Int {
+  let contra = if side_is_buy(side) { book.asks } else { book.bids }
+  let total = 0
+  let n = contra.len()
+  for i in 0..n {
+    let m = contra[i]
+    if price_crosses(side, limit_px, m.price, is_mkt) {
+      let total = total + m.visible_qty + m.hidden_qty
+    }
+  }
+  return total
+}
+
+fn insert_bid_sorted(bids: List<Order>, o: Order) : List<Order> {
+  let out : List<Order> = []
+  let inserted = false
+  let n = bids.len()
+  for i in 0..n {
+    let cur = bids[i]
+    if !inserted {
+      if o.price > cur.price {
+        let out = push(out, o)
+        let inserted = true
+      } else {
+        if o.price == cur.price && o.seq_id < cur.seq_id {
+          let out = push(out, o)
+          let inserted = true
+        }
+      }
+    }
+    let out = push(out, cur)
+  }
+  if !inserted {
+    let out = push(out, o)
+  }
+  return out
+}
+
+fn insert_ask_sorted(asks: List<Order>, o: Order) : List<Order> {
+  let out : List<Order> = []
+  let inserted = false
+  let n = asks.len()
+  for i in 0..n {
+    let cur = asks[i]
+    if !inserted {
+      if o.price < cur.price {
+        let out = push(out, o)
+        let inserted = true
+      } else {
+        if o.price == cur.price && o.seq_id < cur.seq_id {
+          let out = push(out, o)
+          let inserted = true
+        }
+      }
+    }
+    let out = push(out, cur)
+  }
+  if !inserted {
+    let out = push(out, o)
+  }
+  return out
+}
+
+fn replenish_iceberg(o: Order, next_seq: Int) : Order {
+  if o.visible_qty > 0 || o.hidden_qty <= 0 {
+    return o
+  }
+  let refill = if o.peak_qty > 0 && o.peak_qty < o.hidden_qty { o.peak_qty } else { o.hidden_qty }
+  return Order {
+    order_id: o.order_id,
+    trader_id: o.trader_id,
+    side: o.side,
+    otype: o.otype,
+    price: o.price,
+    visible_qty: refill,
+    hidden_qty: o.hidden_qty - refill,
+    peak_qty: o.peak_qty,
+    stop_price: o.stop_price,
+    seq_id: next_seq,
+  }
+}
+
+fn stp_cancels_taker(mode: StpMode) : Bool {
+  return match mode {
+    StpMode::CancelNewest => true,
+    StpMode::CancelOldest => false,
+    StpMode::CancelBoth => true,
+  }
+}
+
+fn stp_keeps_maker(mode: StpMode) : Bool {
+  return match mode {
+    StpMode::CancelNewest => true,
+    StpMode::CancelOldest => false,
+    StpMode::CancelBoth => false,
+  }
+}
+
+pub fn ob_submit_order(book: OrderBook, raw_order: Order) : OrderBook {
+  let is_halted = match book.phase { BookPhase::Halted => true, _ => false }
+  if is_halted {
+    return book
+  }
+  if !ob_validate_order(book, raw_order) {
+    return book
+  }
+  let seq = book.next_seq
+  let o = Order {
+    order_id: raw_order.order_id,
+    trader_id: raw_order.trader_id,
+    side: raw_order.side,
+    otype: raw_order.otype,
+    price: raw_order.price,
+    visible_qty: raw_order.visible_qty,
+    hidden_qty: raw_order.hidden_qty,
+    peak_qty: raw_order.peak_qty,
+    stop_price: raw_order.stop_price,
+    seq_id: seq,
+  }
+  if is_stop_order(o.otype) {
+    let next_stops = book.stops
+    let next_stops = push(next_stops, o)
+    return OrderBook {
+      symbol: book.symbol,
+      tick_size: book.tick_size,
+      lot_size: book.lot_size,
+      phase: book.phase,
+      ref_price: book.ref_price,
+      collar_bps: book.collar_bps,
+      stp_mode: book.stp_mode,
+      bids: book.bids,
+      asks: book.asks,
+      stops: next_stops,
+      fills: book.fills,
+      next_seq: seq + 1,
+      last_trade_px: book.last_trade_px,
+    }
+  }
+  let is_auction = match book.phase { BookPhase::Auction => true, _ => false }
+  if is_auction {
+    let next_bids = if side_is_buy(o.side) { insert_bid_sorted(book.bids, o) } else { book.bids }
+    let next_asks = if !side_is_buy(o.side) { insert_ask_sorted(book.asks, o) } else { book.asks }
+    return OrderBook {
+      symbol: book.symbol,
+      tick_size: book.tick_size,
+      lot_size: book.lot_size,
+      phase: book.phase,
+      ref_price: book.ref_price,
+      collar_bps: book.collar_bps,
+      stp_mode: book.stp_mode,
+      bids: next_bids,
+      asks: next_asks,
+      stops: book.stops,
+      fills: book.fills,
+      next_seq: seq + 1,
+      last_trade_px: book.last_trade_px,
+    }
+  }
+
+  let is_mkt = is_market_order(o.otype)
+  let rem_qty = o.visible_qty + o.hidden_qty
+  if is_fok_order(o.otype) {
+    let avail = ob_available_contra_qty(book, o.side, o.price, is_mkt)
+    if avail < rem_qty {
+      return book
+    }
+  }
+
+  let contra = if side_is_buy(o.side) { book.asks } else { book.bids }
+  let next_contra : List<Order> = []
+  let next_fills = book.fills
+  let last_px = book.last_trade_px
+  let next_seq = seq + 1
+  let cancel_taker = false
+  let cn = contra.len()
+
+  for i in 0..cn {
+    let maker = contra[i]
+    if rem_qty > 0 && !cancel_taker && price_crosses(o.side, o.price, maker.price, is_mkt) {
+      if maker.trader_id == o.trader_id {
+        if stp_cancels_taker(book.stp_mode) {
+          let cancel_taker = true
+        }
+        if stp_keeps_maker(book.stp_mode) {
+          let next_contra = push(next_contra, maker)
+        }
+      } else {
+        let m_total = maker.visible_qty + maker.hidden_qty
+        let fill_qty = if rem_qty < m_total { rem_qty } else { m_total }
+        let rem_qty = rem_qty - fill_qty
+        let last_px = maker.price
+        let next_fills = push(next_fills, Fill {
+          maker_id: maker.order_id,
+          taker_id: o.order_id,
+          price: maker.price,
+          qty: fill_qty,
+          seq_id: next_seq,
+        })
+        let next_seq = next_seq + 1
+        let m_rem = m_total - fill_qty
+        if m_rem > 0 {
+          let vis = if maker.visible_qty > fill_qty { maker.visible_qty - fill_qty } else { 0 }
+          let hid = m_rem - vis
+          let updated_m = Order {
+            order_id: maker.order_id,
+            trader_id: maker.trader_id,
+            side: maker.side,
+            otype: maker.otype,
+            price: maker.price,
+            visible_qty: vis,
+            hidden_qty: hid,
+            peak_qty: maker.peak_qty,
+            stop_price: maker.stop_price,
+            seq_id: maker.seq_id,
+          }
+          let rep = replenish_iceberg(updated_m, next_seq)
+          let next_seq = next_seq + 1
+          let next_contra = push(next_contra, rep)
+        }
+      }
+    } else {
+      let next_contra = push(next_contra, maker)
+    }
+  }
+
+  let next_bids = if side_is_buy(o.side) { book.bids } else { next_contra }
+  let next_asks = if side_is_buy(o.side) { next_contra } else { book.asks }
+
+  if rem_qty > 0 && !cancel_taker && !is_mkt && !is_ioc_order(o.otype) && !is_fok_order(o.otype) {
+    let vis = if o.peak_qty > 0 && o.peak_qty < rem_qty { o.peak_qty } else { rem_qty }
+    let hid = rem_qty - vis
+    let resting = Order {
+      order_id: o.order_id,
+      trader_id: o.trader_id,
+      side: o.side,
+      otype: o.otype,
+      price: o.price,
+      visible_qty: vis,
+      hidden_qty: hid,
+      peak_qty: o.peak_qty,
+      stop_price: o.stop_price,
+      seq_id: o.seq_id,
+    }
+    if side_is_buy(o.side) {
+      let next_bids = insert_bid_sorted(next_bids, resting)
+    } else {
+      let next_asks = insert_ask_sorted(next_asks, resting)
+    }
+  }
+
+  return OrderBook {
+    symbol: book.symbol,
+    tick_size: book.tick_size,
+    lot_size: book.lot_size,
+    phase: book.phase,
+    ref_price: book.ref_price,
+    collar_bps: book.collar_bps,
+    stp_mode: book.stp_mode,
+    bids: next_bids,
+    asks: next_asks,
+    stops: book.stops,
+    fills: next_fills,
+    next_seq: next_seq,
+    last_trade_px: last_px,
+  }
+}
+
+pub fn ob_cancel_order(book: OrderBook, order_id: String) : OrderBook {
+  let next_bids : List<Order> = []
+  let bn = book.bids.len()
+  for i in 0..bn {
+    if book.bids[i].order_id != order_id {
+      let next_bids = push(next_bids, book.bids[i])
+    }
+  }
+  let next_asks : List<Order> = []
+  let an = book.asks.len()
+  for i in 0..an {
+    if book.asks[i].order_id != order_id {
+      let next_asks = push(next_asks, book.asks[i])
+    }
+  }
+  return OrderBook {
+    symbol: book.symbol,
+    tick_size: book.tick_size,
+    lot_size: book.lot_size,
+    phase: book.phase,
+    ref_price: book.ref_price,
+    collar_bps: book.collar_bps,
+    stp_mode: book.stp_mode,
+    bids: next_bids,
+    asks: next_asks,
+    stops: book.stops,
+    fills: book.fills,
+    next_seq: book.next_seq,
+    last_trade_px: book.last_trade_px,
+  }
+}
+
+pub fn ob_trigger_stops(book: OrderBook) : OrderBook {
+  let px = book.last_trade_px
+  let triggered : List<Order> = []
+  let remaining : List<Order> = []
+  let sn = book.stops.len()
+  for i in 0..sn {
+    let s = book.stops[i]
+    let fire = if side_is_buy(s.side) { px >= s.stop_price } else { px <= s.stop_price }
+    if fire {
+      let triggered = push(triggered, Order {
+        order_id: s.order_id,
+        trader_id: s.trader_id,
+        side: s.side,
+        otype: OrderType::Market,
+        price: s.price,
+        visible_qty: s.visible_qty,
+        hidden_qty: s.hidden_qty,
+        peak_qty: s.peak_qty,
+        stop_price: s.stop_price,
+        seq_id: s.seq_id,
+      })
+    } else {
+      let remaining = push(remaining, s)
+    }
+  }
+  let cur = OrderBook {
+    symbol: book.symbol,
+    tick_size: book.tick_size,
+    lot_size: book.lot_size,
+    phase: book.phase,
+    ref_price: book.ref_price,
+    collar_bps: book.collar_bps,
+    stp_mode: book.stp_mode,
+    bids: book.bids,
+    asks: book.asks,
+    stops: remaining,
+    fills: book.fills,
+    next_seq: book.next_seq,
+    last_trade_px: book.last_trade_px,
+  }
+  let tn = triggered.len()
+  for j in 0..tn {
+    let cur = ob_submit_order(cur, triggered[j])
+  }
+  return cur
+}
+
+pub fn ob_run_auction_cross(book: OrderBook) : OrderBook {
+  let best_px = book.ref_price
+  let best_vol = 0
+  let bn = book.bids.len()
+  for i in 0..bn {
+    let cand_px = book.bids[i].price
+    let bid_cum = 0
+    for b in 0..bn {
+      if book.bids[b].price >= cand_px {
+        let bid_cum = bid_cum + book.bids[b].visible_qty + book.bids[b].hidden_qty
+      }
+    }
+    let ask_cum = 0
+    let an = book.asks.len()
+    for a in 0..an {
+      if book.asks[a].price <= cand_px {
+        let ask_cum = ask_cum + book.asks[a].visible_qty + book.asks[a].hidden_qty
+      }
+    }
+    let vol = if bid_cum < ask_cum { bid_cum } else { ask_cum }
+    if vol > best_vol {
+      let best_vol = vol
+      let best_px = cand_px
+    }
+  }
+  if best_vol == 0 {
+    return ob_set_phase(book, BookPhase::Continuous)
+  }
+  let next_fills = book.fills
+  let next_fills = push(next_fills, Fill {
+    maker_id: "AUCTION_ASK",
+    taker_id: "AUCTION_BID",
+    price: best_px,
+    qty: best_vol,
+    seq_id: book.next_seq,
+  })
+  return OrderBook {
+    symbol: book.symbol,
+    tick_size: book.tick_size,
+    lot_size: book.lot_size,
+    phase: BookPhase::Continuous,
+    ref_price: book.ref_price,
+    collar_bps: book.collar_bps,
+    stp_mode: book.stp_mode,
+    bids: book.bids,
+    asks: book.asks,
+    stops: book.stops,
+    fills: next_fills,
+    next_seq: book.next_seq + 1,
+    last_trade_px: best_px,
+  }
+}
+
+pub fn ob_l2_snapshot(book: OrderBook, side: Side, depth: Int) : List<L2Level> {
+  let orders = if side_is_buy(side) { book.bids } else { book.asks }
+  let levels : List<L2Level> = []
+  let n = orders.len()
+  for i in 0..n {
+    let o = orders[i]
+    let ln = levels.len()
+    if ln > 0 {
+      if levels[ln - 1].price == o.price {
+        let prev = levels[ln - 1]
+        let levels = list_set(levels, ln - 1, L2Level {
+          price: prev.price,
+          total_qty: prev.total_qty + o.visible_qty,
+          order_count: prev.order_count + 1,
+        })
+      } else {
+        if ln < depth {
+          let levels = push(levels, L2Level { price: o.price, total_qty: o.visible_qty, order_count: 1 })
+        }
+      }
+    } else {
+      if depth > 0 {
+        let levels = push(levels, L2Level { price: o.price, total_qty: o.visible_qty, order_count: 1 })
+      }
+    }
+  }
+  return levels
+}
+
+pub fn ob_is_crossed(book: OrderBook) : Bool {
+  let bb = ob_best_bid(book)
+  let ba = ob_best_ask(book)
+  if bb > 0 && ba > 0 {
+    return bb >= ba
+  }
+  return false
+}

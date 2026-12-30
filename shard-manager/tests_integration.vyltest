@@ -1,0 +1,63 @@
+/// Integration tests for `@veyll/shard-manager`.
+
+use src::lib
+
+test shard_split_merge_and_rack_aware_placement {
+  let c = new_shard_cluster(3, 1000)
+  let c = add_storage_node(c, StorageNode { node_id: "n1", rack_id: "r1", capacity_gb: 500, used_gb: 100, qps_load: 800 })
+  let c = add_storage_node(c, StorageNode { node_id: "n2", rack_id: "r2", capacity_gb: 500, used_gb: 100, qps_load: 200 })
+  let c = add_storage_node(c, StorageNode { node_id: "n3", rack_id: "r3", capacity_gb: 500, used_gb: 100, qps_load: 150 })
+
+  let reps = plan_rack_aware_replicas(c, 0)
+  assert len(reps) == 3
+
+  let c = add_shard(c, ShardRange {
+    shard_id: "s0",
+    start_key: 0,
+    end_key: 100,
+    qps: 2000,
+    size_gb: 20,
+    replicas: reps,
+    hot_isolated: false,
+  })
+  let c = split_shard(c, "s0")
+  split_shard_state()
+  assert len(c.shards) == 2
+  assert c.shards[0].end_key == 50
+  assert c.shards[1].start_key == 50
+
+  let left_id = c.shards[0].shard_id
+  let right_id = c.shards[1].shard_id
+  let c = merge_adjacent_shards(c, left_id, right_id)
+  merge_shard_state()
+  assert len(c.shards) == 1
+  assert c.shards[0].start_key == 0
+  assert c.shards[0].end_key == 100
+}
+
+test hot_key_isolation_and_rebalance_planning {
+  let c = new_shard_cluster(2, 500)
+  let c = add_storage_node(c, StorageNode { node_id: "n1", rack_id: "r1", capacity_gb: 500, used_gb: 100, qps_load: 1500 })
+  let c = add_storage_node(c, StorageNode { node_id: "n2", rack_id: "r2", capacity_gb: 500, used_gb: 100, qps_load: 100 })
+  let c = add_shard(c, ShardRange {
+    shard_id: "main",
+    start_key: 0,
+    end_key: 1000,
+    qps: 1200,
+    size_gb: 50,
+    replicas: ["n1", "n2"],
+    hot_isolated: false,
+  })
+  let hot = detect_hot_shards(c)
+  assert len(hot) == 1
+
+  let moves = plan_rebalance_moves(c)
+  record_rebalance_op()
+  assert len(moves) == 1
+  assert moves[0].to_node == "n2"
+
+  let c = mitigate_hot_key(c, 500)
+  isolate_hot_key()
+  assert len(c.shards) == 3
+  assert(c.shards[1].hot_isolated)
+}

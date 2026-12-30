@@ -1,0 +1,30 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/interval-tree`.
+
+use src::lib
+
+test pruned_negative_interval_count_branch {
+  // remove_interval() when IntervalCount(0) == 0 violates NonNegativeIntervals -> commit pruned, revert survives
+  remove_interval()
+  assert IntervalCount(1) == 0
+
+  insert_interval(-2)
+  assert IntervalCount(2) == 0
+}
+
+test adversarial_inverted_intervals_and_missing_deletes {
+  let t0 = itree_new(99)
+  // Inverted interval [20, 10] must be rejected
+  assert itree_insert(t0, 20, 10, 1).is_none()
+  // Inverted temporal window [tick_start=5, tick_end=2] must be rejected
+  assert itree_insert_temporal(t0, 1, 5, 1, 5, 2).is_none()
+  assert itree_insert_temporal(t0, 1, 5, 1, -1, 5).is_none()
+
+  // Deleting from empty tree or missing ID returns None
+  assert itree_delete(t0, 999).is_none()
+  // Nearest on empty tree returns None
+  assert itree_nearest(t0, 10).is_none()
+  // Inverted query ranges return empty
+  assert itree_overlap(t0, 10, 5).len() == 0
+  assert itree_contained_in(t0, 10, 5).len() == 0
+  assert itree_containing(t0, 10, 5).len() == 0
+}

@@ -1,0 +1,187 @@
+/// `@veyll/energy-laws` — Physical Conservation & Symplectic Hamiltonian Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::physics` and `std::decimal`.
+/// Covers:
+/// - Total mechanical & relativistic energy conservation
+/// - Linear & angular momentum conservation (2D/3D)
+/// - Electric charge, baryon number (scaled by 3), and lepton number conservation
+/// - Second Law of Thermodynamics (entropy non-decrease)
+/// - Hamiltonian symplectic integrator energy drift bounds
+
+use std::decimal
+use std::math
+use std::physics
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct ParticleState {
+  mass: Float,
+  pos: Vec3,
+  vel: Vec3,
+}
+
+pub struct QuantumNumbers {
+  charge_thirds: Int,
+  baryon_thirds: Int,
+  lepton_number: Int,
+}
+
+pub struct ThermoState {
+  entropy: Decimal,
+  internal_energy: Decimal,
+  temperature_k: Decimal,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state KineticEnergy(t) : Int = 0
+state PotentialEnergy(t) : Int = 1000
+state TotalEnergyBaseline(t) : Int = 1000
+state TotalMomentumX(t) : Int = 500
+state InitialMomentumX(t) : Int = 500
+state AngularMomentumZ(t) : Int = 250
+state InitialAngularMomentumZ(t) : Int = 250
+state NetCharge(t) : Int = 0
+state InitialCharge(t) : Int = 0
+state BaryonNumber3(t) : Int = 3
+state InitialBaryonNumber3(t) : Int = 3
+state LeptonNumber(t) : Int = 1
+state InitialLeptonNumber(t) : Int = 1
+state EntropyDelta(t) : Int = 0
+state SymplecticDriftMicro(t) : Int = 0
+state SymplecticTolMicro(t) : Int = 100
+state RestEnergyMicro(t) : Int = 938272
+state DeltaKineticEnergy(t) : Int = 0
+state NetWorkDone(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// First Law / Mechanical energy conservation: KE(t) + PE(t) == baseline.
+constraint TotalEnergyConserved {
+  forall t: KineticEnergy(t) + PotentialEnergy(t) == TotalEnergyBaseline(t)
+}
+
+/// Linear momentum in an isolated system is invariant over time.
+constraint LinearMomentumConserved {
+  forall t: TotalMomentumX(t) == InitialMomentumX(t)
+}
+
+/// Angular momentum in a central-force / zero-torque system is invariant.
+constraint AngularMomentumConserved {
+  forall t: AngularMomentumZ(t) == InitialAngularMomentumZ(t)
+}
+
+/// Net electric charge is conserved across all interactions.
+constraint ChargeConserved {
+  forall t: NetCharge(t) == InitialCharge(t)
+}
+
+/// Baryon number (represented in thirds for quarks) is conserved.
+constraint BaryonNumberConserved {
+  forall t: BaryonNumber3(t) == InitialBaryonNumber3(t)
+}
+
+/// Lepton number is conserved in Standard Model interactions.
+constraint LeptonNumberConserved {
+  forall t: LeptonNumber(t) == InitialLeptonNumber(t)
+}
+
+/// Second Law of Thermodynamics: entropy change in an isolated system is non-negative.
+constraint EntropyNonDecreasing {
+  forall t: EntropyDelta(t) >= 0
+}
+
+/// Symplectic Hamiltonian integrator energy drift remains within tolerance.
+constraint SymplecticEnergyBounded {
+  forall t: SymplecticDriftMicro(t) <= SymplecticTolMicro(t)
+}
+
+/// Rest mass-energy must be non-negative.
+constraint MassEnergyPositive {
+  forall t: RestEnergyMicro(t) >= 0
+}
+
+/// Work-energy theorem: change in kinetic energy equals net work done.
+constraint WorkEnergyTheorem {
+  forall t: DeltaKineticEnergy(t) == NetWorkDone(t)
+}
+
+// ── Pure Conservation & Symplectic Validators ─────────────────────────────
+
+/// Compute total linear momentum `sum(m_i * v_i)` of a particle list.
+pub fn total_linear_momentum(ps: List<ParticleState>) : Vec3 {
+  let acc = vec3_zero()
+  let n = ps.len()
+  for i in 0..n {
+    let p = ps[i]
+    let acc = acc.add(p.vel.scale(p.mass))
+  }
+  return acc
+}
+
+/// Compute total angular momentum `sum(r_i x (m_i * v_i))` about the origin.
+pub fn total_angular_momentum(ps: List<ParticleState>) : Vec3 {
+  let acc = vec3_zero()
+  let n = ps.len()
+  for i in 0..n {
+    let p = ps[i]
+    let mom = p.vel.scale(p.mass)
+    let acc = acc.add(p.pos.cross(mom))
+  }
+  return acc
+}
+
+/// Verify linear momentum conservation within Euclidean tolerance `tol`.
+pub fn linear_momentum_conserved(before: List<ParticleState>, after: List<ParticleState>, tol: Float) : Bool {
+  let p0 = total_linear_momentum(before)
+  let p1 = total_linear_momentum(after)
+  return p1.sub(p0).norm() <= tol
+}
+
+/// Verify angular momentum conservation within Euclidean tolerance `tol`.
+pub fn angular_momentum_conserved(before: List<ParticleState>, after: List<ParticleState>, tol: Float) : Bool {
+  let l0 = total_angular_momentum(before)
+  let l1 = total_angular_momentum(after)
+  return l1.sub(l0).norm() <= tol
+}
+
+/// Sum quantum numbers across a list of particles.
+pub fn sum_quantum_numbers(qs: List<QuantumNumbers>) : QuantumNumbers {
+  let q_sum = 0
+  let b_sum = 0
+  let l_sum = 0
+  let n = qs.len()
+  for i in 0..n {
+    let q_sum = q_sum + qs[i].charge_thirds
+    let b_sum = b_sum + qs[i].baryon_thirds
+    let l_sum = l_sum + qs[i].lepton_number
+  }
+  return QuantumNumbers { charge_thirds: q_sum, baryon_thirds: b_sum, lepton_number: l_sum }
+}
+
+/// Verify exact conservation of electric charge, baryon number, and lepton number.
+pub fn quantum_numbers_conserved(before: List<QuantumNumbers>, after: List<QuantumNumbers>) : Bool {
+  let b = sum_quantum_numbers(before)
+  let a = sum_quantum_numbers(after)
+  return b.charge_thirds == a.charge_thirds
+  && b.baryon_thirds == a.baryon_thirds
+  && b.lepton_number == a.lepton_number
+}
+
+/// Verify Second Law of Thermodynamics (`after.entropy >= before.entropy`) and positive temperature.
+pub fn entropy_non_decreasing(before: ThermoState, after: ThermoState) : Bool {
+  return dec_gt(before.temperature_k, decimal_zero())
+  && dec_gt(after.temperature_k, decimal_zero())
+  && dec_ge(after.entropy, before.entropy)
+}
+
+/// Verify that a Velocity Verlet harmonic oscillator trajectory stays within `tol` of initial energy.
+pub fn harmonic_symplectic_bounded(b0: Body1D, k: Float, dt: Float, steps: Int, tol: Float) : Bool {
+  if b0.mass <= 0.0 || k <= 0.0 || dt <= 0.0 || steps < 0 || tol < 0.0 {
+    return false
+  }
+  let e0 = harmonic_energy(k, b0.mass, b0.x, b0.v)
+  let b1 = simulate_harmonic_verlet(b0, k, dt, steps)
+  let e1 = harmonic_energy(k, b1.mass, b1.x, b1.v)
+  return energy_conserved(e0, e1, tol)
+}

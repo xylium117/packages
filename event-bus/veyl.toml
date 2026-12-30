@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/event-bus"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic pub/sub broker with topic trees, priority lanes, sorted subscriber dispatch, dead-letter routing, and replay cursors."
+license = "MIT OR Apache-2.0"
+keywords = ["event-bus", "pubsub", "topic-tree", "priority-lanes", "dead-letter", "replay"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+PublishedNonNegative = "forall t: TotalPublished(t) >= 0"
+DeliveredNonNegative = "forall t: TotalDelivered(t) >= 0"
+DeadLetterNonNegative = "forall t: TotalDeadLettered(t) >= 0"
+SubscribersNonNegative = "forall t: ActiveSubscribers(t) >= 0"

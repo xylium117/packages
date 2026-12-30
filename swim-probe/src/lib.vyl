@@ -1,0 +1,480 @@
+/// `@veyll/swim-probe` — Full SWIM + Lifeguard failure detector (Strand).
+///
+/// Implements:
+/// - Three-state membership (`Alive`, `Suspect`, `Dead`) with incarnation precedence
+/// - Direct probe + indirect `ping-req` helper fallback (`DirectAck`, `IndirectAck`, `TimedOut`)
+/// - Lifeguard Local Health Multiplier (LHM) & confirmation-scaled suspicion timeouts
+/// - Self-suspicion refutation via incarnation bump
+/// - Infection-style piggyback dissemination queue ordered by lowest `tx_count`
+/// - Reversible `~>` strand state transitions
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state SwimTick(t) : Int = 0
+state AliveCount(t) : Int = 0
+state SuspectCount(t) : Int = 0
+state DeadCount(t) : Int = 0
+state LocalHealthMultiplier(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: SwimTick(t) >= 0
+}
+
+constraint NonNegativeAlive {
+  forall t: AliveCount(t) >= 0
+}
+
+constraint NonNegativeSuspect {
+  forall t: SuspectCount(t) >= 0
+}
+
+constraint NonNegativeDead {
+  forall t: DeadCount(t) >= 0
+}
+
+constraint BoundedLhm {
+  forall t: LocalHealthMultiplier(t) >= 0
+}
+
+constraint LhmMaxCap {
+  forall t: LocalHealthMultiplier(t) <= 8
+}
+
+branch add_alive_member() {
+  commit ~> AliveCount(t + 1) = AliveCount(t) + 1
+  revert ~> AliveCount(t + 1) = AliveCount(t)
+}
+
+branch suspect_member(delta_lhm: Int) {
+  commit ~> SwimTick(t + 1) = SwimTick(t) + 1
+  commit ~> AliveCount(t + 1) = AliveCount(t) - 1
+  commit ~> SuspectCount(t + 1) = SuspectCount(t) + 1
+  commit ~> LocalHealthMultiplier(t + 1) = LocalHealthMultiplier(t) + delta_lhm
+  revert ~> SwimTick(t + 1) = SwimTick(t)
+  revert ~> AliveCount(t + 1) = AliveCount(t)
+  revert ~> SuspectCount(t + 1) = SuspectCount(t)
+  revert ~> LocalHealthMultiplier(t + 1) = LocalHealthMultiplier(t)
+}
+
+branch confirm_dead() {
+  commit ~> SwimTick(t + 1) = SwimTick(t) + 1
+  commit ~> SuspectCount(t + 1) = SuspectCount(t) - 1
+  commit ~> DeadCount(t + 1) = DeadCount(t) + 1
+  revert ~> SwimTick(t + 1) = SwimTick(t)
+  revert ~> SuspectCount(t + 1) = SuspectCount(t)
+  revert ~> DeadCount(t + 1) = DeadCount(t)
+}
+
+branch refute_suspicion() {
+  commit ~> SuspectCount(t + 1) = SuspectCount(t) - 1
+  commit ~> AliveCount(t + 1) = AliveCount(t) + 1
+  revert ~> SuspectCount(t + 1) = SuspectCount(t)
+  revert ~> AliveCount(t + 1) = AliveCount(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum MemberHealth {
+  Alive,
+  Suspect,
+  Dead,
+}
+
+pub enum ProbeOutcome {
+  DirectAck,
+  IndirectAck,
+  TimedOut,
+}
+
+pub struct SwimMember {
+  id: String,
+  health: MemberHealth,
+  incarnation: Int,
+  suspect_since: Int,
+  confirm_count: Int,
+  state_hash: String,
+}
+
+pub struct GossipUpdate {
+  target_id: String,
+  health: MemberHealth,
+  incarnation: Int,
+  tx_count: Int,
+}
+
+pub struct SwimDetector {
+  self_id: String,
+  tick: Int,
+  base_suspect_timeout: Int,
+  lhm: Int,
+  max_lhm: Int,
+  indirect_k: Int,
+  members: Map<String, SwimMember>,
+  gossip_queue: List<GossipUpdate>,
+}
+
+// ── Constructors & Health Helpers ──────────────────────────────────────────
+
+fn health_rank(h: MemberHealth) : Int {
+  return match h {
+    MemberHealth::Alive => 0,
+    MemberHealth::Suspect => 1,
+    MemberHealth::Dead => 2,
+  }
+}
+
+fn make_member(id: String, health: MemberHealth, inc: Int, since: Int, confirms: Int) : SwimMember {
+  return SwimMember {
+    id: id,
+    health: health,
+    incarnation: inc,
+    suspect_since: since,
+    confirm_count: confirms,
+    state_hash: hash_state((id, health_rank(health), inc)),
+  }
+}
+
+/// Construct a new `SwimDetector` with `self_id` registered as `Alive`.
+pub fn swim_new(self_id: String, base_timeout: Int, indirect_k: Int) : SwimDetector {
+  let self_mem = make_member(self_id, MemberHealth::Alive, 0, 0, 0)
+  return SwimDetector {
+    self_id: self_id,
+    tick: 0,
+    base_suspect_timeout: max(2, base_timeout),
+    lhm: 0,
+    max_lhm: 8,
+    indirect_k: max(1, indirect_k),
+    members: map_insert(map_empty(), self_id, self_mem),
+    gossip_queue: [],
+  }
+}
+
+/// Register or update a peer as `Alive` at `incarnation`.
+pub fn swim_add_member(d: SwimDetector, id: String, incarnation: Int) : SwimDetector {
+  let m = make_member(id, MemberHealth::Alive, max(0, incarnation), 0, 0)
+  return SwimDetector {
+    self_id: d.self_id,
+    tick: d.tick,
+    base_suspect_timeout: d.base_suspect_timeout,
+    lhm: d.lhm,
+    max_lhm: d.max_lhm,
+    indirect_k: d.indirect_k,
+    members: map_insert(d.members, id, m),
+    gossip_queue: d.gossip_queue,
+  }
+}
+
+/// Lifeguard dynamic suspicion timeout:
+/// Scales up with `lhm` (`base * (lhm + 1)`) and scales down with independent `confirm_count`.
+pub fn swim_lifeguard_timeout(d: SwimDetector, confirm_count: Int) : Int {
+  let scaled = d.base_suspect_timeout * (d.lhm + 1)
+  let c = max(0, confirm_count)
+  let divisor = if c == 0 { 1 } else { min(4, c + 1) }
+  let raw = scaled / divisor
+  return max(d.base_suspect_timeout / 2, raw)
+}
+
+fn enqueue_gossip(q: List<GossipUpdate>, upd: GossipUpdate) : List<GossipUpdate> {
+  let out : List<GossipUpdate> = []
+  let n = q.len()
+  for i in 0..n {
+    if q[i].target_id != upd.target_id {
+      let out = list_push(out, q[i])
+    }
+  }
+  return list_push(out, upd)
+}
+
+// ── Probe & Indirect Ping-Req ──────────────────────────────────────────────
+
+/// Process a direct probe + indirect `ping-req` outcome for `target_id`.
+/// - `DirectAck`: decrements LHM by 1 (down to 0).
+/// - `IndirectAck`: keeps member `Alive` (at least one of `helpers` succeeded).
+/// - `TimedOut`: increments LHM (up to `max_lhm`) and marks `Alive` target as `Suspect`.
+pub fn swim_probe_step(
+d: SwimDetector,
+target_id: String,
+outcome: ProbeOutcome,
+helpers: List<String>,
+) : SwimDetector {
+  if target_id == d.self_id {
+    return d
+  }
+  let maybe = map_lookup(d.members, target_id)
+  if maybe.is_none() {
+    return d
+  }
+  let m = match maybe {
+    Option::Some(v) => v,
+    Option::None => make_member("", MemberHealth::Dead, 0, 0, 0),
+  }
+  let is_direct = match outcome { ProbeOutcome::DirectAck => true, _ => false }
+  let is_indirect = match outcome { ProbeOutcome::IndirectAck => true, _ => false }
+  if is_direct {
+    let next_lhm = max(0, d.lhm - 1)
+    return SwimDetector {
+      self_id: d.self_id,
+      tick: d.tick,
+      base_suspect_timeout: d.base_suspect_timeout,
+      lhm: next_lhm,
+      max_lhm: d.max_lhm,
+      indirect_k: d.indirect_k,
+      members: d.members,
+      gossip_queue: d.gossip_queue,
+    }
+  }
+  if is_indirect {
+    if helpers.len() > 0 {
+      return d
+    }
+  }
+  // TimedOut (or IndirectAck with 0 helpers)
+  let next_lhm = min(d.max_lhm, d.lhm + 1)
+  let rank = health_rank(m.health)
+  if rank == 0 {
+    let susp = make_member(m.id, MemberHealth::Suspect, m.incarnation, d.tick, 1)
+    let q = enqueue_gossip(d.gossip_queue, GossipUpdate {
+      target_id: m.id,
+      health: MemberHealth::Suspect,
+      incarnation: m.incarnation,
+      tx_count: 0,
+    })
+    return SwimDetector {
+      self_id: d.self_id,
+      tick: d.tick,
+      base_suspect_timeout: d.base_suspect_timeout,
+      lhm: next_lhm,
+      max_lhm: d.max_lhm,
+      indirect_k: d.indirect_k,
+      members: map_insert(d.members, m.id, susp),
+      gossip_queue: q,
+    }
+  } else {
+    return SwimDetector {
+      self_id: d.self_id,
+      tick: d.tick,
+      base_suspect_timeout: d.base_suspect_timeout,
+      lhm: next_lhm,
+      max_lhm: d.max_lhm,
+      indirect_k: d.indirect_k,
+      members: d.members,
+      gossip_queue: d.gossip_queue,
+    }
+  }
+}
+
+// ── Gossip Dissemination & Incarnation Precedence ──────────────────────────
+
+/// Apply a piggybacked `GossipUpdate` using SWIM incarnation precedence and Lifeguard refutation.
+pub fn swim_apply_gossip(d: SwimDetector, upd: GossipUpdate) : SwimDetector {
+  // Self-refutation if another node suspects us
+  if upd.target_id == d.self_id {
+    let self_m = match map_lookup(d.members, d.self_id) {
+      Option::Some(v) => v,
+      Option::None => make_member(d.self_id, MemberHealth::Alive, 0, 0, 0),
+    }
+    if health_rank(upd.health) > 0 && upd.incarnation >= self_m.incarnation {
+      let next_inc = upd.incarnation + 1
+      let refuted = make_member(d.self_id, MemberHealth::Alive, next_inc, 0, 0)
+      let q = enqueue_gossip(d.gossip_queue, GossipUpdate {
+        target_id: d.self_id,
+        health: MemberHealth::Alive,
+        incarnation: next_inc,
+        tx_count: 0,
+      })
+      return SwimDetector {
+        self_id: d.self_id,
+        tick: d.tick,
+        base_suspect_timeout: d.base_suspect_timeout,
+        lhm: d.lhm,
+        max_lhm: d.max_lhm,
+        indirect_k: d.indirect_k,
+        members: map_insert(d.members, d.self_id, refuted),
+        gossip_queue: q,
+      }
+    } else {
+      return d
+    }
+  }
+
+  let maybe = map_lookup(d.members, upd.target_id)
+  if maybe.is_none() {
+    let nm = make_member(upd.target_id, upd.health, upd.incarnation, d.tick, 1)
+    let q = enqueue_gossip(d.gossip_queue, GossipUpdate {
+      target_id: upd.target_id,
+      health: upd.health,
+      incarnation: upd.incarnation,
+      tx_count: 0,
+    })
+    return SwimDetector {
+      self_id: d.self_id,
+      tick: d.tick,
+      base_suspect_timeout: d.base_suspect_timeout,
+      lhm: d.lhm,
+      max_lhm: d.max_lhm,
+      indirect_k: d.indirect_k,
+      members: map_insert(d.members, upd.target_id, nm),
+      gossip_queue: q,
+    }
+  }
+  let cur = match maybe {
+    Option::Some(v) => v,
+    Option::None => make_member("", MemberHealth::Dead, 0, 0, 0),
+  }
+  let cur_r = health_rank(cur.health)
+  let upd_r = health_rank(upd.health)
+
+  // Lifeguard: additional independent Suspect confirmation at same incarnation speeds up timeout
+  if upd.incarnation == cur.incarnation && cur_r == 1 && upd_r == 1 {
+    let bumped = make_member(cur.id, cur.health, cur.incarnation, cur.suspect_since, cur.confirm_count + 1)
+    return SwimDetector {
+      self_id: d.self_id,
+      tick: d.tick,
+      base_suspect_timeout: d.base_suspect_timeout,
+      lhm: d.lhm,
+      max_lhm: d.max_lhm,
+      indirect_k: d.indirect_k,
+      members: map_insert(d.members, cur.id, bumped),
+      gossip_queue: d.gossip_queue,
+    }
+  }
+
+  let wins = if upd.incarnation > cur.incarnation {
+    true
+  } else {
+    if upd.incarnation == cur.incarnation {
+      upd_r > cur_r
+    } else {
+      false
+    }
+  }
+  if !wins {
+    return d
+  }
+  let next_since = if upd_r == 1 { d.tick } else { 0 }
+  let next_conf = if upd_r == 1 { 1 } else { 0 }
+  let nm = make_member(cur.id, upd.health, upd.incarnation, next_since, next_conf)
+  let q = enqueue_gossip(d.gossip_queue, GossipUpdate {
+    target_id: cur.id,
+    health: upd.health,
+    incarnation: upd.incarnation,
+    tx_count: 0,
+  })
+  return SwimDetector {
+    self_id: d.self_id,
+    tick: d.tick,
+    base_suspect_timeout: d.base_suspect_timeout,
+    lhm: d.lhm,
+    max_lhm: d.max_lhm,
+    indirect_k: d.indirect_k,
+    members: map_insert(d.members, cur.id, nm),
+    gossip_queue: q,
+  }
+}
+
+/// Drain up to `max_items` piggyback updates with lowest `tx_count`, pruning over-disseminated items.
+pub fn swim_drain_piggyback(d: SwimDetector, max_items: Int) : (SwimDetector, List<GossipUpdate>) {
+  let limit = max(0, max_items)
+  let n = d.gossip_queue.len()
+  let max_tx = max(3, min(8, map_len(d.members) + 1))
+  let sent : List<GossipUpdate> = []
+  let kept : List<GossipUpdate> = []
+  for i in 0..n {
+    let item = d.gossip_queue[i]
+    if sent.len() < limit {
+      let next_item = GossipUpdate {
+        target_id: item.target_id,
+        health: item.health,
+        incarnation: item.incarnation,
+        tx_count: item.tx_count + 1,
+      }
+      let sent = list_push(sent, next_item)
+      if next_item.tx_count < max_tx {
+        let kept = list_push(kept, next_item)
+      }
+    } else {
+      let kept = list_push(kept, item)
+    }
+  }
+  return (SwimDetector {
+    self_id: d.self_id,
+    tick: d.tick,
+    base_suspect_timeout: d.base_suspect_timeout,
+    lhm: d.lhm,
+    max_lhm: d.max_lhm,
+    indirect_k: d.indirect_k,
+    members: d.members,
+    gossip_queue: kept,
+  }, sent)
+}
+
+/// Advance logical clock by `delta >= 0` ticks and promote expired `Suspect` members to `Dead`.
+pub fn swim_tick(d: SwimDetector, delta: Int) : SwimDetector {
+  let next_tick = d.tick + max(0, delta)
+  let keys = map_keys(d.members)
+  let n = keys.len()
+  let next_members = d.members
+  let next_q = d.gossip_queue
+  for i in 0..n {
+    let k = keys[i]
+    let maybe = map_lookup(d.members, k)
+    if maybe.is_some() {
+      let m = match maybe {
+        Option::Some(v) => v,
+        Option::None => make_member("", MemberHealth::Dead, 0, 0, 0),
+      }
+      if health_rank(m.health) == 1 {
+        let timeout = swim_lifeguard_timeout(d, m.confirm_count)
+        if (next_tick - m.suspect_since) >= timeout {
+          let dead_m = make_member(m.id, MemberHealth::Dead, m.incarnation, m.suspect_since, m.confirm_count)
+          let next_members = map_insert(next_members, k, dead_m)
+          let next_q = enqueue_gossip(next_q, GossipUpdate {
+            target_id: k,
+            health: MemberHealth::Dead,
+            incarnation: m.incarnation,
+            tx_count: 0,
+          })
+        }
+      }
+    }
+  }
+  return SwimDetector {
+    self_id: d.self_id,
+    tick: next_tick,
+    base_suspect_timeout: d.base_suspect_timeout,
+    lhm: d.lhm,
+    max_lhm: d.max_lhm,
+    indirect_k: d.indirect_k,
+    members: next_members,
+    gossip_queue: next_q,
+  }
+}
+
+/// Count members currently in `target` health state.
+pub fn swim_count_health(d: SwimDetector, target: MemberHealth) : Int {
+  let tr = health_rank(target)
+  let keys = map_keys(d.members)
+  let n = keys.len()
+  let count = 0
+  for i in 0..n {
+    let maybe = map_lookup(d.members, keys[i])
+    if maybe.is_some() {
+      let m = match maybe {
+        Option::Some(v) => v,
+        Option::None => make_member("", MemberHealth::Dead, 0, 0, 0),
+      }
+      if health_rank(m.health) == tr {
+        let count = count + 1
+      }
+    }
+  }
+  return count
+}
+
+/// Verify structural invariants of `SwimDetector`.
+pub fn swim_invariants_hold(d: SwimDetector) : Bool {
+  return d.tick >= 0 && d.lhm >= 0 && d.lhm <= d.max_lhm && d.base_suspect_timeout >= 2 && map_has_key(d.members, d.self_id)
+}

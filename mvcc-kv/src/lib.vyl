@@ -1,0 +1,592 @@
+/// `@veyll/mvcc-kv` — Distributed Transactional MVCC Key-Value Store (Weave).
+///
+/// Implements multi-version concurrency control with snapshot isolation,
+/// Serializable Snapshot Isolation (SSI) rw-antidependency conflict detection,
+/// write-ahead logging (WAL), 2PC prepare hooks, and watermark compaction.
+
+use std::collections
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state ActiveTxns(t) : Int = 0
+state CommittedTxns(t) : Int = 0
+state AbortedTxns(t) : Int = 0
+state WalSeq(t) : Int = 0
+state GcWatermark(t) : Int = 0
+
+constraint NonNegativeActiveTxns {
+  forall t: ActiveTxns(t) >= 0
+}
+
+constraint NonNegativeCommittedTxns {
+  forall t: CommittedTxns(t) >= 0
+}
+
+constraint NonNegativeAbortedTxns {
+  forall t: AbortedTxns(t) >= 0
+}
+
+constraint NonNegativeWalSeq {
+  forall t: WalSeq(t) >= 0
+}
+
+constraint NonNegativeGcWatermark {
+  forall t: GcWatermark(t) >= 0
+}
+
+branch begin_txn_op() {
+  commit ~> ActiveTxns(t + 1) = ActiveTxns(t) + 1
+  revert ~> ActiveTxns(t + 1) = ActiveTxns(t)
+}
+
+branch commit_txn_op(wal_delta: Int) {
+  commit ~> ActiveTxns(t + 1) = max(0, ActiveTxns(t) - 1)
+  commit ~> CommittedTxns(t + 1) = CommittedTxns(t) + 1
+  commit ~> WalSeq(t + 1) = WalSeq(t) + max(0, wal_delta)
+  revert ~> ActiveTxns(t + 1) = ActiveTxns(t)
+  revert ~> CommittedTxns(t + 1) = CommittedTxns(t)
+  revert ~> WalSeq(t + 1) = WalSeq(t)
+}
+
+branch abort_txn_op() {
+  commit ~> ActiveTxns(t + 1) = max(0, ActiveTxns(t) - 1)
+  commit ~> AbortedTxns(t + 1) = AbortedTxns(t) + 1
+  revert ~> ActiveTxns(t + 1) = ActiveTxns(t)
+  revert ~> AbortedTxns(t + 1) = AbortedTxns(t)
+}
+
+branch advance_gc_op(new_wm: Int) {
+  commit ~> GcWatermark(t + 1) = max(GcWatermark(t), new_wm)
+  revert ~> GcWatermark(t + 1) = GcWatermark(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum TxnStatus {
+  Active,
+  Prepared,
+  Committed,
+  Aborted,
+}
+
+pub enum MvccError {
+  TxnNotFound,
+  TxnNotActive,
+  WriteWriteConflict,
+  SsiSerializationFailure,
+  InvalidWatermark,
+}
+
+pub struct VersionedEntry {
+  key: String,
+  val: String,
+  write_ts: Int,
+  deleted: Bool,
+  txn_id: Int,
+}
+
+pub struct WriteIntent {
+  key: String,
+  val: String,
+  deleted: Bool,
+}
+
+pub struct TxnRecord {
+  txn_id: Int,
+  start_ts: Int,
+  commit_ts: Int,
+  status: TxnStatus,
+  read_keys: List<String>,
+  write_intents: List<WriteIntent>,
+}
+
+pub struct WalRecord {
+  seq: Int,
+  txn_id: Int,
+  op_kind: String,
+  key: String,
+  val: String,
+  ts: Int,
+}
+
+pub struct MvccStore {
+  versions: List<VersionedEntry>,
+  txns: List<TxnRecord>,
+  wal: List<WalRecord>,
+  next_ts: Int,
+  next_txn_id: Int,
+  gc_watermark: Int,
+  compact_runs: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn find_txn_idx(txns: List<TxnRecord>, txn_id: Int) : Int {
+  let n = txns.len()
+  for i in 0..n {
+    if txns[i].txn_id == txn_id {
+      return i
+    }
+  }
+  return -1
+}
+
+fn list_contains_str(items: List<String>, target: String) : Bool {
+  let n = items.len()
+  for i in 0..n {
+    if items[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+fn txn_writes_key(intents: List<WriteIntent>, key: String) : Bool {
+  let n = intents.len()
+  for i in 0..n {
+    if intents[i].key == key {
+      return true
+    }
+  }
+  return false
+}
+
+fn is_txn_active_or_prepared(status: TxnStatus) : Bool {
+  match status {
+    TxnStatus::Active => true,
+    TxnStatus::Prepared => true,
+    TxnStatus::Committed => false,
+    TxnStatus::Aborted => false,
+  }
+}
+
+fn is_txn_committed(status: TxnStatus) : Bool {
+  match status {
+    TxnStatus::Committed => true,
+    _ => false,
+  }
+}
+
+// ── Core MVCC Operations ───────────────────────────────────────────────────
+
+/// Create an empty MVCC store.
+pub fn mvcc_new() : MvccStore {
+  return MvccStore {
+    versions: [],
+    txns: [],
+    wal: [],
+    next_ts: 1,
+    next_txn_id: 1,
+    gc_watermark: 0,
+    compact_runs: 0,
+  }
+}
+
+/// Begin a new snapshot-isolated transaction.
+pub fn mvcc_begin(store: MvccStore) : (MvccStore, Int) {
+  let tid = store.next_txn_id
+  let snap_ts = store.next_ts
+  let rec = TxnRecord {
+    txn_id: tid,
+    start_ts: snap_ts,
+    commit_ts: 0,
+    status: TxnStatus::Active,
+    read_keys: [],
+    write_intents: [],
+  }
+  let next_txns = push(store.txns, rec)
+  let next_store = MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts + 1,
+    next_txn_id: tid + 1,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  }
+  return (next_store, tid)
+}
+
+/// Read `key` at the transaction's snapshot timestamp and record in its read set.
+pub fn mvcc_get(
+store: MvccStore,
+txn_id: Int,
+key: String
+) : Result<(MvccStore, Option<String>), MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+
+  // Check own buffered write intents first (read-your-writes).
+  let w_len = txn.write_intents.len()
+  let found_own = false
+  let own_val : Option<String> = Option::None
+  for i in 0..w_len {
+    if txn.write_intents[i].key == key {
+      let found_own = true
+      if txn.write_intents[i].deleted {
+        let own_val = Option::None
+      } else {
+        let own_val = Option::Some(txn.write_intents[i].val)
+      }
+    }
+  }
+
+  let next_reads = if list_contains_str(txn.read_keys, key) {
+    txn.read_keys
+  } else {
+    push(txn.read_keys, key)
+  }
+  let updated_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: txn.commit_ts,
+    status: txn.status,
+    read_keys: next_reads,
+    write_intents: txn.write_intents,
+  }
+  let next_txns = list_set(store.txns, idx, updated_txn)
+  let next_store = MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  }
+
+  if found_own {
+    return Result::Ok((next_store, own_val))
+  }
+
+  // Scan committed versions up to txn.start_ts, picking the latest write_ts.
+  let best_ts = -1
+  let best_val : Option<String> = Option::None
+  let v_len = store.versions.len()
+  for i in 0..v_len {
+    let v = store.versions[i]
+    if v.key == key {
+      if v.write_ts <= txn.start_ts {
+        if v.write_ts > best_ts {
+          let best_ts = v.write_ts
+          if v.deleted {
+            let best_val = Option::None
+          } else {
+            let best_val = Option::Some(v.val)
+          }
+        }
+      }
+    }
+  }
+  return Result::Ok((next_store, best_val))
+}
+
+/// Buffer a write intent inside an active transaction.
+pub fn mvcc_put(
+store: MvccStore,
+txn_id: Int,
+key: String,
+val: String
+) : Result<MvccStore, MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+  let intent = WriteIntent { key: key, val: val, deleted: false }
+  let next_intents = push(txn.write_intents, intent)
+  let updated_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: txn.commit_ts,
+    status: txn.status,
+    read_keys: txn.read_keys,
+    write_intents: next_intents,
+  }
+  let next_txns = list_set(store.txns, idx, updated_txn)
+  return Result::Ok(MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  })
+}
+
+/// Buffer a tombstone delete intent inside an active transaction.
+pub fn mvcc_delete(
+store: MvccStore,
+txn_id: Int,
+key: String
+) : Result<MvccStore, MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+  let intent = WriteIntent { key: key, val: "", deleted: true }
+  let next_intents = push(txn.write_intents, intent)
+  let updated_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: txn.commit_ts,
+    status: txn.status,
+    read_keys: txn.read_keys,
+    write_intents: next_intents,
+  }
+  let next_txns = list_set(store.txns, idx, updated_txn)
+  return Result::Ok(MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  })
+}
+
+/// Transition an active transaction to `Prepared` for 2PC coordination.
+pub fn mvcc_prepare_2pc(store: MvccStore, txn_id: Int) : Result<MvccStore, MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+  let updated_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: txn.commit_ts,
+    status: TxnStatus::Prepared,
+    read_keys: txn.read_keys,
+    write_intents: txn.write_intents,
+  }
+  let next_txns = list_set(store.txns, idx, updated_txn)
+  return Result::Ok(MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  })
+}
+
+/// Commit a transaction with First-Committer-Wins + SSI read-set validation.
+pub fn mvcc_commit(store: MvccStore, txn_id: Int) : Result<(MvccStore, Int), MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+
+  let v_len = store.versions.len()
+  // 1. Write-write conflict check (First-Committer-Wins).
+  let w_len = txn.write_intents.len()
+  for i in 0..w_len {
+    let k = txn.write_intents[i].key
+    for j in 0..v_len {
+      let ver = store.versions[j]
+      if ver.key == k {
+        if ver.write_ts > txn.start_ts {
+          return Result::Err(MvccError::WriteWriteConflict)
+        }
+      }
+    }
+  }
+
+  // 2. SSI rw-antidependency check: if any concurrent committed txn overwrote
+  // a key in our read_set AND we have writes (or concurrent rw-cycle risk),
+  // reject with SsiSerializationFailure.
+  let r_len = txn.read_keys.len()
+  for i in 0..r_len {
+    let rk = txn.read_keys[i]
+    for j in 0..v_len {
+      let ver = store.versions[j]
+      if ver.key == rk {
+        if ver.write_ts > txn.start_ts {
+          if w_len > 0 {
+            return Result::Err(MvccError::SsiSerializationFailure)
+          }
+        }
+      }
+    }
+  }
+
+  let commit_ts = store.next_ts
+  let next_versions = store.versions
+  let next_wal = store.wal
+  let wal_seq = store.wal.len() + 1
+
+  for i in 0..w_len {
+    let intent = txn.write_intents[i]
+    let ve = VersionedEntry {
+      key: intent.key,
+      val: intent.val,
+      write_ts: commit_ts,
+      deleted: intent.deleted,
+      txn_id: txn.txn_id,
+    }
+    let next_versions = push(next_versions, ve)
+    let op_str = if intent.deleted { "DEL" } else { "PUT" }
+    let wr = WalRecord {
+      seq: wal_seq,
+      txn_id: txn.txn_id,
+      op_kind: op_str,
+      key: intent.key,
+      val: intent.val,
+      ts: commit_ts,
+    }
+    let next_wal = push(next_wal, wr)
+    let wal_seq = wal_seq + 1
+  }
+
+  let committed_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: commit_ts,
+    status: TxnStatus::Committed,
+    read_keys: txn.read_keys,
+    write_intents: txn.write_intents,
+  }
+  let next_txns = list_set(store.txns, idx, committed_txn)
+  let next_store = MvccStore {
+    versions: next_versions,
+    txns: next_txns,
+    wal: next_wal,
+    next_ts: commit_ts + 1,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  }
+  return Result::Ok((next_store, commit_ts))
+}
+
+/// Abort an active or prepared transaction, discarding its write intents.
+pub fn mvcc_abort(store: MvccStore, txn_id: Int) : Result<MvccStore, MvccError> {
+  let idx = find_txn_idx(store.txns, txn_id)
+  if idx < 0 {
+    return Result::Err(MvccError::TxnNotFound)
+  }
+  let txn = store.txns[idx]
+  if !is_txn_active_or_prepared(txn.status) {
+    return Result::Err(MvccError::TxnNotActive)
+  }
+  let aborted_txn = TxnRecord {
+    txn_id: txn.txn_id,
+    start_ts: txn.start_ts,
+    commit_ts: 0,
+    status: TxnStatus::Aborted,
+    read_keys: txn.read_keys,
+    write_intents: [],
+  }
+  let next_txns = list_set(store.txns, idx, aborted_txn)
+  return Result::Ok(MvccStore {
+    versions: store.versions,
+    txns: next_txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: store.gc_watermark,
+    compact_runs: store.compact_runs,
+  })
+}
+
+/// Compact obsolete versions older than `safe_ts` while keeping the newest version <= `safe_ts` per key.
+pub fn mvcc_compact(store: MvccStore, safe_ts: Int) : Result<MvccStore, MvccError> {
+  if safe_ts < store.gc_watermark {
+    return Result::Err(MvccError::InvalidWatermark)
+  }
+  let kept : List<VersionedEntry> = []
+  let v_len = store.versions.len()
+  for i in 0..v_len {
+    let v = store.versions[i]
+    if v.write_ts > safe_ts {
+      let kept = push(kept, v)
+    } else {
+      // Keep if no newer version for the same key exists <= safe_ts.
+      let superseded = false
+      for j in 0..v_len {
+        let other = store.versions[j]
+        if other.key == v.key {
+          if other.write_ts <= safe_ts {
+            if other.write_ts > v.write_ts {
+              let superseded = true
+            }
+          }
+        }
+      }
+      if !superseded {
+        if !v.deleted {
+          let kept = push(kept, v)
+        }
+      }
+    }
+  }
+  return Result::Ok(MvccStore {
+    versions: kept,
+    txns: store.txns,
+    wal: store.wal,
+    next_ts: store.next_ts,
+    next_txn_id: store.next_txn_id,
+    gc_watermark: safe_ts,
+    compact_runs: store.compact_runs + 1,
+  })
+}
+
+/// Verify structural invariants of the MVCC store.
+pub fn mvcc_invariants_hold(store: MvccStore) : Bool {
+  if store.next_ts < 1 || store.next_txn_id < 1 || store.gc_watermark < 0 {
+    return false
+  }
+  let n = store.wal.len()
+  for i in 1..n {
+    if store.wal[i].seq <= store.wal[i - 1].seq {
+      return false
+    }
+  }
+  return true
+}

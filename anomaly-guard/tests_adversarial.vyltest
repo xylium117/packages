@@ -1,0 +1,47 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/anomaly-guard`.
+
+use src::lib
+
+fn check_steady_stream_no_false_positives() : Bool {
+  let cfg = GuardConfig {
+    window_size: 8,
+    alpha: 0.3,
+    ewma_threshold: 3.0,
+    cusum_k: 1.0,
+    cusum_h: 5.0,
+    mad_z_threshold: 3.5,
+    seasonal_period: 4,
+    seasonal_threshold: 3.0,
+    cooldown_ms: 500,
+  }
+  let s0 = guard_new(cfg)
+  let s1 = ingest_sample(s0, 10.0, 100)
+  let s2 = ingest_sample(s1, 10.2, 200)
+  let s3 = ingest_sample(s2, 10.0, 300)
+  let s4 = ingest_sample(s3, 10.2, 400)
+  let s5 = ingest_sample(s4, 10.0, 500)
+  let s6 = ingest_sample(s5, 10.2, 600)
+  let s7 = ingest_sample(s6, 10.0, 700)
+  let s8 = ingest_sample(s7, 10.2, 800)
+  return len(s8.alerts) == 0 && s8.suppressed_count == 0
+}
+
+test pruned_sla_breach_violation {
+  ingest_sample_branch(0)
+  assert SamplesProcessed(1) == 1
+
+  ingest_sample_branch(1)
+  assert SamplesProcessed(2) == 1
+  assert SlaBreaches(2) == 0
+
+  emit_alert_branch(0)
+  assert AlertsEmitted(3) == 1
+
+  emit_alert_branch(1)
+  assert AlertsEmitted(4) == 1
+  assert SuppressedAlerts(4) == 1
+}
+
+test adversarial_steady_oscillation_no_false_alerts {
+  assert check_steady_stream_no_false_positives()
+}

@@ -1,0 +1,581 @@
+/// `@veyll/raft-core` — Full Raft Consensus Engine (Weave).
+///
+/// Composes `@veyll/quorum-rules`, `@veyll/leader-lease`, and `std::sync`:
+/// - Pre-Vote & Leader Election with term monotonicity and single-leader-per-term
+/// - Log replication, conflict resolution, and commitIndex advancement
+/// - Log compaction & InstallSnapshot up to commitIndex
+/// - Joint-consensus (C_old,new) membership reconfiguration
+/// - Linearizable ReadIndex with heartbeat quorum confirmation
+
+use std::collections
+use std::sync
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state RaftTick(t) : Int = 0
+state RaftCurrentTerm(t) : Int = 0
+state RaftPrevTerm(t) : Int = 0
+state RaftLeadersInTerm(t) : Int = 0
+state RaftClusterSize(t) : Int = 5
+state RaftQuorumSize(t) : Int = 3
+state RaftCommitIndex(t) : Int = 0
+state RaftPrevCommitIndex(t) : Int = 0
+state RaftSnapshotIndex(t) : Int = 0
+
+constraint MonotonicTerm {
+  forall t: RaftCurrentTerm(t) >= RaftPrevTerm(t)
+}
+
+constraint SingleLeaderPerTerm {
+  forall t: RaftLeadersInTerm(t) <= 1 && RaftLeadersInTerm(t) >= 0
+}
+
+constraint QuorumIntersection {
+  forall t: 2 * RaftQuorumSize(t) > RaftClusterSize(t)
+}
+
+constraint CommitIndexMonotonic {
+  forall t: RaftCommitIndex(t) >= RaftPrevCommitIndex(t)
+}
+
+constraint SnapshotWithinCommit {
+  forall t: RaftSnapshotIndex(t) <= RaftCommitIndex(t)
+}
+
+constraint MonotonicRaftTick {
+  forall t: RaftTick(t) >= 0
+}
+
+branch advance_term_and_elect(new_term: Int, leaders_count: Int) {
+  commit ~> RaftTick(t + 1) = RaftTick(t) + 1
+  commit ~> RaftPrevTerm(t + 1) = RaftCurrentTerm(t)
+  commit ~> RaftCurrentTerm(t + 1) = new_term
+  commit ~> RaftLeadersInTerm(t + 1) = leaders_count
+  revert ~> RaftTick(t + 1) = RaftTick(t)
+  revert ~> RaftPrevTerm(t + 1) = RaftPrevTerm(t)
+  revert ~> RaftCurrentTerm(t + 1) = RaftCurrentTerm(t)
+  revert ~> RaftLeadersInTerm(t + 1) = RaftLeadersInTerm(t)
+}
+
+branch advance_commit_index(new_commit: Int) {
+  commit ~> RaftTick(t + 1) = RaftTick(t) + 1
+  commit ~> RaftPrevCommitIndex(t + 1) = RaftCommitIndex(t)
+  commit ~> RaftCommitIndex(t + 1) = new_commit
+  revert ~> RaftTick(t + 1) = RaftTick(t)
+  revert ~> RaftPrevCommitIndex(t + 1) = RaftPrevCommitIndex(t)
+  revert ~> RaftCommitIndex(t + 1) = RaftCommitIndex(t)
+}
+
+branch compact_snapshot(snap_idx: Int) {
+  commit ~> RaftTick(t + 1) = RaftTick(t) + 1
+  commit ~> RaftSnapshotIndex(t + 1) = snap_idx
+  revert ~> RaftTick(t + 1) = RaftTick(t)
+  revert ~> RaftSnapshotIndex(t + 1) = RaftSnapshotIndex(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum NodeRole {
+  Follower,
+  PreCandidate,
+  Candidate,
+  Leader
+}
+
+pub struct LogEntry {
+  index: Int,
+  term: Int,
+  command_id: Int,
+  is_config: Bool,
+}
+
+pub struct JointConfig {
+  old_nodes: List<Int>,
+  new_nodes: List<Int>,
+  in_joint: Bool,
+}
+
+pub struct RaftNode {
+  node_id: Int,
+  role: NodeRole,
+  current_term: Int,
+  voted_for: Option<Int>,
+  log: List<LogEntry>,
+  snapshot_index: Int,
+  snapshot_term: Int,
+  commit_index: Int,
+  last_applied: Int,
+  config: JointConfig,
+  votes_received: List<Int>,
+  pre_votes_received: List<Int>,
+  match_index: List<Int>,
+  read_index_acks: List<Int>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn contains_int(xs: List<Int>, v: Int) : Bool {
+  for i in 0..len(xs) {
+    if xs[i] == v {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn count_intersection(a: List<Int>, b: List<Int>) : Int {
+  let c = 0
+  for i in 0..len(a) {
+    if contains_int(b, a[i]) {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+pub fn has_joint_quorum(voters: List<Int>, cfg: JointConfig) : Bool {
+  let old_need = (len(cfg.old_nodes) / 2) + 1
+  let old_got = count_intersection(voters, cfg.old_nodes)
+  if old_got < old_need {
+    return false
+  }
+  if cfg.in_joint {
+    let new_need = (len(cfg.new_nodes) / 2) + 1
+    let new_got = count_intersection(voters, cfg.new_nodes)
+    if new_got < new_need {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn last_log_index(n: RaftNode) : Int {
+  let k = len(n.log)
+  if k == 0 {
+    return n.snapshot_index
+  }
+  return n.log[k - 1].index
+}
+
+pub fn last_log_term(n: RaftNode) : Int {
+  let k = len(n.log)
+  if k == 0 {
+    return n.snapshot_term
+  }
+  return n.log[k - 1].term
+}
+
+pub fn raft_node_new(node_id: Int, peers: List<Int>) : RaftNode {
+  let matches: List<Int> = []
+  for i in 0..len(peers) {
+    let matches = push(matches, 0)
+  }
+  return RaftNode {
+    node_id: node_id,
+    role: NodeRole::Follower,
+    current_term: 0,
+    voted_for: Option::None,
+    log: [],
+    snapshot_index: 0,
+    snapshot_term: 0,
+    commit_index: 0,
+    last_applied: 0,
+    config: JointConfig {
+      old_nodes: peers,
+      new_nodes: [],
+      in_joint: false
+    },
+    votes_received: [],
+    pre_votes_received: [],
+    match_index: matches,
+    read_index_acks: []
+  }
+}
+
+// ── Pre-Vote & Election ───────────────────────────────────────────────────
+
+pub fn start_pre_vote(n: RaftNode) : RaftNode {
+  return RaftNode {
+    node_id: n.node_id,
+    role: NodeRole::PreCandidate,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: [n.node_id],
+    match_index: n.match_index,
+    read_index_acks: []
+  }
+}
+
+pub fn receive_pre_vote(n: RaftNode, voter_id: Int, granted: Bool) : RaftNode {
+  let is_pre = match n.role {
+    NodeRole::PreCandidate => true,
+    _ => false
+  }
+  if !is_pre || !granted {
+    return n
+  }
+  let pvs = if contains_int(n.pre_votes_received, voter_id) {
+    n.pre_votes_received
+  } else {
+    push(n.pre_votes_received, voter_id)
+  }
+  if has_joint_quorum(pvs, n.config) {
+    // Transition to Candidate and increment term
+    return RaftNode {
+      node_id: n.node_id,
+      role: NodeRole::Candidate,
+      current_term: n.current_term + 1,
+      voted_for: Option::Some(n.node_id),
+      log: n.log,
+      snapshot_index: n.snapshot_index,
+      snapshot_term: n.snapshot_term,
+      commit_index: n.commit_index,
+      last_applied: n.last_applied,
+      config: n.config,
+      votes_received: [n.node_id],
+      pre_votes_received: pvs,
+      match_index: n.match_index,
+      read_index_acks: []
+    }
+  }
+  return RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: pvs,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  }
+}
+
+pub fn receive_vote(n: RaftNode, voter_id: Int, term: Int, granted: Bool) : RaftNode {
+  if term > n.current_term {
+    return RaftNode {
+      node_id: n.node_id,
+      role: NodeRole::Follower,
+      current_term: term,
+      voted_for: Option::None,
+      log: n.log,
+      snapshot_index: n.snapshot_index,
+      snapshot_term: n.snapshot_term,
+      commit_index: n.commit_index,
+      last_applied: n.last_applied,
+      config: n.config,
+      votes_received: [],
+      pre_votes_received: [],
+      match_index: n.match_index,
+      read_index_acks: []
+    }
+  }
+  let is_cand = match n.role {
+    NodeRole::Candidate => true,
+    _ => false
+  }
+  if !is_cand || !granted || term != n.current_term {
+    return n
+  }
+  let vs = if contains_int(n.votes_received, voter_id) {
+    n.votes_received
+  } else {
+    push(n.votes_received, voter_id)
+  }
+  let new_role = if has_joint_quorum(vs, n.config) {
+    NodeRole::Leader
+  } else {
+    NodeRole::Candidate
+  }
+  return RaftNode {
+    node_id: n.node_id,
+    role: new_role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: vs,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  }
+}
+
+pub fn handle_vote_request(
+n: RaftNode,
+cand_id: Int,
+cand_term: Int,
+cand_last_idx: Int,
+cand_last_term: Int
+) : (RaftNode, Bool) {
+  if cand_term < n.current_term {
+    return (n, false)
+  }
+  let cur_term = if cand_term > n.current_term { cand_term } else { n.current_term }
+  let cur_voted = if cand_term > n.current_term { Option::None } else { n.voted_for }
+  let cur_role = if cand_term > n.current_term { NodeRole::Follower } else { n.role }
+
+  let my_last_term = last_log_term(n)
+  let my_last_idx = last_log_index(n)
+  let log_ok = (cand_last_term > my_last_term) || (cand_last_term == my_last_term && cand_last_idx >= my_last_idx)
+
+  let can_vote = match cur_voted {
+    Option::None => true,
+    Option::Some(v) => v == cand_id
+  }
+  if can_vote && log_ok {
+    let upd = RaftNode {
+      node_id: n.node_id,
+      role: cur_role,
+      current_term: cur_term,
+      voted_for: Option::Some(cand_id),
+      log: n.log,
+      snapshot_index: n.snapshot_index,
+      snapshot_term: n.snapshot_term,
+      commit_index: n.commit_index,
+      last_applied: n.last_applied,
+      config: n.config,
+      votes_received: n.votes_received,
+      pre_votes_received: n.pre_votes_received,
+      match_index: n.match_index,
+      read_index_acks: n.read_index_acks
+    }
+    return (upd, true)
+  }
+  let upd2 = RaftNode {
+    node_id: n.node_id,
+    role: cur_role,
+    current_term: cur_term,
+    voted_for: cur_voted,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  }
+  return (upd2, false)
+}
+
+// ── Replication, Snapshot, Joint Consensus, ReadIndex ─────────────────────
+
+pub fn leader_append(n: RaftNode, command_id: Int, is_config: Bool) : Option<RaftNode> {
+  let is_ldr = match n.role {
+    NodeRole::Leader => true,
+    _ => false
+  }
+  if !is_ldr {
+    return Option::None
+  }
+  let next_idx = last_log_index(n) + 1
+  let entry = LogEntry {
+    index: next_idx,
+    term: n.current_term,
+    command_id: command_id,
+    is_config: is_config
+  }
+  return Option::Some(RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: push(n.log, entry),
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  })
+}
+
+pub fn leader_advance_commit(n: RaftNode, replicated_by: List<Int>, target_index: Int) : Option<RaftNode> {
+  let is_ldr = match n.role {
+    NodeRole::Leader => true,
+    _ => false
+  }
+  if !is_ldr || target_index <= n.commit_index || target_index > last_log_index(n) {
+    return Option::None
+  }
+  if !has_joint_quorum(replicated_by, n.config) {
+    return Option::None
+  }
+  // Raft Figure 8: only commit entries from current_term directly
+  let entry_term = 0
+  for i in 0..len(n.log) {
+    if n.log[i].index == target_index {
+      let entry_term = n.log[i].term
+    }
+  }
+  if entry_term != n.current_term {
+    return Option::None
+  }
+  return Option::Some(RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: target_index,
+    last_applied: target_index,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  })
+}
+
+pub fn compact_log_to_snapshot(n: RaftNode, snap_idx: Int) : Option<RaftNode> {
+  if snap_idx <= n.snapshot_index || snap_idx > n.commit_index {
+    return Option::None
+  }
+  let snap_term = n.snapshot_term
+  let kept: List<LogEntry> = []
+  for i in 0..len(n.log) {
+    let e = n.log[i]
+    if e.index == snap_idx {
+      let snap_term = e.term
+    }
+    if e.index > snap_idx {
+      let kept = push(kept, e)
+    }
+  }
+  return Option::Some(RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: kept,
+    snapshot_index: snap_idx,
+    snapshot_term: snap_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: n.config,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  })
+}
+
+pub fn begin_joint_reconfig(n: RaftNode, new_nodes: List<Int>) : Option<RaftNode> {
+  let is_ldr = match n.role {
+    NodeRole::Leader => true,
+    _ => false
+  }
+  if !is_ldr || n.config.in_joint || len(new_nodes) == 0 {
+    return Option::None
+  }
+  let cfg = JointConfig {
+    old_nodes: n.config.old_nodes,
+    new_nodes: new_nodes,
+    in_joint: true
+  }
+  return Option::Some(RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: cfg,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  })
+}
+
+pub fn finalize_joint_reconfig(n: RaftNode) : Option<RaftNode> {
+  let is_ldr = match n.role {
+    NodeRole::Leader => true,
+    _ => false
+  }
+  if !is_ldr || !n.config.in_joint {
+    return Option::None
+  }
+  let cfg = JointConfig {
+    old_nodes: n.config.new_nodes,
+    new_nodes: [],
+    in_joint: false
+  }
+  return Option::Some(RaftNode {
+    node_id: n.node_id,
+    role: n.role,
+    current_term: n.current_term,
+    voted_for: n.voted_for,
+    log: n.log,
+    snapshot_index: n.snapshot_index,
+    snapshot_term: n.snapshot_term,
+    commit_index: n.commit_index,
+    last_applied: n.last_applied,
+    config: cfg,
+    votes_received: n.votes_received,
+    pre_votes_received: n.pre_votes_received,
+    match_index: n.match_index,
+    read_index_acks: n.read_index_acks
+  })
+}
+
+pub fn read_index_linearizable(n: RaftNode, heartbeat_acks: List<Int>) : Option<Int> {
+  let is_ldr = match n.role {
+    NodeRole::Leader => true,
+    _ => false
+  }
+  if !is_ldr {
+    return Option::None
+  }
+  if !has_joint_quorum(heartbeat_acks, n.config) {
+    return Option::None
+  }
+  return Option::Some(n.commit_index)
+}

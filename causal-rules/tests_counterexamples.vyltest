@@ -1,0 +1,65 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/causal-rules`.
+
+use std::time
+use src::lib
+
+branch adversarial_future_read() {
+  commit ~> ObservedClock(t + 1) = 10
+  commit ~> CausalFrontier(t + 1) = 5
+  revert ~> ObservedClock(t + 1) = ObservedClock(t)
+  revert ~> CausalFrontier(t + 1) = CausalFrontier(t)
+}
+
+branch adversarial_stale_read_after_write() {
+  commit ~> SessionLastWriteClock(t + 1) = 5
+  commit ~> SessionReadClock(t + 1) = 2
+  revert ~> SessionLastWriteClock(t + 1) = SessionLastWriteClock(t)
+  revert ~> SessionReadClock(t + 1) = SessionReadClock(t)
+}
+
+branch adversarial_causal_cycle() {
+  commit ~> CauseClock(t + 1) = 4
+  commit ~> EffectClock(t + 1) = 4
+  revert ~> CauseClock(t + 1) = CauseClock(t)
+  revert ~> EffectClock(t + 1) = EffectClock(t)
+}
+
+test pruned_adversarial_causal_branches {
+  adversarial_future_read()
+  assert ObservedClock(1) == 1
+  adversarial_stale_read_after_write()
+  assert SessionReadClock(2) == 1
+  adversarial_causal_cycle()
+  assert CauseClock(3) == 1
+}
+
+test counterexamples_session_and_happens_before_violations {
+  let vc_w1 = vclock_tick(vclock_tick(vclock_new(), "n1"), "n1")
+  let vc_stale = vclock_tick(vclock_new(), "n1")
+  let s = SessionState {
+    session_id: "sess-bad",
+    last_write_vc: vc_w1,
+    last_read_vc: vc_w1,
+    has_written: true,
+    has_read: true,
+  }
+
+  // Violates Read-Your-Writes and Monotonic Reads
+  assert !read_your_writes_valid(s, vc_stale)
+  assert !monotonic_reads_valid(s, vc_stale)
+
+  // Violates Monotonic Writes and Writes-Follow-Reads
+  assert !monotonic_writes_valid(s, vc_stale)
+  assert !writes_follow_reads_valid(s, vc_stale)
+
+  // Violates No-Future-Read
+  let future_vc = vclock_tick(vc_w1, "n2")
+  assert !no_future_read_valid(CausalReadOp { read_vc: future_vc, frontier_vc: vc_w1 })
+
+  // Concurrent events are not happens-before
+  let a = vclock_tick(vclock_new(), "n1")
+  let b = vclock_tick(vclock_new(), "n2")
+  let ea = CausalEvent { event_id: 1, node_id: "n1", lamport: lamport_tick(lamport_new()), vclock: a }
+  let eb = CausalEvent { event_id: 2, node_id: "n2", lamport: lamport_tick(lamport_tick(lamport_new())), vclock: b }
+  assert !happens_before_valid(ea, eb)
+}

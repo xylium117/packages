@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x97dc05127d6076ff913b87a6c652e203ffc47346de45e77beece80a38edea922",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "MatchCardinality",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xc3897cfa71b6f5f47287f298c3dc9e7435d7de464ff1386c9e50492737faae48",
+  "proof": {
+    "key": "MatchCardinality",
+    "siblings": [
+      [
+        false,
+        2,
+        [
+          128,
+          228,
+          106,
+          211,
+          160,
+          18,
+          28,
+          133,
+          149,
+          201,
+          130,
+          55,
+          67,
+          126,
+          3,
+          26,
+          148,
+          119,
+          174,
+          53,
+          244,
+          225,
+          83,
+          144,
+          149,
+          34,
+          5,
+          191,
+          59,
+          251,
+          32,
+          59
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xd0e719460b11de4909b70e70b329973dd1f67776375ff7fb323bc01b7cfca6f7"
+}

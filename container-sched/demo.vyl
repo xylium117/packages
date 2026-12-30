@@ -1,0 +1,37 @@
+/// End-to-end demonstration of `@veyll/container-sched`.
+
+use src::lib
+
+fn run_scheduler_demo() : Bool {
+  let nodes = [
+  ClusterNode {
+    node_id: "node-a", zone: "us-east-1a", cpu_cap_mc: 4000, mem_cap_mb: 8192,
+    cpu_used_mc: 0, mem_used_mb: 0, taints: ["gpu"], labels: ["tier=compute"],
+  },
+  ClusterNode {
+    node_id: "node-b", zone: "us-east-1b", cpu_cap_mc: 2000, mem_cap_mb: 4096,
+    cpu_used_mc: 0, mem_used_mb: 0, taints: [], labels: ["tier=general"],
+  },
+  ]
+  let sched = scheduler_new(nodes)
+  let quota = NamespaceQuota {
+    namespace: "ml-team", max_cpu_mc: 4000, max_mem_mb: 8192, max_pods: 4,
+    used_cpu_mc: 0, used_mem_mb: 0, used_pods: 0,
+  }
+  let sched = set_namespace_quota(sched, quota)
+
+  let pod1 = PodSpec {
+    pod_id: "train-0", namespace: "ml-team", app_label: "trainer",
+    cpu_req_mc: 2000, mem_req_mb: 4096, priority: 100,
+    tolerations: ["gpu"], required_node_label: "tier=compute",
+    anti_affinity_app: "", affinity_zone: "us-east-1a",
+  }
+  let res = schedule_pod(sched, pod1)
+  let sched = res[0]
+  let out = res[1]
+  return out.scheduled && out.assigned_node_id == "node-a" && scheduler_invariants_hold(sched)
+}
+
+test demo_container_sched {
+  assert run_scheduler_demo()
+}

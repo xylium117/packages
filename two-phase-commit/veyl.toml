@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/two-phase-commit"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Reversible 2PC coordinator & participant state machines with SagaLog WAL, presumed-abort/commit variants, and heuristic recovery."
+license = "MIT OR Apache-2.0"
+keywords = ["2pc", "two-phase-commit", "consensus", "wal", "saga", "presumed-abort", "heuristic-recovery"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+ValidCoordPhase = "forall t: CoordPhase(t) >= 0 && CoordPhase(t) <= 5"
+NonNegativeVotes = "forall t: YesVotes(t) >= 0 && NoVotes(t) >= 0"
+AtomicCommitInvariant = "forall t: CoordPhase(t) != 2 || (NoVotes(t) == 0 && YesVotes(t) >= ParticipantTotal(t))"
+NonNegativeWal = "forall t: WalEntries(t) >= 0"

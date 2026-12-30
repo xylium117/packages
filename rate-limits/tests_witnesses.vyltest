@@ -1,0 +1,75 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/rate-limits`.
+
+use std::temporal
+use std::time
+use src::lib
+
+branch witness_token_spend_and_refill(spend: Int, refill: Int) {
+  commit ~> BucketTokens(t + 1) = BucketTokens(t) - spend + refill
+  revert ~> BucketTokens(t + 1) = BucketTokens(t)
+}
+
+branch witness_leaky_enqueue(amt: Int) {
+  commit ~> QueueLevel(t + 1) = QueueLevel(t) + amt
+  revert ~> QueueLevel(t + 1) = QueueLevel(t)
+}
+
+test witness_temporal_rate_limits_verified {
+  witness_token_spend_and_refill(20, 10)
+  assert BucketTokens(1) == 90
+  assert BucketTokens(1) <= BucketCapacity(1)
+
+  witness_leaky_enqueue(25)
+  assert QueueLevel(2) == 25
+  assert QueueLevel(2) <= QueueCapacity(2)
+}
+
+test witness_token_and_leaky_buckets {
+  let tb = TokenBucketState {
+    tokens: 10,
+    capacity: 20,
+    refill_per_tick: 2,
+    last_tick: 100,
+  }
+  assert token_bucket_can_admit(tb, 103, 16)
+  let next = token_bucket_consume(tb, 103, 16)
+  assert next.is_some()
+
+  let lb = LeakyBucketState {
+    level: 10,
+    capacity: 15,
+    drain_per_tick: 3,
+    last_tick: 10,
+  }
+  assert leaky_bucket_admits(lb, 12, 11)
+}
+
+test witness_gcra_sliding_window_and_tenants {
+  let gcra = GcraState {
+    tat: 100,
+    emission_interval: 10,
+    burst_tolerance: 25,
+  }
+  assert gcra_allows(gcra, 75)
+  let tat_next = gcra_next_tat(gcra, 75)
+  assert tat_next.is_some()
+
+  assert sliding_window_log_valid([95, 97, 99, 100], 100, 10, 4)
+
+  let swc = SlidingWindowSample {
+    prev_count: 80,
+    curr_count: 30,
+    window_ticks: 100,
+    elapsed_in_curr: 50,
+    limit: 70,
+  }
+  assert sliding_window_counter_allows(swc)
+
+  let tenants = [
+    TenantAllocation { tenant_id: 1, reserved_floor: 20, burst_borrowed: 15, consumed: 35 },
+    TenantAllocation { tenant_id: 2, reserved_floor: 20, burst_borrowed: 10, consumed: 25 },
+  ]
+  assert multi_tenant_burst_valid(tenants, 30, 20)
+  assert cooldown_elapsed(100, 115, duration_new(15))
+  assert token_trajectory_smooth([100, 90, 95, 85], 10)
+}

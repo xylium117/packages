@@ -1,0 +1,58 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/inbox-dedup`.
+
+use std::hash
+use src::lib
+
+test property_idempotent_duplicate_and_conflict_detection {
+  let d = dedup_new(10, 50)
+
+  let r1 = dedup_check_and_record(d, "m1", 100, "amount=50", 10)
+  let d = r1[0]
+  assert match r1[1] { DedupOutcome::AcceptedNew => true, _ => false }
+
+  // Same msg_id & identical payload -> IdempotentDuplicate
+  let r2 = dedup_check_and_record(d, "m1", 100, "amount=50", 12)
+  let d = r2[0]
+  assert match r2[1] { DedupOutcome::IdempotentDuplicate => true, _ => false }
+  assert d.duplicate_count == 1
+
+  // Same msg_id & altered payload -> ConflictPayloadMismatch
+  let r3 = dedup_check_and_record(d, "m1", 100, "amount=999", 15)
+  let d = r3[0]
+  assert match r3[1] { DedupOutcome::ConflictPayloadMismatch => true, _ => false }
+  assert d.conflict_count == 1
+  assert dedup_invariants_hold(d)
+}
+
+fn ingest_seeded_stream(seed: Int, count: Int) : InboxDedup {
+  let rng = rng_from_seed(seed)
+  let d = dedup_new(16, 20)
+  for i in 0..count {
+    let step = rng_next_range(rng, 1, 4)
+    let rng = step[0]
+    let id = if step[1] == 1 { "a" } else { if step[1] == 2 { "b" } else { "c" } }
+    let res = dedup_check_and_record(d, id, 100 + i, "ok", i * 5)
+    let d = res[0]
+  }
+  return d
+}
+
+test property_ttl_compaction_and_seeded_replay {
+  let d = ingest_seeded_stream(55, 6)
+  assert dedup_len(d) == 3
+  let comp = dedup_compact(d, 35)
+  let d2 = comp[0]
+  assert comp[1] >= 1
+  assert d2.floor_tick == 35
+  assert dedup_invariants_hold(d2)
+}
+
+test witness_reversible_strand_branches {
+  record_unique(4)
+  record_conflict(1)
+  compact_ttl(2, 50)
+  assert DedupEntries(3) == 2
+  assert DedupConflicts(2) == 1
+  assert WindowFloorTick(3) == 50
+  assert CompactedCount(3) == 2
+}

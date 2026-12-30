@@ -1,0 +1,83 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/window-agg-laws`.
+
+use std::temporal
+use std::time
+use src::lib
+
+branch witness_watermark_advance(delta: Int) {
+  commit ~> PrevWatermarkTick(t + 1) = WatermarkTick(t)
+  commit ~> WatermarkTick(t + 1) = WatermarkTick(t) + delta
+  revert ~> PrevWatermarkTick(t + 1) = PrevWatermarkTick(t)
+  revert ~> WatermarkTick(t + 1) = WatermarkTick(t)
+}
+
+branch witness_pane_emission_and_side_output(main_cnt: Int, side_cnt: Int) {
+  commit ~> MainOutputCount(t + 1) = main_cnt
+  commit ~> SideOutputCount(t + 1) = side_cnt
+  commit ~> TotalIngestedCount(t + 1) = main_cnt + side_cnt
+  revert ~> MainOutputCount(t + 1) = MainOutputCount(t)
+  revert ~> SideOutputCount(t + 1) = SideOutputCount(t)
+  revert ~> TotalIngestedCount(t + 1) = TotalIngestedCount(t)
+}
+
+test witness_temporal_windows_verified {
+  witness_watermark_advance(5)
+  assert WatermarkTick(1) == 15
+  assert WatermarkTick(1) >= PrevWatermarkTick(1)
+
+  witness_pane_emission_and_side_output(92, 8)
+  assert MainOutputCount(2) + SideOutputCount(2) == TotalIngestedCount(2)
+}
+
+test witness_window_specs_and_axioms {
+  let tumb = WindowSpec {
+    kind: WindowKind::Tumbling,
+    size_ticks: 10,
+    slide_ticks: 10,
+    gap_ticks: 0,
+    allowed_lateness: 5,
+  }
+  assert window_spec_valid(tumb)
+
+  let hop = WindowSpec {
+    kind: WindowKind::Hopping,
+    size_ticks: 10,
+    slide_ticks: 5,
+    gap_ticks: 0,
+    allowed_lateness: 2,
+  }
+  assert window_spec_valid(hop)
+
+  let tumb_ranges = [time_range_new(0, 10), time_range_new(10, 20), time_range_new(20, 30)]
+  assert tumbling_windows_disjoint(tumb_ranges, 10)
+  assert pane_ranges_cover_event(tumb_ranges, 15) == 1
+
+  let hop_ranges = [time_range_new(0, 10), time_range_new(5, 15), time_range_new(10, 20)]
+  assert hopping_windows_valid(hop_ranges, 10, 5)
+  assert pane_ranges_cover_event(hop_ranges, 7) == 2
+
+  let sessions = [time_range_new(0, 8), time_range_new(15, 22)]
+  assert session_windows_valid(sessions, 5)
+}
+
+test witness_watermarks_lateness_and_completeness {
+  assert watermark_trace_monotonic([0, 5, 5, 12, 20])
+
+  let on_time = StreamEvent { event_time: 8, arrival_watermark: 9, pane_closed: false }
+  let disp = classify_event_lateness(on_time, 10, 5)
+  let is_on_time = match disp {
+    LatenessDisposition::OnTime => true,
+    LatenessDisposition::AllowedLateUpdate => false,
+    LatenessDisposition::SideOutput => false,
+    LatenessDisposition::Dropped => false,
+  }
+  assert is_on_time
+
+  let acct = PaneAccounting {
+    expected_on_time: 100,
+    emitted_main: 90,
+    routed_side_output: 7,
+    dropped_beyond_lateness: 3,
+  }
+  assert pane_completeness_conserved(acct)
+}

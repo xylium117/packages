@@ -1,0 +1,31 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/sql-planner`.
+
+use src::lib
+
+test pruned_planner_cost_and_cardinality_violations {
+  // Exceeding MaxPlanCostUnits (5000000) violates EstimatedCostBounded -> pruned
+  record_query_plan(4, 9000000, 0, 100, 1)
+  assert PlannedOperators(1) == 0
+
+  // Inverted cardinality bounds (min > max) violate CardinalityBoundsValid -> pruned
+  record_query_plan(4, 1000, 500, 100, 1)
+  assert PlannedOperators(2) == 0
+
+  // Negative operator count violates PlannedOperatorsNonNeg -> pruned
+  record_query_plan(-1, 1000, 0, 100, 1)
+  assert PlannedOperators(3) == 0
+
+  // Negative pushed predicates violates PushdownAppliedNonNeg -> pruned
+  record_query_plan(3, 1000, 0, 100, -2)
+  assert PlannedOperators(4) == 0
+}
+
+test adversarial_empty_and_zero_row_catalogs {
+  // Empty table list returns Option::None
+  assert optimize_query([], [], [], [], "").is_none()
+
+  // Zero-row table yields zero cardinality bounds
+  let empty_tbl = TableStat { name: "empty", row_count: 0, avg_row_bytes: 32, has_index: false, indexed_col: "", ndv_default: 1, is_sorted: false }
+  let card = estimate_scan_cardinality(empty_tbl, [])
+  assert card.min_rows == 0 && card.est_rows == 0 && card.max_rows == 0
+}

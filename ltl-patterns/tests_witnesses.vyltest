@@ -1,0 +1,72 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/ltl-patterns`.
+
+use std::temporal
+use src::lib
+
+branch witness_safe_progress(step: Int) {
+  commit ~> SafetyHolds(t + 1) = 1
+  commit ~> PendingTicks(t + 1) = 0
+  commit ~> ProgressCounter(t + 1) = ProgressCounter(t) + step
+  revert ~> SafetyHolds(t + 1) = SafetyHolds(t)
+  revert ~> PendingTicks(t + 1) = PendingTicks(t)
+  revert ~> ProgressCounter(t + 1) = ProgressCounter(t)
+}
+
+branch witness_bounded_pending(age: Int) {
+  commit ~> PendingTicks(t + 1) = age
+  revert ~> PendingTicks(t + 1) = 0
+}
+
+test witness_temporal_branches_verified {
+  witness_safe_progress(3)
+  assert SafetyHolds(1) == 1
+  assert ProgressCounter(1) == 3
+
+  witness_bounded_pending(4)
+  assert PendingTicks(2) <= MaxResponseTicks(2)
+}
+
+test witness_ltl_and_mtl_operators {
+  let all_true = [true, true, true, true]
+  assert ltl_always(all_true)
+  assert ltl_eventually([false, false, true, false])
+  assert ltl_until([true, true, false], [false, false, true])
+  assert ltl_weak_until([true, true, true], [false, false, false])
+  assert ltl_release([false, true, false], [true, true, false])
+  assert mtl_bounded_eventually([false, false, true, false], 0, 2)
+  assert mtl_bounded_until([true, true, false], [false, false, true], 0, 2)
+  assert ltl_leads_to_bounded([true, false, true, false], [false, true, false, true], 1)
+}
+
+test witness_dwyer_ctl_and_lasso {
+  assert dwyer_absence_global([false, false, false])
+  assert dwyer_absence_between([true, false, false, true], [false, true, false, false], [false, false, false, true])
+  assert dwyer_universality_after([false, true, true, true], [false, true, false, false])
+  assert dwyer_precedence_global([false, true, false, false], [false, true, true, false])
+  assert dwyer_bounded_existence_global([true, false, true, false], 2)
+
+  let branches = [[true, true], [false, true]]
+  assert !ctl_ag_holds(branches)
+  assert ctl_ef_reachable(branches)
+  assert ctl_af_inevitable(branches)
+  assert ctl_ag_holds([[true, true], [true, true]])
+
+  let safety_ce = CounterexampleWitness {
+    prefix_len: 3,
+    lasso_start: 0,
+    lasso_len: 0,
+    violates_safety: true,
+    violates_liveness: false,
+  }
+  assert counterexample_is_minimal_lasso(safety_ce)
+
+  let liveness_ce = CounterexampleWitness {
+    prefix_len: 4,
+    lasso_start: 2,
+    lasso_len: 3,
+    violates_safety: false,
+    violates_liveness: true,
+  }
+  assert counterexample_is_minimal_lasso(liveness_ce)
+  assert trajectory_progress_valid([0, 1, 2, 2, 2], 1, 3)
+}

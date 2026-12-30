@@ -1,0 +1,97 @@
+use src::lib
+
+fn build_spd_tridiag(n: Int) : CsrMatrix {
+  let triplets : List<Triplet> = []
+  for i in 0..n {
+    let triplets = list_push(triplets, Triplet { row: i, col: i, val: 4.0 })
+    if i + 1 < n {
+      let triplets = list_push(triplets, Triplet { row: i, col: i + 1, val: -1.0 })
+      let triplets = list_push(triplets, Triplet { row: i + 1, col: i, val: -1.0 })
+    }
+  }
+  return csr_from_triplets(n, n, triplets)
+}
+
+fn build_nonsym_matrix(n: Int) : CsrMatrix {
+  let triplets : List<Triplet> = []
+  for i in 0..n {
+    let triplets = list_push(triplets, Triplet { row: i, col: i, val: 5.0 })
+    if i + 1 < n {
+      let triplets = list_push(triplets, Triplet { row: i, col: i + 1, val: -2.0 })
+      let triplets = list_push(triplets, Triplet { row: i + 1, col: i, val: -0.5 })
+    }
+  }
+  return csr_from_triplets(n, n, triplets)
+}
+
+fn max_abs_diff(a: List<Float>, b: List<Float>) : Float {
+  let m = 0.0
+  for i in 0..a.len() {
+    let d = abs(a[i] - b[i])
+    if d > m {
+      let m = d
+    }
+  }
+  return m
+}
+
+test property_csr_csc_roundtrip_and_duplicates {
+  let triplets = [
+    Triplet { row: 0, col: 1, val: 2.0 },
+    Triplet { row: 0, col: 1, val: 3.0 },
+    Triplet { row: 1, col: 0, val: -1.0 },
+    Triplet { row: 2, col: 2, val: 4.5 },
+  ]
+  let csr = csr_from_triplets(3, 3, triplets)
+  let csc = csr_to_csc(csr)
+  let csr2 = csc_to_csr(csc)
+
+  let x = [1.0, 2.0, -1.0]
+  let y1 = csr_spmv(csr, x)
+  let y2 = csr_spmv(csr2, x)
+  assert max_abs_diff(y1, y2) < 0.000000000001
+  assert abs(y1[0] - 10.0) < 0.000000000001
+  assert abs(y1[1] + 1.0) < 0.000000000001
+  assert abs(y1[2] + 4.5) < 0.000000000001
+}
+
+test property_cg_and_pcg_spd_convergence {
+  let n = 6
+  let a = build_spd_tridiag(n)
+  let x_true = [1.0, -2.0, 3.0, -1.5, 0.5, 2.5]
+  let b = csr_spmv(a, x_true)
+  let x0 = zeros_vec(n)
+
+  let rep_cg = solve_cg(a, b, x0, 0.0000000001, 100)
+  assert rep_cg.converged
+  assert max_abs_diff(rep_cg.x, x_true) < 0.00000001
+
+  let ilu = ilu0_factorize(a)
+  let rep_pcg = solve_pcg(a, ilu, b, x0, 0.0000000001, 100)
+  assert rep_pcg.converged
+  assert max_abs_diff(rep_pcg.x, x_true) < 0.00000001
+  assert rep_pcg.iterations <= rep_cg.iterations
+}
+
+test property_bicgstab_and_gmres_nonsymmetric {
+  let n = 5
+  let a = build_nonsym_matrix(n)
+  let x_true = [1.0, 2.0, -1.0, 0.5, 3.0]
+  let b = csr_spmv(a, x_true)
+  let x0 = zeros_vec(n)
+
+  let rep_bi = solve_bicgstab(a, b, x0, 0.0000000001, 100)
+  assert rep_bi.converged
+  assert max_abs_diff(rep_bi.x, x_true) < 0.00000001
+
+  let rep_gm = solve_gmres(a, b, x0, 4, 0.0000000001, 100)
+  assert rep_gm.converged
+  assert max_abs_diff(rep_gm.x, x_true) < 0.00000001
+}
+
+test witness_reversible_solver_branch {
+  record_solver_step(12, 6, 1)
+  assert SolverIters(1) == 12
+  assert ActiveRows(1) == 6
+  assert LastConverged(1) == 1
+}

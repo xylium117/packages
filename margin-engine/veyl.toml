@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/margin-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Cross-asset portfolio margin, SPAN stress grids, auto-deleveraging, liquidation waterfall, and insurance fund."
+license = "MIT OR Apache-2.0"
+keywords = ["margin", "span", "portfolio-margin", "liquidation", "adl", "insurance-fund"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/margin-rules" = { version = "1.0.0", path = "../margin-rules" }
+"@veyll/collateral-rules" = { version = "1.0.0", path = "../collateral-rules" }
+"@core/temporal-map" = { version = "1.0.0", path = "../temporal-map" }
+
+[constraints]
+NonNegativeMarginReqs = "forall t: InitialMarginReq(t) >= 0 && MaintMarginReq(t) >= 0"
+MaintLeqInitial = "forall t: MaintMarginReq(t) <= InitialMarginReq(t)"
+NonNegativeInsurance = "forall t: InsuranceFund(t) >= 0"
+NonNegativeLiqAdl = "forall t: LiquidatedCount(t) >= 0 && AdlEvents(t) >= 0"

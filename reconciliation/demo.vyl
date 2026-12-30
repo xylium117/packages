@@ -1,0 +1,24 @@
+/// Demo for `@veyll/reconciliation`: 3-way ledger/PSP/bank reconciliation with fuzzy matching.
+
+use src::lib
+
+test demo_reconciliation {
+  let ledger: List<ReconEntry> = [
+  ReconEntry { entry_id: "LDG-1", source: SourceKind::InternalLedger, amount_cents: 50000, currency: "USD", day_idx: 10, ref_code: "TX100" },
+  ReconEntry { entry_id: "LDG-2", source: SourceKind::InternalLedger, amount_cents: 25000, currency: "USD", day_idx: 10, ref_code: "TX101" },
+  ]
+  let psp: List<ReconEntry> = [
+  ReconEntry { entry_id: "PSP-1", source: SourceKind::PSPSettlement, amount_cents: 50000, currency: "USD", day_idx: 10, ref_code: "TX100" },
+  ReconEntry { entry_id: "PSP-2", source: SourceKind::PSPSettlement, amount_cents: 24995, currency: "USD", day_idx: 11, ref_code: "TX101" },
+  ]
+  let bank: List<ReconEntry> = [
+  ReconEntry { entry_id: "BNK-1", source: SourceKind::BankStatement, amount_cents: 50000, currency: "USD", day_idx: 10, ref_code: "TX100" },
+  ReconEntry { entry_id: "BNK-2", source: SourceKind::BankStatement, amount_cents: 24995, currency: "USD", day_idx: 12, ref_code: "TX101" },
+  ]
+
+  let tol = MatchTolerance { amount_tol_cents: 10, date_window_days: 2, require_ref_on_fuzzy: true }
+  let summary = reconcile_three_way(ledger, psp, bank, tol)
+  assert summary.clean
+  assert summary.matches.len() == 4
+  assert summary.audit_events.len() == 4
+}

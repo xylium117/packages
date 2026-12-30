@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/linearizability"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Single linearization-point witnesses, real-time precedence, sequential specification conformance, strict serializability, and snapshot isolation axioms."
+license = "MIT OR Apache-2.0"
+keywords = ["linearizability", "serializability", "snapshot-isolation", "consistency", "concurrency"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+LinearizationPointInInterval = "forall t: LinTick(t) >= InvokeTick(t) && LinTick(t) < ResponseTick(t)"
+RealTimePrecedence = "forall t: PrecedingLinTick(t) < FollowingLinTick(t)"
+SingleLinearizationWitness = "forall t: LinPointCount(t) == 1"
+StrictSerializabilityOrder = "forall t: TxCommitTick(t) >= TxStartTick(t) && TxCommitTick(t) >= PrevCommittedTxEnd(t)"
+SnapshotIsolationNoWriteConflict = "forall t: SnapshotTick(t) <= TxStartTick(t) && ConcurrentWriteConflicts(t) == 0"
+SequentialRegisterConserved = "forall t: ObservedRegisterValue(t) == ExpectedSeqValue(t)"

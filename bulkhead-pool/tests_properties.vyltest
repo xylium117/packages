@@ -1,0 +1,77 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/bulkhead-pool`.
+
+use std::hash
+use src::lib
+
+test property_tenant_isolation_and_fairness_queue {
+  let p = pool_new(AdaptiveAlgo::Aimd, 2, 1, 8, 4)
+  let p = pool_register_tenant(p, "crit", FairnessTier::Critical, 2, 2, 1)
+  let p = pool_register_tenant(p, "best", FairnessTier::BestEffort, 2, 2, 0)
+
+  let r1 = pool_admit(p, 101, "crit", 1)
+  let p = r1[0]
+  assert match r1[1] { AdmitDecision::Admitted => true, _ => false }
+
+  // BestEffort is shed by fairness when global_inflight >= limit - 1
+  let r2 = pool_admit(p, 102, "best", 2)
+  let p = r2[0]
+  assert match r2[1] { AdmitDecision::ShedFairness => true, _ => false }
+
+  // Critical can still take the last slot, then queues
+  let r3 = pool_admit(p, 103, "crit", 3)
+  let p = r3[0]
+  assert match r3[1] { AdmitDecision::Admitted => true, _ => false }
+
+  let r4 = pool_admit(p, 104, "crit", 4)
+  let p = r4[0]
+  assert match r4[1] { AdmitDecision::Queued => true, _ => false }
+
+  assert pool_invariants_hold(p)
+
+  // Release promotes queued Critical request
+  let rel = pool_release(p, "crit", 10, true)
+  let p = rel[0]
+  assert match rel[1] { Option::Some(e) => e.request_id == 104, Option::None => false }
+  assert pool_invariants_hold(p)
+}
+
+fn run_adaptive_trace(algo: AdaptiveAlgo, seed: Int, steps: Int) : BulkheadPool {
+  let rng = rng_from_seed(seed)
+  let p = pool_new(algo, 4, 2, 12, 6)
+  let p = pool_register_tenant(p, "svc-a", FairnessTier::Standard, 8, 4, 0)
+  for tick in 1..steps {
+    let a = pool_admit(p, tick, "svc-a", tick)
+    let p = a[0]
+    let rstep = rng_next_range(rng, 5, 45)
+    let rng = rstep[0]
+    let bstep = rng_next_bool(rng)
+    let rng = bstep[0]
+    let rel = pool_release(p, "svc-a", rstep[1], bstep[1])
+    let p = rel[0]
+  }
+  return p
+}
+
+test property_adaptive_controllers_bounded_and_deterministic {
+  let p_aimd_1 = run_adaptive_trace(AdaptiveAlgo::Aimd, 42, 20)
+  let p_aimd_2 = run_adaptive_trace(AdaptiveAlgo::Aimd, 42, 20)
+  assert p_aimd_1.controller.current_limit == p_aimd_2.controller.current_limit
+  assert pool_invariants_hold(p_aimd_1)
+
+  let p_vegas = run_adaptive_trace(AdaptiveAlgo::Vegas, 77, 20)
+  assert pool_invariants_hold(p_vegas)
+
+  let p_grad = run_adaptive_trace(AdaptiveAlgo::Gradient2, 99, 20)
+  assert pool_invariants_hold(p_grad)
+}
+
+test witness_reversible_strand_branches {
+  acquire_slot(2)
+  enqueue_waiter(3)
+  adjust_limit(6)
+  shed_overload(1)
+  assert PoolInFlight(1) == 2
+  assert PoolQueued(2) == 3
+  assert PoolLimit(3) == 6
+  assert PoolShedCount(4) == 1
+}

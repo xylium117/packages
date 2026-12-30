@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/billing-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "High-volume usage metering, tiered/volume/commit-drawdown rating, proration, invoicing, dunning, and revenue recognition."
+license = "MIT OR Apache-2.0"
+keywords = ["billing", "metering", "rating", "invoicing", "dunning", "revenue-recognition", "asc606"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/invoice-rules" = { version = "1.0.0", path = "../invoice-rules" }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+"@veyll/window-tumbling" = { version = "1.0.0", path = "../window-tumbling" }
+
+[constraints]
+RevenueConservation = "forall t: TotalRecognizedCents(t) + DeferredRevCents(t) == TotalBilledCents(t)"
+NonNegativeBilling = "forall t: MeteredEvents(t) >= 0 && TotalBilledCents(t) >= 0 && TotalRecognizedCents(t) >= 0 && DeferredRevCents(t) >= 0"
+NonNegativeCounts = "forall t: OpenInvoices(t) >= 0 && DunningAccounts(t) >= 0"

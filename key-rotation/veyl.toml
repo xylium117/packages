@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/key-rotation"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "KMS key lifecycle engine with envelope encryption, automatic rotation, dual-decrypt grace windows, revocation, and audit logging."
+license = "MIT OR Apache-2.0"
+keywords = ["kms", "key-rotation", "envelope-encryption", "grace-window", "revocation", "zero-trust"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/zero-trust-laws" = { version = "1.0.0", path = "../zero-trust-laws" }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+
+[constraints]
+NonNegativeActiveKeys = "forall t: ActiveKeys(t) >= 0"
+NonNegativeGraceKeys = "forall t: GraceKeys(t) >= 0"
+NonNegativeRevokedKeys = "forall t: RevokedKeys(t) >= 0"
+NonNegativeRotations = "forall t: RotationCount(t) >= 0"

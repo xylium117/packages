@@ -1,0 +1,51 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/dns-resolver`.
+
+use src::lib
+
+fn test_rejects_forged_rrsig_and_broken_chain() : Bool {
+  let root_key = "root-k"
+  let root_ds = compute_ds_digest(".", root_key)
+  let res = resolver_new(4, ".", root_ds)
+  let res = register_zone(res, ZoneTrust {
+    zone: ".", parent_zone: "", dnskey_pub: root_key, ds_digest: root_ds, signed: true,
+  })
+  let res = publish_record(res, DnsRecord {
+    fqdn: "bank.com", rtype: RecordType::A, value: "6.6.6.6",
+    ttl_secs: 60, region: "global", zone: ".", rrsig: "sig:forged",
+  })
+  let q_bad = resolve_query(res, "bank.com", RecordType::A, "us-east", 1)
+  let res = q_bad[0]
+  let out = q_bad[1]
+  let is_bogus = match out.dnssec { DnssecStatus::Bogus => true, _ => false }
+  return !out.found && is_bogus && res.cache.len() == 0
+}
+
+fn test_lru_cache_bounded_under_flood() : Bool {
+  let root_key = "rk"
+  let root_ds = compute_ds_digest(".", root_key)
+  let res = resolver_new(2, ".", root_ds)
+  let res = register_zone(res, ZoneTrust {
+    zone: ".", parent_zone: "", dnskey_pub: root_key, ds_digest: root_ds, signed: true,
+  })
+  let s1 = sign_rrset(root_key, "a.com", RecordType::A, "1.1.1.1")
+  let s2 = sign_rrset(root_key, "b.com", RecordType::A, "2.2.2.2")
+  let s3 = sign_rrset(root_key, "c.com", RecordType::A, "3.3.3.3")
+  let res = publish_record(res, DnsRecord { fqdn: "a.com", rtype: RecordType::A, value: "1.1.1.1", ttl_secs: 100, region: "global", zone: ".", rrsig: s1, })
+  let res = publish_record(res, DnsRecord { fqdn: "b.com", rtype: RecordType::A, value: "2.2.2.2", ttl_secs: 100, region: "global", zone: ".", rrsig: s2, })
+  let res = publish_record(res, DnsRecord { fqdn: "c.com", rtype: RecordType::A, value: "3.3.3.3", ttl_secs: 100, region: "global", zone: ".", rrsig: s3, })
+
+  let qa = resolve_query(res, "a.com", RecordType::A, "global", 1)
+  let res = qa[0]
+  let qb = resolve_query(res, "b.com", RecordType::A, "global", 2)
+  let res = qb[0]
+  let qc = resolve_query(res, "c.com", RecordType::A, "global", 3)
+  let res = qc[0]
+  return res.cache.len() <= 2 && resolver_invariants_hold(res)
+}
+
+test adversarial_dnssec_and_cache_bounds {
+  assert test_rejects_forged_rrsig_and_broken_chain()
+  assert test_lru_cache_bounded_under_flood()
+  record_dnssec_failure()
+  assert DnssecFailures(1) == 1
+}

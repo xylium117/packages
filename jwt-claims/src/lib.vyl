@@ -1,0 +1,315 @@
+use std::collections
+use std::string
+
+pub struct JwkKey {
+  kid: String,
+  alg: String,
+  kty: String,
+  status: String,
+  not_before_sec: Int,
+  expires_sec: Int,
+}
+
+pub struct JwksRegistry {
+  keys: Map<String, JwkKey>,
+  rotation_epoch: Int,
+}
+
+pub struct TokenEnvelope {
+  format: String,
+  alg: String,
+  kid: String,
+  typ: String,
+  signature_present: Bool,
+}
+
+pub struct JwtClaims {
+  iss: String,
+  sub: String,
+  aud: String,
+  exp: Int,
+  nbf: Int,
+  iat: Int,
+  jti: String,
+  scope: String,
+}
+
+pub struct ValidationPolicy {
+  expected_iss: String,
+  expected_aud: String,
+  max_skew_sec: Int,
+  max_ttl_sec: Int,
+  require_jti: Bool,
+  allow_paseto: Bool,
+  reject_alg_none: Bool,
+}
+
+pub struct RevocationList {
+  revoked_jtis: Map<String, Int>,
+  seen_jtis: Map<String, Int>,
+  revoked_subs: Map<String, Int>,
+}
+
+pub struct ValidationResult {
+  valid: Bool,
+  error_code: String,
+  error_detail: String,
+  updated_revocations: RevocationList,
+}
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = "0123456789"
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_jwks_registry(epoch: Int) : JwksRegistry {
+  return JwksRegistry {
+    keys: map_new(),
+    rotation_epoch: epoch,
+  }
+}
+
+pub fn register_jwk(reg: JwksRegistry, key: JwkKey) : JwksRegistry {
+  let next_keys = map_set(reg.keys, key.kid, key)
+  return JwksRegistry {
+    keys: next_keys,
+    rotation_epoch: reg.rotation_epoch,
+  }
+}
+
+pub fn rotate_jwk_status(reg: JwksRegistry, kid: String, new_status: String) : JwksRegistry {
+  match map_get(reg.keys, kid) {
+    Option::Some(existing) => {
+      let updated = JwkKey {
+        kid: existing.kid,
+        alg: existing.alg,
+        kty: existing.kty,
+        status: new_status,
+        not_before_sec: existing.not_before_sec,
+        expires_sec: existing.expires_sec,
+      }
+      let next_keys = map_set(reg.keys, kid, updated)
+      return JwksRegistry {
+        keys: next_keys,
+        rotation_epoch: reg.rotation_epoch + 1,
+      }
+    }
+    Option::None => {
+      return reg
+    }
+  }
+}
+
+pub fn new_revocation_list() : RevocationList {
+  return RevocationList {
+    revoked_jtis: map_new(),
+    seen_jtis: map_new(),
+    revoked_subs: map_new(),
+  }
+}
+
+pub fn revoke_jti(rev: RevocationList, jti: String, revoked_at_sec: Int) : RevocationList {
+  let next_jtis = map_set(rev.revoked_jtis, jti, revoked_at_sec)
+  return RevocationList {
+    revoked_jtis: next_jtis,
+    seen_jtis: rev.seen_jtis,
+    revoked_subs: rev.revoked_subs,
+  }
+}
+
+pub fn revoke_subject(rev: RevocationList, sub: String, revoked_at_sec: Int) : RevocationList {
+  let next_subs = map_set(rev.revoked_subs, sub, revoked_at_sec)
+  return RevocationList {
+    revoked_jtis: rev.revoked_jtis,
+    seen_jtis: rev.seen_jtis,
+    revoked_subs: next_subs,
+  }
+}
+
+fn is_supported_format(env: TokenEnvelope, policy: ValidationPolicy) : Bool {
+  if env.format == "JWT" || env.format == "JWS" {
+    return true
+  }
+  if env.format == "PASETO" {
+    return policy.allow_paseto
+  }
+  return false
+}
+
+fn check_envelope_and_jwks(
+env: TokenEnvelope,
+reg: JwksRegistry,
+policy: ValidationPolicy,
+now_sec: Int
+) : String {
+  if !is_supported_format(env, policy) {
+    return "UNSUPPORTED_FORMAT"
+  }
+  if !env.signature_present {
+    return "MISSING_SIGNATURE"
+  }
+  if policy.reject_alg_none {
+    if env.alg == "none" || env.alg == "NONE" || env.alg == "" {
+      return "ALG_NONE_REJECTED"
+    }
+  }
+  if env.format == "PASETO" {
+    if env.alg != "v4.public" && env.alg != "v4.local" {
+      return "INVALID_PASETO_VERSION"
+    }
+  }
+  match map_get(reg.keys, env.kid) {
+    Option::Some(k) => {
+      if k.status == "retired" {
+        return "KEY_RETIRED"
+      }
+      if k.status != "active" && k.status != "rotating" {
+        return "KEY_INVALID_STATUS"
+      }
+      if k.alg != env.alg {
+        return "ALG_MISMATCH"
+      }
+      if now_sec < k.not_before_sec {
+        return "KEY_NOT_YET_VALID"
+      }
+      if now_sec > k.expires_sec {
+        return "KEY_EXPIRED"
+      }
+      return "OK"
+    }
+    Option::None => {
+      return "UNKNOWN_KID"
+    }
+  }
+}
+
+fn check_claims_guards(
+claims: JwtClaims,
+policy: ValidationPolicy,
+now_sec: Int
+) : String {
+  if policy.max_skew_sec < 0 {
+    return "INVALID_SKEW_POLICY"
+  }
+  if claims.iss != policy.expected_iss {
+    return "INVALID_ISSUER"
+  }
+  if claims.aud != policy.expected_aud {
+    return "INVALID_AUDIENCE"
+  }
+  if claims.sub == "" {
+    return "MISSING_SUBJECT"
+  }
+  if claims.exp <= claims.iat {
+    return "INVALID_EXP_IAT_ORDER"
+  }
+  if claims.exp - claims.iat > policy.max_ttl_sec {
+    return "TTL_EXCEEDED"
+  }
+  if now_sec + policy.max_skew_sec < claims.nbf {
+    return "TOKEN_NOT_YET_VALID"
+  }
+  if now_sec - policy.max_skew_sec > claims.exp {
+    return "TOKEN_EXPIRED"
+  }
+  if policy.require_jti && claims.jti == "" {
+    return "MISSING_JTI"
+  }
+  return "OK"
+}
+
+pub fn check_revocations(claims: JwtClaims, rev: RevocationList) : String {
+  let sub_err = match map_get(rev.revoked_subs, claims.sub) {
+    Option::Some(sub_rev_at) => if claims.iat <= sub_rev_at { "SUBJECT_REVOKED" } else { "OK" },
+    Option::None => "OK",
+  }
+  if sub_err != "OK" {
+    return sub_err
+  }
+  if claims.jti != "" {
+    if map_get(rev.revoked_jtis, claims.jti).is_some() {
+      return "JTI_REVOKED"
+    }
+    if map_get(rev.seen_jtis, claims.jti).is_some() {
+      return "JTI_REPLAYED"
+    }
+  }
+  return "OK"
+}
+
+pub fn validate_token(
+env: TokenEnvelope,
+claims: JwtClaims,
+reg: JwksRegistry,
+policy: ValidationPolicy,
+rev: RevocationList,
+now_sec: Int
+) : ValidationResult {
+  let env_err = check_envelope_and_jwks(env, reg, policy, now_sec)
+  if env_err != "OK" {
+    return ValidationResult {
+      valid: false,
+      error_code: env_err,
+      error_detail: "Envelope/JWKS check failed: " + env_err,
+      updated_revocations: rev,
+    }
+  }
+  let claim_err = check_claims_guards(claims, policy, now_sec)
+  if claim_err != "OK" {
+    return ValidationResult {
+      valid: false,
+      error_code: claim_err,
+      error_detail: "Claims guard failed: " + claim_err,
+      updated_revocations: rev,
+    }
+  }
+  let rev_err = check_revocations(claims, rev)
+  if rev_err != "OK" {
+    return ValidationResult {
+      valid: false,
+      error_code: rev_err,
+      error_detail: "Revocation/replay check failed: " + rev_err,
+      updated_revocations: rev,
+    }
+  }
+  let next_seen = if claims.jti != "" {
+    map_set(rev.seen_jtis, claims.jti, now_sec)
+  } else {
+    rev.seen_jtis
+  }
+  let next_rev = RevocationList {
+    revoked_jtis: rev.revoked_jtis,
+    seen_jtis: next_seen,
+    revoked_subs: rev.revoked_subs,
+  }
+  return ValidationResult {
+    valid: true,
+    error_code: "OK",
+    error_detail: "Validated at " + fmt_int(now_sec),
+    updated_revocations: next_rev,
+  }
+}
+
+state AcceptedTokens(t) : Int = 0
+state RejectedTokens(t) : Int = 0
+
+branch TokenValidationStep {
+  commit ~> AcceptedTokens(t + 1) = AcceptedTokens(t) + 1
+  revert ~> RejectedTokens(t + 1) = RejectedTokens(t) + 1
+}

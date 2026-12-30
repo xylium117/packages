@@ -1,0 +1,461 @@
+/// `@veyll/quaternion` — Unit Quaternions, Dual Quaternions, SLERP/SQUAD & SE(3) Kinematics (Strand).
+
+use std::math
+fn asin_f(x: Float) : Float {
+  let cx = if x > 1.0 { 1.0 } else { if x < -1.0 { -1.0 } else { x } }
+  return atan2(cx, sqrt_f(1.0 - cx * cx))
+}
+
+fn acos_f(x: Float) : Float {
+  let cx = if x > 1.0 { 1.0 } else { if x < -1.0 { -1.0 } else { x } }
+  return atan2(sqrt_f(1.0 - cx * cx), cx)
+}
+
+use std::linalg
+
+state KinematicSteps(t) : Int = 0
+state PoseUpdates(t) : Int = 0
+state UnitNormStatus(t) : Int = 1
+
+constraint StepsNonNeg {
+  forall t: KinematicSteps(t) >= 0
+}
+
+constraint UpdatesNonNeg {
+  forall t: PoseUpdates(t) >= 0
+}
+
+constraint UnitNormValid {
+  forall t: UnitNormStatus(t) >= 0
+}
+
+branch advance_kinematics(next_steps: Int, next_updates: Int, norm_ok: Int) {
+  commit ~> KinematicSteps(t + 1) = KinematicSteps(t) + next_steps
+  commit ~> PoseUpdates(t + 1) = PoseUpdates(t) + next_updates
+  commit ~> UnitNormStatus(t + 1) = norm_ok
+  revert ~> KinematicSteps(t + 1) = KinematicSteps(t)
+  revert ~> PoseUpdates(t + 1) = PoseUpdates(t)
+  revert ~> UnitNormStatus(t + 1) = UnitNormStatus(t)
+}
+
+pub struct Quat {
+  w: Float,
+  x: Float,
+  y: Float,
+  z: Float,
+}
+
+pub struct DualQuat {
+  real: Quat,
+  dual: Quat,
+}
+
+pub struct EulerAngles {
+  roll: Float,
+  pitch: Float,
+  yaw: Float,
+}
+
+pub struct Se3Pose {
+  rot: Quat,
+  trans: Vec3,
+}
+
+pub struct Twist {
+  omega: Vec3,
+  vel: Vec3,
+}
+
+pub fn v3_new(x: Float, y: Float, z: Float) : Vec3 {
+  return Vec3 { x: x, y: y, z: z }
+}
+
+pub fn v3_zero() : Vec3 {
+  return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v3_scale(a: Vec3, s: Float) : Vec3 {
+  return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v3_dot(a: Vec3, b: Vec3) : Float {
+  return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) : Vec3 {
+  return Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  }
+}
+
+pub fn v3_norm(a: Vec3) : Float {
+  return sqrt(v3_dot(a, a))
+}
+
+pub fn q_new(w: Float, x: Float, y: Float, z: Float) : Quat {
+  return Quat { w: w, x: x, y: y, z: z }
+}
+
+pub fn q_identity() : Quat {
+  return Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn q_add(a: Quat, b: Quat) : Quat {
+  return Quat { w: a.w + b.w, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn q_sub(a: Quat, b: Quat) : Quat {
+  return Quat { w: a.w - b.w, x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn q_scale(q: Quat, s: Float) : Quat {
+  return Quat { w: q.w * s, x: q.x * s, y: q.y * s, z: q.z * s }
+}
+
+pub fn q_conj(q: Quat) : Quat {
+  return Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+pub fn q_dot(a: Quat, b: Quat) : Float {
+  return a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn q_norm2(q: Quat) : Float {
+  return q_dot(q, q)
+}
+
+pub fn q_norm(q: Quat) : Float {
+  return sqrt(q_norm2(q))
+}
+
+pub fn q_normalize(q: Quat) : Quat {
+  let n = q_norm(q)
+  if n <= 0.000000000000001 {
+    return q_identity()
+  }
+  return q_scale(q, 1.0 / n)
+}
+
+pub fn q_mul(a: Quat, b: Quat) : Quat {
+  return Quat {
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+  }
+}
+
+pub fn q_inv(q: Quat) : Quat {
+  let n2 = q_norm2(q)
+  if n2 <= 0.0 {
+    return q_identity()
+  }
+  return q_scale(q_conj(q), 1.0 / n2)
+}
+
+pub fn q_from_axis_angle(axis: Vec3, angle: Float) : Quat {
+  let n = v3_norm(axis)
+  if n <= 0.000000000000001 {
+    return q_identity()
+  }
+  let half = 0.5 * angle
+  let s = sin(half) / n
+  return Quat {
+    w: cos(half),
+    x: axis.x * s,
+    y: axis.y * s,
+    z: axis.z * s,
+  }
+}
+
+pub fn q_rotate_vec(q: Quat, v: Vec3) : Vec3 {
+  let u = q_normalize(q)
+  let qv = Quat { w: 0.0, x: v.x, y: v.y, z: v.z }
+  let r = q_mul(q_mul(u, qv), q_conj(u))
+  return Vec3 { x: r.x, y: r.y, z: r.z }
+}
+
+pub fn q_exp(q: Quat) : Quat {
+  let v_norm = sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
+  let ew = exp(q.w)
+  if v_norm <= 0.000000000000001 {
+    return Quat { w: ew, x: 0.0, y: 0.0, z: 0.0 }
+  }
+  let s = ew * sin(v_norm) / v_norm
+  return Quat {
+    w: ew * cos(v_norm),
+    x: q.x * s,
+    y: q.y * s,
+    z: q.z * s,
+  }
+}
+
+pub fn q_ln(q: Quat) : Quat {
+  let u = q_normalize(q)
+  let v_norm = sqrt(u.x * u.x + u.y * u.y + u.z * u.z)
+  if v_norm <= 0.000000000000001 {
+    return Quat { w: 0.0, x: 0.0, y: 0.0, z: 0.0 }
+  }
+  let theta = atan2(v_norm, u.w)
+  let s = theta / v_norm
+  return Quat { w: 0.0, x: u.x * s, y: u.y * s, z: u.z * s }
+}
+
+pub fn q_slerp(q0_in: Quat, q1_in: Quat, t: Float) : Quat {
+  let q0 = q_normalize(q0_in)
+  let q1 = q_normalize(q1_in)
+  let dot = q_dot(q0, q1)
+  if dot < 0.0 {
+    let q1 = q_scale(q1, -1.0)
+    let dot = -dot
+  }
+  if dot > 0.9995 {
+    return q_normalize(q_add(q_scale(q0, 1.0 - t), q_scale(q1, t)))
+  }
+  let theta_0 = acos_f(min(1.0, max(-1.0, dot)))
+  let theta = theta_0 * t
+  let sin_theta = sin(theta)
+  let sin_theta_0 = sin(theta_0)
+  let s0 = cos(theta) - dot * sin_theta / sin_theta_0
+  let s1 = sin_theta / sin_theta_0
+  return q_normalize(q_add(q_scale(q0, s0), q_scale(q1, s1)))
+}
+
+pub fn q_squad_intermediate(q_prev: Quat, q_curr: Quat, q_next: Quat) : Quat {
+  let qc = q_normalize(q_curr)
+  let inv_qc = q_conj(qc)
+  let qp = q_normalize(q_prev)
+  let qn = q_normalize(q_next)
+  if q_dot(qc, qp) < 0.0 {
+    let qp = q_scale(qp, -1.0)
+  }
+  if q_dot(qc, qn) < 0.0 {
+    let qn = q_scale(qn, -1.0)
+  }
+  let l1 = q_ln(q_mul(inv_qc, qn))
+  let l2 = q_ln(q_mul(inv_qc, qp))
+  return q_mul(qc, q_exp(q_scale(q_add(l1, l2), -0.25)))
+}
+
+pub fn q_squad(q0: Quat, q1: Quat, s0: Quat, s1: Quat, t: Float) : Quat {
+  let slerp_q = q_slerp(q0, q1, t)
+  let slerp_s = q_slerp(s0, s1, t)
+  return q_slerp(slerp_q, slerp_s, 2.0 * t * (1.0 - t))
+}
+
+pub fn q_to_euler(q_in: Quat) : EulerAngles {
+  let q = q_normalize(q_in)
+  let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z)
+  let cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+  let roll = atan2(sinr_cosp, cosr_cosp)
+
+  let sinp = 2.0 * (q.w * q.y - q.z * q.x)
+  let pitch = 0.0
+  if abs(sinp) >= 1.0 {
+    let half_pi = 1.5707963267948966
+    if sinp >= 0.0 {
+      let pitch = half_pi
+    } else {
+      let pitch = -half_pi
+    }
+  } else {
+    let pitch = asin_f(sinp)
+  }
+
+  let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+  let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+  let yaw = atan2(siny_cosp, cosy_cosp)
+
+  return EulerAngles { roll: roll, pitch: pitch, yaw: yaw }
+}
+
+pub fn q_from_euler(e: EulerAngles) : Quat {
+  let cr = cos(e.roll * 0.5)
+  let sr = sin(e.roll * 0.5)
+  let cp = cos(e.pitch * 0.5)
+  let sp = sin(e.pitch * 0.5)
+  let cy = cos(e.yaw * 0.5)
+  let sy = sin(e.yaw * 0.5)
+
+  return Quat {
+    w: cr * cp * cy + sr * sp * sy,
+    x: sr * cp * cy - cr * sp * sy,
+    y: cr * sp * cy + sr * cp * sy,
+    z: cr * cp * sy - sr * sp * cy,
+  }
+}
+
+pub fn q_to_rot_matrix(q_in: Quat) : List<Float> {
+  let q = q_normalize(q_in)
+  let xx = q.x * q.x
+  let yy = q.y * q.y
+  let zz = q.z * q.z
+  let xy = q.x * q.y
+  let xz = q.x * q.z
+  let yz = q.y * q.z
+  let wx = q.w * q.x
+  let wy = q.w * q.y
+  let wz = q.w * q.z
+
+  return [
+  1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),
+  2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+  2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy),
+  ]
+}
+
+pub fn dq_new(real: Quat, dual: Quat) : DualQuat {
+  return DualQuat { real: real, dual: dual }
+}
+
+pub fn dq_identity() : DualQuat {
+  return DualQuat { real: q_identity(), dual: q_new(0.0, 0.0, 0.0, 0.0) }
+}
+
+pub fn dq_from_rot_trans(rot: Quat, trans: Vec3) : DualQuat {
+  let r = q_normalize(rot)
+  let t_q = Quat { w: 0.0, x: trans.x, y: trans.y, z: trans.z }
+  return DualQuat { real: r, dual: q_scale(q_mul(t_q, r), 0.5) }
+}
+
+pub fn dq_mul(a: DualQuat, b: DualQuat) : DualQuat {
+  return DualQuat {
+    real: q_mul(a.real, b.real),
+    dual: q_add(q_mul(a.real, b.dual), q_mul(a.dual, b.real)),
+  }
+}
+
+pub fn dq_conj(dq: DualQuat) : DualQuat {
+  return DualQuat { real: q_conj(dq.real), dual: q_conj(dq.dual) }
+}
+
+pub fn dq_normalize(dq: DualQuat) : DualQuat {
+  let n = q_norm(dq.real)
+  if n <= 0.000000000000001 {
+    return dq_identity()
+  }
+  let r = q_scale(dq.real, 1.0 / n)
+  let d_raw = q_scale(dq.dual, 1.0 / n)
+  let proj = q_dot(r, d_raw)
+  return DualQuat { real: r, dual: q_sub(d_raw, q_scale(r, proj)) }
+}
+
+pub fn dq_to_translation(dq: DualQuat) : Vec3 {
+  let u = dq_normalize(dq)
+  let t = q_scale(q_mul(u.dual, q_conj(u.real)), 2.0)
+  return Vec3 { x: t.x, y: t.y, z: t.z }
+}
+
+pub fn dq_transform_point(dq: DualQuat, p: Vec3) : Vec3 {
+  let u = dq_normalize(dq)
+  return v3_add(q_rotate_vec(u.real, p), dq_to_translation(u))
+}
+
+pub fn dq_sclerp(dq0_in: DualQuat, dq1_in: DualQuat, tau: Float) : DualQuat {
+  let dq0 = dq_normalize(dq0_in)
+  let dq1 = dq_normalize(dq1_in)
+  if q_dot(dq0.real, dq1.real) < 0.0 {
+    let dq1 = DualQuat {
+      real: q_scale(dq1.real, -1.0),
+      dual: q_scale(dq1.dual, -1.0),
+    }
+  }
+  let diff = dq_mul(dq_conj(dq0), dq1)
+  let r = diff.real
+  let v_norm = sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
+  if v_norm <= 0.000000000001 {
+    let t_interp = v3_scale(dq_to_translation(diff), tau)
+    return dq_normalize(dq_mul(dq0, dq_from_rot_trans(q_identity(), t_interp)))
+  }
+
+  let theta = 2.0 * atan2(v_norm, r.w)
+  let u = Vec3 { x: r.x / v_norm, y: r.y / v_norm, z: r.z / v_norm }
+  let t_vec = dq_to_translation(diff)
+  let pitch_d = v3_dot(t_vec, u)
+  let cot_half = cos(0.5 * theta) / sin(0.5 * theta)
+  let perp = v3_sub(t_vec, v3_scale(u, pitch_d))
+  let m = v3_scale(v3_add(v3_cross(t_vec, u), v3_scale(perp, cot_half)), 0.5)
+
+  let half_ang = 0.5 * tau * theta
+  let half_d = 0.5 * tau * pitch_d
+  let sin_a = sin(half_ang)
+  let cos_a = cos(half_ang)
+
+  let r_step = Quat { w: cos_a, x: u.x * sin_a, y: u.y * sin_a, z: u.z * sin_a }
+  let d_step = Quat {
+    w: -half_d * sin_a,
+    x: m.x * sin_a + half_d * cos_a * u.x,
+    y: m.y * sin_a + half_d * cos_a * u.y,
+    z: m.z * sin_a + half_d * cos_a * u.z,
+  }
+  return dq_normalize(dq_mul(dq0, DualQuat { real: r_step, dual: d_step }))
+}
+
+pub fn se3_compose(a: Se3Pose, b: Se3Pose) : Se3Pose {
+  return Se3Pose {
+    rot: q_normalize(q_mul(a.rot, b.rot)),
+    trans: v3_add(a.trans, q_rotate_vec(a.rot, b.trans)),
+  }
+}
+
+pub fn se3_inverse(a: Se3Pose) : Se3Pose {
+  let inv_r = q_conj(q_normalize(a.rot))
+  return Se3Pose {
+    rot: inv_r,
+    trans: q_rotate_vec(inv_r, v3_scale(a.trans, -1.0)),
+  }
+}
+
+pub fn se3_transform_point(pose: Se3Pose, p: Vec3) : Vec3 {
+  return v3_add(q_rotate_vec(pose.rot, p), pose.trans)
+}
+
+pub fn se3_exp(twist: Twist, dt: Float) : Se3Pose {
+  let w = v3_scale(twist.omega, dt)
+  let v = v3_scale(twist.vel, dt)
+  let theta = v3_norm(w)
+  if theta <= 0.000000000001 {
+    return Se3Pose { rot: q_identity(), trans: v }
+  }
+  let rot = q_from_axis_angle(w, theta)
+  let k1 = (1.0 - cos(theta)) / (theta * theta)
+  let k2 = (theta - sin(theta)) / (theta * theta * theta)
+  let wxv = v3_cross(w, v)
+  let wxwxv = v3_cross(w, wxv)
+  let trans = v3_add(v, v3_add(v3_scale(wxv, k1), v3_scale(wxwxv, k2)))
+  return Se3Pose { rot: rot, trans: trans }
+}
+
+pub fn se3_log(pose: Se3Pose) : Twist {
+  let q_pos = q_normalize(pose.rot)
+  if q_pos.w < 0.0 {
+    let q_pos = q_scale(q_pos, -1.0)
+  }
+  let v_norm = sqrt(q_pos.x * q_pos.x + q_pos.y * q_pos.y + q_pos.z * q_pos.z)
+  if v_norm <= 0.000000000001 {
+    return Twist { omega: v3_zero(), vel: pose.trans }
+  }
+  let theta = 2.0 * atan2(v_norm, q_pos.w)
+  let factor = theta / v_norm
+  let omega = Vec3 {
+    x: q_pos.x * factor,
+    y: q_pos.y * factor,
+    z: q_pos.z * factor,
+  }
+  let half_theta = 0.5 * theta
+  let k = (1.0 - half_theta * cos(half_theta) / sin(half_theta)) / (theta * theta)
+  let wxt = v3_cross(omega, pose.trans)
+  let wxwxt = v3_cross(omega, wxt)
+  let vel = v3_add(v3_sub(pose.trans, v3_scale(wxt, 0.5)), v3_scale(wxwxt, k))
+  return Twist { omega: omega, vel: vel }
+}

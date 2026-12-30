@@ -1,0 +1,66 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/interest-laws`.
+
+use std::decimal
+use std::time
+use src::lib
+
+branch valid_amortization_tick(principal_paid: Int, interest_amt: Int) {
+  commit ~> AccruedInterest(t + 1) = interest_amt
+  commit ~> ScheduledPayment(t + 1) = principal_paid + interest_amt
+  commit ~> CumulativePrincipalPaid(t + 1) = CumulativePrincipalPaid(t) + principal_paid
+  commit ~> RemainingPrincipal(t + 1) = RemainingPrincipal(t) - principal_paid
+  revert ~> AccruedInterest(t + 1) = AccruedInterest(t)
+  revert ~> ScheduledPayment(t + 1) = ScheduledPayment(t)
+  revert ~> CumulativePrincipalPaid(t + 1) = CumulativePrincipalPaid(t)
+  revert ~> RemainingPrincipal(t + 1) = RemainingPrincipal(t)
+}
+
+test witness_temporal_amortization {
+  valid_amortization_tick(1500, 400)
+  assert CumulativePrincipalPaid(1) + RemainingPrincipal(1) == OriginalPrincipal(1)
+  assert ScheduledPayment(1) >= AccruedInterest(1)
+}
+
+test witness_day_count_conventions {
+  let s = DateYMD { year: 2026, month: 1, day: 1 }
+  let e = DateYMD { year: 2026, month: 7, day: 1 }
+  let p360 = day_count_pair(DayCountConvention::ACT_360, s, e)
+  let p365 = day_count_pair(DayCountConvention::ACT_365, s, e)
+  let p30 = day_count_pair(DayCountConvention::Thirty_360, s, e)
+  assert p360[0] == 181 && p360[1] == 360
+  assert p365[0] == 181 && p365[1] == 365
+  assert p30[0] == 180 && p30[1] == 360
+
+  let acc_opt = simple_interest_accrual(decimal_cents(1000000), 600, DayCountConvention::Thirty_360, s, e)
+  assert acc_opt.is_some()
+}
+
+test witness_compounding_rates_and_schedule {
+  let spec = RateCapSpec { min_negative_bps: -50, max_usury_bps: 3600 }
+  assert rate_within_bounds(-25, spec)
+  assert rate_within_bounds(500, spec)
+  assert compounding_monotonic(decimal_cents(1000000), 500, 6)
+
+  let rows = [
+    AmortizationRow {
+      period_index: 1,
+      beginning_balance: decimal_cents(100000),
+      scheduled_payment: decimal_cents(52000),
+      interest_component: decimal_cents(2000),
+      principal_component: decimal_cents(50000),
+      ending_balance: decimal_cents(50000),
+    },
+    AmortizationRow {
+      period_index: 2,
+      beginning_balance: decimal_cents(50000),
+      scheduled_payment: decimal_cents(51000),
+      interest_component: decimal_cents(1000),
+      principal_component: decimal_cents(50000),
+      ending_balance: decimal_zero(),
+    },
+  ]
+  assert amortization_schedule_valid(decimal_cents(100000), rows)
+  let win = time_range_new(0, 30)
+  let dur = duration_new(15)
+  assert accrual_window_valid(win, dur)
+}

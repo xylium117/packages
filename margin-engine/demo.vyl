@@ -1,0 +1,24 @@
+use src::lib
+
+fn main() {
+  let eng = margin_engine_new(100000, 100)
+
+  let healthy = MarginAccount {
+    account_id: "ACC_SAFE",
+    collaterals: [CollateralAsset { asset: "USDC", amount_cents: 50000, haircut_bps: 100 }],
+    positions: [DerivativePos { symbol: "BTC-PERP", qty: 1, entry_px: 50000, mark_px: 52000, im_bps: 1000, mm_bps: 500, vega_bps: 50 }],
+    realized_pnl_cents: 0,
+  }
+  let distressed = MarginAccount {
+    account_id: "ACC_RISK",
+    collaterals: [CollateralAsset { asset: "ETH", amount_cents: 10000, haircut_bps: 1000 }],
+    positions: [DerivativePos { symbol: "BTC-PERP", qty: 2, entry_px: 55000, mark_px: 48000, im_bps: 1000, mm_bps: 500, vega_bps: 50 }],
+    realized_pnl_cents: 0,
+  }
+
+  let eng = margin_upsert_account(eng, healthy)
+  let eng = margin_upsert_account(eng, distressed)
+
+  let _top_adl = margin_top_adl_candidate(eng)
+  let _eng = margin_execute_liquidation(eng, "ACC_RISK")
+}

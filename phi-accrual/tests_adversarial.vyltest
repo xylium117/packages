@@ -1,0 +1,36 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/phi-accrual`.
+
+use src::lib
+
+test pruned_invalid_phi_transitions {
+  // Negative sample count violates NonNegativeSamples -> commit pruned
+  record_heartbeat(-1)
+  assert SampleCount(1) == 0
+
+  // Threshold below 100 (1.00) violates PositiveThreshold -> commit pruned
+  tune_threshold(50)
+  assert PhiThresholdScaled(2) == 800
+
+  // Invalid suspect state 2 violates ValidSuspectState -> commit pruned
+  set_suspect(2)
+  assert SuspectState(3) == 0
+}
+
+test adversarial_backward_timestamps_and_empty_window {
+  let det = phi_new(4, 10.0, 5.0)
+  // Empty window evaluates safely to phi = 0.0
+  let e0 = phi_compute(det, 100)
+  assert !e0.is_suspect
+  assert e0.phi == 0.0
+
+  // Negative timestamp rejected
+  assert phi_heartbeat(det, -10).is_none()
+
+  let det1 = match phi_heartbeat(det, 500) {
+    Option::Some(v) => v,
+    Option::None => det,
+  }
+  // Backward timestamp (400 < 500) rejected
+  assert phi_heartbeat(det1, 400).is_none()
+  assert phi_invariants_hold(det1)
+}

@@ -1,0 +1,54 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/config-registry`.
+
+use src::lib
+
+fn test_rejects_schema_violation() : Bool {
+  let reg = registry_new()
+  let rules = [
+    SchemaRule { key: "max_conn", kind: ValueKind::IntVal, required: true, min_int: 10, max_int: 100, },
+  ]
+  let reg = register_schema(reg, "prod", rules)
+  let bad_entries = [
+    ConfigEntry { key: "max_conn", kind: ValueKind::IntVal, str_val: "", int_val: 500, bool_val: false, },
+  ]
+  let pub_bad = publish_revision(reg, "prod", "", bad_entries, "attacker", 1)
+  let reg2 = pub_bad[0]
+  let res = pub_bad[1]
+  return res.is_none() && registry_invariants_hold(reg2)
+}
+
+fn test_rejects_cross_env_canary_and_invalid_pct() : Bool {
+  let reg = registry_new()
+  let e = [ConfigEntry { key: "k", kind: ValueKind::StringVal, str_val: "v", int_val: 0, bool_val: false, }]
+  let pub_st = publish_revision(reg, "staging", "", e, "dev", 1)
+  let reg = pub_st[0]
+  let v1_opt = pub_st[1]
+  let v1 = match v1_opt { Option::Some(v) => v, Option::None => 0 }
+  let cross = start_canary_push(reg, "prod", v1, 20)
+  let bad_pct = start_canary_push(reg, "staging", v1, 150)
+  return cross.is_none() && bad_pct.is_none()
+}
+
+fn test_rejects_empty_secret_and_missing_rollback_target() : Bool {
+  let reg = registry_new()
+  let rules = [
+    SchemaRule { key: "api_key", kind: ValueKind::SecretVal, required: true, min_int: 0, max_int: 0, },
+  ]
+  let reg = register_schema(reg, "prod", rules)
+  let empty_sec = [
+    ConfigEntry { key: "api_key", kind: ValueKind::SecretVal, str_val: "", int_val: 0, bool_val: false, },
+  ]
+  let pub_sec = publish_revision(reg, "prod", "", empty_sec, "dev", 1)
+  let res = pub_sec[1]
+  let rb_missing = atomic_rollback(reg, "prod", 999)
+  return res.is_none() && rb_missing.is_none()
+}
+
+test adversarial_schema_and_secret_guards {
+  assert test_rejects_schema_violation()
+  assert test_rejects_empty_secret_and_missing_rollback_target()
+}
+
+test adversarial_cross_env_and_bounds {
+  assert test_rejects_cross_env_canary_and_invalid_pct()
+}

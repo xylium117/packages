@@ -1,0 +1,68 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/tax-bounds`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch valid_withholding_settlement(extra_withheld: Int) {
+  commit ~> WithheldTax(t + 1) = WithheldTax(t) + extra_withheld
+  commit ~> NetBalanceDue(t + 1) = NetBalanceDue(t) - extra_withheld
+  revert ~> WithheldTax(t + 1) = WithheldTax(t)
+  revert ~> NetBalanceDue(t + 1) = NetBalanceDue(t)
+}
+
+test witness_temporal_withholding {
+  valid_withholding_settlement(1000)
+  assert TaxLiability(1) == WithheldTax(1) + NetBalanceDue(1)
+}
+
+test witness_progressive_brackets_and_withholding {
+  let brackets = [
+    TaxBracket { lower_bound: decimal_zero(), upper_bound: decimal_cents(2000000), rate_bps: 1000, is_top_bracket: false },
+    TaxBracket { lower_bound: decimal_cents(2000000), upper_bound: decimal_cents(8000000), rate_bps: 2200, is_top_bracket: false },
+    TaxBracket { lower_bound: decimal_cents(8000000), upper_bound: decimal_zero(), rate_bps: 3700, is_top_bracket: true },
+  ]
+  assert brackets_well_formed(brackets)
+
+  let mode = jurisdiction_rounding_mode(TaxJurisdiction::US_Federal)
+  let tax_opt = progressive_tax_compute(decimal_cents(10000000), brackets, mode)
+  assert tax_opt.is_some()
+  let tax_due = match tax_opt {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  assert effective_rate_bounded(decimal_cents(10000000), tax_due, 3700)
+
+  let rec = WithholdingRecord {
+    tax_liability: tax_due,
+    withheld_amount: decimal_cents(2000000),
+    estimated_payments: decimal_cents(100000),
+    net_balance_due: dec_sub(tax_due, decimal_cents(2100000)),
+  }
+  assert withholding_reconciled(rec)
+}
+
+test witness_vat_loss_carryforward_and_registry {
+  let rc_inv = VatInvoice {
+    net_amount: decimal_cents(500000),
+    vat_rate_bps: 2000,
+    is_reverse_charge: true,
+    supplier_charged_vat: decimal_zero(),
+    recipient_output_vat: decimal_cents(100000),
+    recipient_input_credit: decimal_cents(100000),
+  }
+  assert vat_invoice_valid(rc_inv)
+
+  let loss = LossCarryforward {
+    gross_taxable_before_loss: decimal_cents(1000000),
+    available_loss_pool: decimal_cents(1200000),
+    max_offset_pct_bps: 8000,
+    applied_loss: decimal_cents(800000),
+    remaining_loss_pool: decimal_cents(400000),
+  }
+  assert carryforward_loss_valid(loss)
+
+  let active = strset_insert(strset_insert(strset_new(), "US_FED"), "EU_VAT")
+  let req = strset_insert(strset_new(), "US_FED")
+  assert jurisdiction_registry_valid(active, req)
+}

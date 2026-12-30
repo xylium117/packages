@@ -1,0 +1,99 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/circuit-breaker`.
+
+use std::hash
+use src::lib
+
+fn default_cfg() : BreakerConfig {
+  return BreakerConfig {
+    window_mode: WindowMode::CountBased,
+    window_size: 4,
+    min_calls: 4,
+    failure_rate_pct: 50,
+    slow_call_duration: 10,
+    slow_call_rate_pct: 50,
+    open_cooldown_ticks: 5,
+    half_open_quota: 2,
+    max_concurrent: 3,
+  }
+}
+
+test property_trip_cooldown_and_half_open_recovery {
+  let cb = cb_new(default_cfg())
+  assert cb_state_name(cb) == "Closed"
+
+  // 2 successes + 2 failures = 50% failure rate -> trips Open
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 2), Result::Err(_) => cb }
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 2), Result::Err(_) => cb }
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, false, 2), Result::Err(_) => cb }
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, false, 2), Result::Err(_) => cb }
+
+  assert cb_state_name(cb) == "Open"
+  assert cb.events.len() == 1
+  assert cb_allow_request(cb).is_err()
+
+  // Advance 5 ticks -> HalfOpen
+  let cb = cb_advance_tick(cb, 5)
+  assert cb_state_name(cb) == "HalfOpen"
+
+  // 2 successful probes (quota=2) -> Closed
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 1), Result::Err(_) => cb }
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 1), Result::Err(_) => cb }
+  assert cb_state_name(cb) == "Closed"
+  assert cb.events.len() == 3
+  assert cb_invariants_hold(cb)
+}
+
+test property_slow_call_time_window_trip {
+  let cfg = BreakerConfig {
+    window_mode: WindowMode::TimeBased,
+    window_size: 10,
+    min_calls: 2,
+    failure_rate_pct: 80,
+    slow_call_duration: 5,
+    slow_call_rate_pct: 50,
+    open_cooldown_ticks: 3,
+    half_open_quota: 1,
+    max_concurrent: 2,
+  }
+  let cb = cb_new(cfg)
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 1), Result::Err(_) => cb }
+  let cb = cb_advance_tick(cb, 2)
+  // Slow call (duration 7 >= 5) -> 50% slow rate -> trips Open
+  let cb = match cb_allow_request(cb) { Result::Ok(x) => cb_record_call(x, true, 7), Result::Err(_) => cb }
+  assert cb_state_name(cb) == "Open"
+  assert cb_invariants_hold(cb)
+}
+
+fn run_seeded_breaker_traffic(seed: Int, steps: Int) : CircuitBreaker {
+  let rng = rng_from_seed(seed)
+  let cb = cb_new(default_cfg())
+  for i in 0..steps {
+    let s = rng_next_bool(rng)
+    let rng = s[0]
+    let d = rng_next_range(rng, 1, 12)
+    let rng = d[0]
+    let adm = cb_allow_request(cb)
+    let cb = match adm {
+      Result::Ok(x) => cb_record_call(x, s[1], d[1]),
+      Result::Err(_) => cb_advance_tick(cb, 2),
+    }
+  }
+  return cb
+}
+
+test property_seeded_breaker_replay {
+  let cb = run_seeded_breaker_traffic(404, 20)
+  assert cb_invariants_hold(cb)
+}
+
+test witness_reversible_strand_branches {
+  acquire_slot()
+  release_slot()
+  trip_open()
+  enter_half_open()
+  acquire_half_open_probe()
+  close_breaker()
+  assert BreakerState(6) == 0
+  assert TripCount(6) == 1
+  assert HalfOpenProbes(6) == 0
+}

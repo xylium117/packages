@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/symplectic"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Full symplectic & geometric ODE integrator suite: Velocity Verlet, Leapfrog, Forest-Ruth, Yoshida 4th/6th/8th order, and Implicit Midpoint with Hamiltonian drift bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["symplectic", "integrator", "verlet", "leapfrog", "yoshida", "forest-ruth", "hamiltonian", "ode"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/energy-laws" = { version = "1.0.0", path = "../energy-laws" }
+"@veyll/linalg-dense" = { version = "1.0.0", path = "../linalg-dense" }
+
+[constraints]
+NonNegativeSteps = "forall t: IntegrationSteps(t) >= 0"
+SymplecticDriftBounded = "forall t: EnergyDriftMicro(t) <= MaxDriftMicro(t)"
+PositiveStepSize = "forall t: StepSizeMicro(t) >= 1"
+JacobianDetPreserved = "forall t: PhaseVolumeErrorMicro(t) <= MaxVolumeErrorMicro(t)"

@@ -1,0 +1,92 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/reversible-ring`.
+
+use std::hash
+use src::lib
+
+fn push_n_samples(rb: ReversibleRing, n: Int) : ReversibleRing {
+  let cur = rb
+  for i in 1..(n + 1) {
+    let cur = ring_push_sample(cur, int_to_float(i * 10))
+  }
+  return cur
+}
+
+fn step_back_n(rb: ReversibleRing, n: Int) : ReversibleRing {
+  let cur = rb
+  for i in 0..n {
+    let cur = match ring_step_back(cur) {
+      Option::Some(prev) => prev,
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_exact_invertibility_and_chunked_spill {
+  let rb0 = ring_init(4, 2)
+  let rb5 = push_n_samples(rb0, 5)
+  assert ring_invariants_hold(rb5)
+  // Window holds [20.0, 30.0, 40.0, 50.0]
+  let w5 = ring_window(rb5)
+  assert w5.len() == 4
+  assert w5[0] == 20.0 && w5[3] == 50.0
+
+  // Push 1 more sample (60.0) -> evicts 20.0, triggers SpillChunk [10.0, 20.0]
+  let rb6 = ring_push_sample(rb5, 60.0)
+  assert rb6.spilled_chunks.len() == 1
+  assert rb6.spilled_chunks[0].samples.len() == 2
+  assert rb6.spilled_chunks[0].mean == 15.0
+
+  // Step back 1 restores exact rb5 state (including un-spilling chunk 0)
+  let back1 = match ring_step_back(rb6) {
+    Option::Some(p) => p,
+    Option::None => rb6,
+  }
+  assert back1.spilled_chunks.len() == 0
+  assert ring_digest(back1) == ring_digest(rb5)
+
+  // Step back all 5 remaining samples returns to empty ring
+  let back_all = step_back_n(back1, 5)
+  assert back_all.len == 0
+  assert back_all.next_seq == 0
+  assert ring_invariants_hold(back_all)
+}
+
+test property_watermark_checkpoints_and_sliding_stats {
+  let rb = ring_init(4, 2)
+  let rb = push_n_samples(rb, 3) // [10.0, 20.0, 30.0]
+  let rb = ring_checkpoint(rb, 101)
+  let digest_cp = ring_digest(rb)
+
+  let st = match ring_stats(rb) {
+    Result::Ok(s) => s,
+    Result::Err(_) => RingSummary { count: 0, sum: 0.0, mean: 0.0, variance: 0.0, stddev: 0.0, min_val: 0.0, max_val: 0.0 },
+  }
+  assert st.count == 3
+  assert st.mean == 20.0
+  assert st.min_val == 10.0 && st.max_val == 30.0
+
+  // Mutate further with spills
+  let rb_later = push_n_samples(rb, 5)
+  assert rb_later.spilled_chunks.len() == 2
+
+  // Restore to watermark 101
+  let restored = match ring_restore_checkpoint(rb_later, 101) {
+    Option::Some(r) => r,
+    Option::None => rb_later,
+  }
+  assert ring_digest(restored) == digest_cp
+  assert restored.spilled_chunks.len() == 0
+  assert ring_invariants_hold(restored)
+}
+
+test witness_reversible_ring_branches {
+  push_sample(1, 0)
+  push_sample(1, 0)
+  mark_checkpoint()
+  step_backward(-1, 0)
+  assert RingSeq(4) == 1
+  assert BufferedCount(4) == 1
+  assert CheckpointCount(4) == 1
+  assert UndoDepth(4) == 1
+}

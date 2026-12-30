@@ -1,0 +1,133 @@
+use std::collections
+use src::lib
+
+test reject_pkce_plain_downgrade {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "spa",
+        redirect_uri: "https://spa.test/cb",
+        confidential: false,
+        require_pkce: true,
+        allow_device_flow: false,
+        allow_token_exchange: false,
+    })
+    let res = start_auth_code_flow(
+        reg,
+        "s-plain",
+        "spa",
+        "https://spa.test/cb",
+        "csrf-plain",
+        "nonce-plain",
+        "raw-secret",
+        "plain",
+        "openid",
+        1000,
+        120
+    )
+    assert !res.ok
+    assert res.error_code == "PKCE_DOWNGRADE_REJECTED"
+}
+
+test reject_auth_code_replay_and_csrf_mismatch {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "spa",
+        redirect_uri: "https://spa.test/cb",
+        confidential: false,
+        require_pkce: true,
+        allow_device_flow: false,
+        allow_token_exchange: false,
+    })
+    let s = start_auth_code_flow(
+        reg,
+        "s-rep",
+        "spa",
+        "https://spa.test/cb",
+        "csrf-good",
+        "nonce-good",
+        "digest-1",
+        "S256",
+        "openid",
+        1000,
+        120
+    )
+    assert s.ok
+
+    let bad_csrf = exchange_auth_code(
+        s.registry,
+        "s-rep",
+        "spa",
+        s.access_token_id,
+        "csrf-attacker",
+        "digest-1",
+        1010
+    )
+    assert !bad_csrf.ok
+    assert bad_csrf.error_code == "CSRF_MISMATCH"
+
+    let ok_ex = exchange_auth_code(
+        s.registry,
+        "s-rep",
+        "spa",
+        s.access_token_id,
+        "csrf-good",
+        "digest-1",
+        1015
+    )
+    assert ok_ex.ok
+
+    let replay = exchange_auth_code(
+        ok_ex.registry,
+        "s-rep",
+        "spa",
+        s.access_token_id,
+        "csrf-good",
+        "digest-1",
+        1020
+    )
+    assert !replay.ok
+    assert replay.error_code == "AUTH_CODE_REPLAYED"
+}
+
+test reject_device_flow_slow_down_and_expired_auth_code {
+    let reg = new_oauth_registry()
+    let reg = register_client(reg, OAuthClient {
+        client_id: "cli",
+        redirect_uri: "http://localhost/cb",
+        confidential: false,
+        require_pkce: true,
+        allow_device_flow: true,
+        allow_token_exchange: false,
+    })
+    let dev = start_device_flow(reg, "dev-fast", "cli", "read", 1000, 300, 10)
+    assert dev.ok
+    let fast_poll = poll_device_token(dev.registry, "dev-fast", dev.access_token_id, 1003)
+    assert !fast_poll.ok
+    assert fast_poll.error_code == "SLOW_DOWN"
+
+    let s = start_auth_code_flow(
+        dev.registry,
+        "s-exp",
+        "cli",
+        "http://localhost/cb",
+        "csrf-exp",
+        "nonce-exp",
+        "dig-exp",
+        "S256",
+        "openid",
+        1000,
+        60
+    )
+    assert s.ok
+    let exp_ex = exchange_auth_code(
+        s.registry,
+        "s-exp",
+        "cli",
+        s.access_token_id,
+        "csrf-exp",
+        "dig-exp",
+        1100
+    )
+    assert !exp_ex.ok
+    assert exp_ex.error_code == "AUTH_CODE_EXPIRED"
+}

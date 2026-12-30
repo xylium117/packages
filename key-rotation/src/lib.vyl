@@ -1,0 +1,431 @@
+/// `@veyll/key-rotation` — KMS Key Lifecycle Engine (Weave).
+///
+/// Implements envelope encryption, automatic key rotation with dual-decrypt
+/// grace windows, immediate revocation, grace-window expiry sweeps, and
+/// complete KMS operation audit trails.
+
+use std::collections
+use std::crypto
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state ActiveKeys(t) : Int = 0
+state GraceKeys(t) : Int = 0
+state RevokedKeys(t) : Int = 0
+state RotationCount(t) : Int = 0
+
+constraint NonNegativeActiveKeys {
+  forall t: ActiveKeys(t) >= 0
+}
+
+constraint NonNegativeGraceKeys {
+  forall t: GraceKeys(t) >= 0
+}
+
+constraint NonNegativeRevokedKeys {
+  forall t: RevokedKeys(t) >= 0
+}
+
+constraint NonNegativeRotations {
+  forall t: RotationCount(t) >= 0
+}
+
+branch create_key_op() {
+  commit ~> ActiveKeys(t + 1) = ActiveKeys(t) + 1
+  revert ~> ActiveKeys(t + 1) = ActiveKeys(t)
+}
+
+branch rotate_key_op() {
+  commit ~> GraceKeys(t + 1) = GraceKeys(t) + 1
+  commit ~> RotationCount(t + 1) = RotationCount(t) + 1
+  revert ~> GraceKeys(t + 1) = GraceKeys(t)
+  revert ~> RotationCount(t + 1) = RotationCount(t)
+}
+
+branch revoke_key_op() {
+  commit ~> RevokedKeys(t + 1) = RevokedKeys(t) + 1
+  revert ~> RevokedKeys(t + 1) = RevokedKeys(t)
+}
+
+branch expire_grace_op() {
+  commit ~> GraceKeys(t + 1) = max(0, GraceKeys(t) - 1)
+  revert ~> GraceKeys(t + 1) = GraceKeys(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum KeyLifecycle {
+  Active,
+  GraceDecryptOnly,
+  Revoked,
+  Expired,
+}
+
+pub enum KmsError {
+  KeyAlreadyExists,
+  KeyNotFound,
+  NoActiveVersion,
+  KeyRevokedOrExpired,
+  InvalidTimestamp,
+  IntegrityMismatch,
+}
+
+pub struct KmsKeyVersion {
+  key_id: String,
+  version: Int,
+  material_tag: String,
+  lifecycle: KeyLifecycle,
+  created_at: Int,
+  grace_until: Int,
+}
+
+pub struct EnvelopeCiphertext {
+  key_id: String,
+  key_version: Int,
+  wrapped_dek: String,
+  ciphertext: String,
+}
+
+pub struct KmsAuditEvent {
+  ts: Int,
+  key_id: String,
+  version: Int,
+  op: String,
+  allowed: Bool,
+}
+
+pub struct KmsEngine {
+  keys: List<KmsKeyVersion>,
+  audit_log: List<KmsAuditEvent>,
+  grace_window_ticks: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn is_active_lifecycle(lc: KeyLifecycle) : Bool {
+  match lc {
+    KeyLifecycle::Active => true,
+    _ => false,
+  }
+}
+
+fn is_decryptable_lifecycle(lc: KeyLifecycle, now_ts: Int, grace_until: Int) : Bool {
+  match lc {
+    KeyLifecycle::Active => true,
+    KeyLifecycle::GraceDecryptOnly => now_ts <= grace_until,
+    KeyLifecycle::Revoked => false,
+    KeyLifecycle::Expired => false,
+  }
+}
+
+fn find_active_key_idx(keys: List<KmsKeyVersion>, key_id: String) : Int {
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i].key_id == key_id {
+      if is_active_lifecycle(keys[i].lifecycle) {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+fn find_key_version_idx(keys: List<KmsKeyVersion>, key_id: String, version: Int) : Int {
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i].key_id == key_id {
+      if keys[i].version == version {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+fn key_exists(keys: List<KmsKeyVersion>, key_id: String) : Bool {
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i].key_id == key_id {
+      return true
+    }
+  }
+  return false
+}
+
+fn max_version_for_key(keys: List<KmsKeyVersion>, key_id: String) : Int {
+  let mv = 0
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i].key_id == key_id {
+      if keys[i].version > mv {
+        let mv = keys[i].version
+      }
+    }
+  }
+  return mv
+}
+
+// ── Core KMS Operations ────────────────────────────────────────────────────
+
+/// Create a new KMS engine with `grace_window_ticks` for dual-decrypt rotation.
+pub fn kms_new(grace_window_ticks: Int) : KmsEngine {
+  return KmsEngine {
+    keys: [],
+    audit_log: [],
+    grace_window_ticks: max(1, grace_window_ticks),
+  }
+}
+
+/// Provision version 1 of `key_id` in `Active` state.
+pub fn kms_create_key(kms: KmsEngine, key_id: String, now_ts: Int) : Result<KmsEngine, KmsError> {
+  if now_ts < 0 {
+    return Result::Err(KmsError::InvalidTimestamp)
+  }
+  if key_exists(kms.keys, key_id) {
+    return Result::Err(KmsError::KeyAlreadyExists)
+  }
+  let kv = KmsKeyVersion {
+    key_id: key_id,
+    version: 1,
+    material_tag: "KMAT:" + key_id + ":v1:" + fmt_int(now_ts),
+    lifecycle: KeyLifecycle::Active,
+    created_at: now_ts,
+    grace_until: 0,
+  }
+  let ev = KmsAuditEvent {
+    ts: now_ts,
+    key_id: key_id,
+    version: 1,
+    op: "CREATE",
+    allowed: true,
+  }
+  return Result::Ok(KmsEngine {
+    keys: push(kms.keys, kv),
+    audit_log: push(kms.audit_log, ev),
+    grace_window_ticks: kms.grace_window_ticks,
+  })
+}
+
+/// Envelope-encrypt `plaintext` using the current `Active` version of `key_id`.
+pub fn kms_encrypt_envelope(
+kms: KmsEngine,
+key_id: String,
+plaintext: String,
+now_ts: Int
+) : Result<(KmsEngine, EnvelopeCiphertext), KmsError> {
+  if now_ts < 0 {
+    return Result::Err(KmsError::InvalidTimestamp)
+  }
+  let idx = find_active_key_idx(kms.keys, key_id)
+  if idx < 0 {
+    return Result::Err(KmsError::NoActiveVersion)
+  }
+  let kv = kms.keys[idx]
+  let env = EnvelopeCiphertext {
+    key_id: key_id,
+    key_version: kv.version,
+    wrapped_dek: "WDEK(" + kv.material_tag + ")",
+    ciphertext: "ENC(" + fmt_int(kv.version) + "):" + plaintext,
+  }
+  let ev = KmsAuditEvent {
+    ts: now_ts,
+    key_id: key_id,
+    version: kv.version,
+    op: "ENCRYPT",
+    allowed: true,
+  }
+  let next_kms = KmsEngine {
+    keys: kms.keys,
+    audit_log: push(kms.audit_log, ev),
+    grace_window_ticks: kms.grace_window_ticks,
+  }
+  return Result::Ok((next_kms, env))
+}
+
+/// Envelope-decrypt `env` if the referenced key version is `Active` or within its `GraceDecryptOnly` window.
+pub fn kms_decrypt_envelope(
+kms: KmsEngine,
+env: EnvelopeCiphertext,
+now_ts: Int
+) : Result<(KmsEngine, String), KmsError> {
+  if now_ts < 0 {
+    return Result::Err(KmsError::InvalidTimestamp)
+  }
+  let idx = find_key_version_idx(kms.keys, env.key_id, env.key_version)
+  if idx < 0 {
+    return Result::Err(KmsError::KeyNotFound)
+  }
+  let kv = kms.keys[idx]
+  if !is_decryptable_lifecycle(kv.lifecycle, now_ts, kv.grace_until) {
+    return Result::Err(KmsError::KeyRevokedOrExpired)
+  }
+  let expected_dek = "WDEK(" + kv.material_tag + ")"
+  if env.wrapped_dek != expected_dek {
+    return Result::Err(KmsError::IntegrityMismatch)
+  }
+  let prefix = "ENC(" + fmt_int(kv.version) + "):"
+  let plen = prefix.len()
+  if env.ciphertext.len() < plen {
+    return Result::Err(KmsError::IntegrityMismatch)
+  }
+  let pt = str_slice_chars(env.ciphertext, plen, env.ciphertext.len())
+  let ev = KmsAuditEvent {
+    ts: now_ts,
+    key_id: env.key_id,
+    version: env.key_version,
+    op: "DECRYPT",
+    allowed: true,
+  }
+  let next_kms = KmsEngine {
+    keys: kms.keys,
+    audit_log: push(kms.audit_log, ev),
+    grace_window_ticks: kms.grace_window_ticks,
+  }
+  return Result::Ok((next_kms, pt))
+}
+
+/// Rotate `key_id`: demote existing `Active` version to `GraceDecryptOnly` and activate `version + 1`.
+pub fn kms_rotate_key(
+kms: KmsEngine,
+key_id: String,
+now_ts: Int
+) : Result<(KmsEngine, Int), KmsError> {
+  if now_ts < 0 {
+    return Result::Err(KmsError::InvalidTimestamp)
+  }
+  if !key_exists(kms.keys, key_id) {
+    return Result::Err(KmsError::KeyNotFound)
+  }
+  let next_keys = kms.keys
+  let a_idx = find_active_key_idx(next_keys, key_id)
+  if a_idx >= 0 {
+    let old = next_keys[a_idx]
+    let demoted = KmsKeyVersion {
+      key_id: old.key_id,
+      version: old.version,
+      material_tag: old.material_tag,
+      lifecycle: KeyLifecycle::GraceDecryptOnly,
+      created_at: old.created_at,
+      grace_until: now_ts + kms.grace_window_ticks,
+    }
+    let next_keys = list_set(next_keys, a_idx, demoted)
+  }
+  let new_ver = max_version_for_key(next_keys, key_id) + 1
+  let fresh = KmsKeyVersion {
+    key_id: key_id,
+    version: new_ver,
+    material_tag: "KMAT:" + key_id + ":v" + fmt_int(new_ver) + ":" + fmt_int(now_ts),
+    lifecycle: KeyLifecycle::Active,
+    created_at: now_ts,
+    grace_until: 0,
+  }
+  let ev = KmsAuditEvent {
+    ts: now_ts,
+    key_id: key_id,
+    version: new_ver,
+    op: "ROTATE",
+    allowed: true,
+  }
+  let next_kms = KmsEngine {
+    keys: push(next_keys, fresh),
+    audit_log: push(kms.audit_log, ev),
+    grace_window_ticks: kms.grace_window_ticks,
+  }
+  return Result::Ok((next_kms, new_ver))
+}
+
+/// Immediately revoke a specific `(key_id, version)`, blocking all future encrypt/decrypt operations.
+pub fn kms_revoke_key(
+kms: KmsEngine,
+key_id: String,
+version: Int,
+now_ts: Int
+) : Result<KmsEngine, KmsError> {
+  let idx = find_key_version_idx(kms.keys, key_id, version)
+  if idx < 0 {
+    return Result::Err(KmsError::KeyNotFound)
+  }
+  let old = kms.keys[idx]
+  let revoked = KmsKeyVersion {
+    key_id: old.key_id,
+    version: old.version,
+    material_tag: old.material_tag,
+    lifecycle: KeyLifecycle::Revoked,
+    created_at: old.created_at,
+    grace_until: 0,
+  }
+  let ev = KmsAuditEvent {
+    ts: now_ts,
+    key_id: key_id,
+    version: version,
+    op: "REVOKE",
+    allowed: true,
+  }
+  return Result::Ok(KmsEngine {
+    keys: list_set(kms.keys, idx, revoked),
+    audit_log: push(kms.audit_log, ev),
+    grace_window_ticks: kms.grace_window_ticks,
+  })
+}
+
+/// Sweep any `GraceDecryptOnly` keys whose `grace_until < now_ts` into `Expired`.
+pub fn kms_sweep_expired_grace(kms: KmsEngine, now_ts: Int) : (KmsEngine, Int) {
+  let next_keys : List<KmsKeyVersion> = []
+  let expired_count = 0
+  let n = kms.keys.len()
+  for i in 0..n {
+    let kv = kms.keys[i]
+    let is_grace = match kv.lifecycle {
+      KeyLifecycle::GraceDecryptOnly => true,
+      _ => false,
+    }
+    if is_grace && now_ts > kv.grace_until {
+      let expired_count = expired_count + 1
+      let next_keys = push(next_keys, KmsKeyVersion {
+        key_id: kv.key_id,
+        version: kv.version,
+        material_tag: kv.material_tag,
+        lifecycle: KeyLifecycle::Expired,
+        created_at: kv.created_at,
+        grace_until: kv.grace_until,
+      })
+    } else {
+      let next_keys = push(next_keys, kv)
+    }
+  }
+  return (KmsEngine {
+    keys: next_keys,
+    audit_log: kms.audit_log,
+    grace_window_ticks: kms.grace_window_ticks,
+  }, expired_count)
+}
+
+/// Verify structural invariants of the KMS engine.
+pub fn kms_invariants_hold(kms: KmsEngine) : Bool {
+  if kms.grace_window_ticks < 1 {
+    return false
+  }
+  return true
+}

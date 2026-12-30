@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/merkle-log"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "RFC 6962 / tlog-style transparency log engine with signed tree heads (STH), inclusion & consistency proofs, and split-view-detecting witness gossip."
+license = "MIT OR Apache-2.0"
+keywords = ["transparency-log", "merkle-log", "rfc6962", "tlog", "signed-tree-head", "witness-gossip", "consistency-proof"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@core/merkle-tree" = { version = "1.0.0", path = "../merkle-tree" }
+
+[constraints]
+NonNegativeLogSize = "forall t: LogTreeSize(t) >= 0"
+MonotonicLogAppend = "forall t: LogTreeSize(t) >= PrevLogTreeSize(t)"
+ValidSignedTreeHead = "forall t: SthValid(t) == 1"
+WitnessQuorumMet = "forall t: WitnessCount(t) >= RequiredWitnesses(t)"

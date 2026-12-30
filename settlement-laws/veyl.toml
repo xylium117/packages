@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/settlement-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "T+0/T+1/T+2 DvP and PvP finality windows, fail-to-deliver penalties, corporate action adjustments, cutoff calendars, and irrevocable finality invariants."
+license = "MIT OR Apache-2.0"
+keywords = ["settlement", "dvp", "pvp", "finality", "ftd", "clearing"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+SettlementAfterTrade = "forall t: SettlementTick(t) >= TradeTick(t)"
+SettlementCycleBounded = "forall t: SettlementCycle(t) >= 0 && SettlementCycle(t) <= 2"
+DvPAtomicParity = "forall t: DvPMatched(t) == 0 || CashDelivered(t) == AssetDelivered(t)"
+FinalityIrrevocable = "forall t: Finalized(t) == 0 || Finalized(t) == 1"
+FtdPenaltyNonNegative = "forall t: FtdPenaltyAccrued(t) >= 0 && FailDays(t) >= 0"
+CutoffWindowRespected = "forall t: SubmissionTick(t) <= CutoffTick(t)"
+NonNegativeDelivered = "forall t: CashDelivered(t) >= 0 && AssetDelivered(t) >= 0"
+CorpActionBounded = "forall t: CorpActionAdj(t) >= -1000000"

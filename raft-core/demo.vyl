@@ -1,0 +1,23 @@
+/// Runnable example for `@veyll/raft-core`.
+
+use src::lib
+
+fn main() : Int {
+  let n0 = raft_node_new(1, [1, 2, 3, 4, 5])
+  let n1 = start_pre_vote(n0)
+  let n2 = receive_pre_vote(n1, 2, true)
+  let n3 = receive_pre_vote(n2, 3, true)
+  let n4 = receive_vote(n3, 2, 1, true)
+  let n5 = receive_vote(n4, 3, 1, true)
+  let n6 = match leader_append(n5, 100, false) {
+    Option::Some(x) => x,
+    Option::None => n5
+  }
+  let n7 = match leader_advance_commit(n6, [1, 2, 3], 1) {
+    Option::Some(x) => x,
+    Option::None => n6
+  }
+  let ri = read_index_linearizable(n7, [1, 2, 4])
+  assert ri.is_some()
+  return 0
+}

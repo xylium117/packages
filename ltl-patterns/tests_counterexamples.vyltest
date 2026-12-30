@@ -1,0 +1,69 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/ltl-patterns`.
+
+use std::temporal
+use src::lib
+
+branch adversarial_safety_breach() {
+  commit ~> SafetyHolds(t + 1) = 0
+  revert ~> SafetyHolds(t + 1) = SafetyHolds(t)
+}
+
+branch adversarial_liveness_timeout() {
+  commit ~> PendingTicks(t + 1) = MaxResponseTicks(t) + 1
+  revert ~> PendingTicks(t + 1) = PendingTicks(t)
+}
+
+branch adversarial_dwyer_precedence_break() {
+  commit ~> EffectWithoutCause(t + 1) = 1
+  revert ~> EffectWithoutCause(t + 1) = EffectWithoutCause(t)
+}
+
+test pruned_temporal_violations {
+  adversarial_safety_breach()
+  assert SafetyHolds(1) == 1
+  adversarial_liveness_timeout()
+  assert PendingTicks(2) == 0
+  adversarial_dwyer_precedence_break()
+  assert EffectWithoutCause(3) == 0
+}
+
+test counterexamples_ltl_mtl_failures {
+  assert !ltl_always([true, false, true])
+  assert !ltl_eventually([false, false, false])
+  assert !ltl_until([true, false, false], [false, false, true])
+  assert !ltl_until([true, true, true], [false, false, false])
+  assert !ltl_release([false, false, false], [true, false, true])
+  assert !mtl_bounded_eventually([false, false, false, true], 0, 2)
+  assert !mtl_bounded_until([true, true, true, false], [false, false, false, true], 0, 2)
+  assert !ltl_leads_to_bounded([true, false, false, false], [false, false, false, true], 2)
+}
+
+test counterexamples_dwyer_ctl_and_lasso_failures {
+  assert !dwyer_absence_global([false, true, false])
+  assert !dwyer_absence_between([false, true, false, false], [true, false, false, false], [false, false, false, true])
+  assert !dwyer_universality_after([true, true, false, true], [false, true, false, false])
+  assert !dwyer_precedence_global([false, false, true, false], [false, true, false, false])
+  assert !dwyer_bounded_existence_global([true, true, true], 2)
+
+  assert !ctl_ef_reachable([[false, false], [false, false]])
+  assert !ctl_af_inevitable([[false, true], [false, false]])
+
+  let bad_ce_both = CounterexampleWitness {
+    prefix_len: 2,
+    lasso_start: 1,
+    lasso_len: 1,
+    violates_safety: true,
+    violates_liveness: true,
+  }
+  assert !counterexample_is_minimal_lasso(bad_ce_both)
+
+  let bad_lasso_out_of_bounds = CounterexampleWitness {
+    prefix_len: 2,
+    lasso_start: 5,
+    lasso_len: 2,
+    violates_safety: false,
+    violates_liveness: true,
+  }
+  assert !counterexample_is_minimal_lasso(bad_lasso_out_of_bounds)
+  assert !trajectory_progress_valid([0, 3, 2, 2], 1, 2)
+}

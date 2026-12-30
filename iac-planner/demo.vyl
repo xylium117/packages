@@ -1,0 +1,28 @@
+use src::lib
+
+pub fn run_demo() : Int {
+  let ws = new_workspace()
+  let lk = acquire_lock(ws, "ci-runner", "tok-1", 1000, 30000)
+  let ws = lk.workspace
+
+  let vpc = make_resource("vpc-main", "aws_vpc", ["cidr"], map_set(map_new(), "cidr", "10.0.0.0/16"), [], true)
+  let subnet = make_resource("subnet-a", "aws_subnet", ["cidr"], map_set(map_new(), "cidr", "10.0.1.0/24"), ["vpc-main"], false)
+  let db = make_resource("db-primary", "aws_rds", ["engine"], map_set(map_new(), "engine", "postgres"), ["subnet-a"], false)
+
+  let desired: Map<String, InfraResource> = map_new()
+  let desired = map_set(desired, "vpc-main", vpc)
+  let desired = map_set(desired, "subnet-a", subnet)
+  let desired = map_set(desired, "db-primary", db)
+  let ids = ["db-primary", "subnet-a", "vpc-main"]
+
+  let plan = build_plan(ws, desired, ids, map_new(), 5)
+  let res = apply_plan(ws, plan, desired, ids, "ci-runner", "tok-1", 2000)
+  let ws = res.workspace
+  let rel = release_lock(ws, "ci-runner", "tok-1")
+  let ws = rel.workspace
+  return ws.resource_ids.len()
+}
+
+test demo_iac_planner {
+  assert run_demo() == 3
+}

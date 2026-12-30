@@ -1,0 +1,292 @@
+/// `@veyll/schema-laws` — Formal Schema Evolution & JSON Contract Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::json` and `std::collections`.
+/// Covers:
+/// - Backward, Forward, and Full schema-evolution compatibility
+/// - Required-field preservation & default-value safety
+/// - Type-widening legality
+/// - Enum monotonicity
+/// - Strict JSON payload contract validation
+
+use std::collections
+use std::json
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum FieldType {
+  NullType,
+  BoolType,
+  IntType,
+  NumberType,
+  StringType,
+  ArrayType,
+  ObjectType,
+}
+
+pub enum CompatMode {
+  Backward,
+  Forward,
+  Full,
+}
+
+pub struct FieldSpec {
+  name: String,
+  field_type: FieldType,
+  required: Bool,
+  has_default: Bool,
+  enum_values: StringSet,
+}
+
+pub struct SchemaSpec {
+  name: String,
+  version: Int,
+  additional_properties: Bool,
+  fields: List<FieldSpec>,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state BackwardBreaks(t) : Int = 0
+state ForwardBreaks(t) : Int = 0
+state DroppedRequiredFields(t) : Int = 0
+state IllegalTypeNarrowing(t) : Int = 0
+state RemovedEnumVariants(t) : Int = 0
+state ContractViolations(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Backward-compatible evolution: new readers must accept all old-schema payloads.
+constraint BackwardCompatibilityPreserved {
+  forall t: BackwardBreaks(t) == 0
+}
+
+/// Forward-compatible evolution: old readers must accept all new-schema payloads.
+constraint ForwardCompatibilityPreserved {
+  forall t: ForwardBreaks(t) == 0
+}
+
+/// Required fields cannot be silently dropped across compatible revisions.
+constraint RequiredFieldsPreserved {
+  forall t: DroppedRequiredFields(t) == 0
+}
+
+/// Field type changes must be strictly widening (never narrowing).
+constraint TypeWideningOnly {
+  forall t: IllegalTypeNarrowing(t) == 0
+}
+
+/// Enum variants must evolve monotonically without breaking existing readers.
+constraint EnumMonotonicity {
+  forall t: RemovedEnumVariants(t) == 0
+}
+
+/// JSON payloads must strictly conform to the active schema contract.
+constraint StrictJsonContractValid {
+  forall t: ContractViolations(t) == 0
+}
+
+// ── Pure Schema Evolution & JSON Contract Evaluators ──────────────────────
+
+fn field_type_code(t: FieldType) : Int {
+  return match t {
+    FieldType::NullType => 0,
+    FieldType::BoolType => 1,
+    FieldType::IntType => 2,
+    FieldType::NumberType => 3,
+    FieldType::StringType => 4,
+    FieldType::ArrayType => 5,
+    FieldType::ObjectType => 6,
+  }
+}
+
+/// Return true if changing from `old_t` to `new_t` is identical or legal type widening.
+pub fn type_widening_legal(old_t: FieldType, new_t: FieldType) : Bool {
+  let oc = field_type_code(old_t)
+  let nc = field_type_code(new_t)
+  if oc == nc {
+    return true
+  }
+  // Int -> Number is legal numeric widening
+  if oc == 2 && nc == 3 {
+    return true
+  }
+  return false
+}
+
+/// Verify enum evolution legality under `mode`.
+pub fn enum_evolution_legal(
+old_vals: StringSet,
+new_vals: StringSet,
+mode: CompatMode
+) : Bool {
+  let old_empty = strset_len(old_vals) == 0
+  let new_empty = strset_len(new_vals) == 0
+  if old_empty && new_empty {
+    return true
+  }
+  if old_empty != new_empty {
+    return false
+  }
+  return match mode {
+    CompatMode::Backward => strset_is_subset(old_vals, new_vals),
+    CompatMode::Forward => strset_is_subset(new_vals, old_vals),
+    CompatMode::Full => strset_is_subset(old_vals, new_vals) && strset_is_subset(new_vals, old_vals),
+  }
+}
+
+fn find_field(fields: List<FieldSpec>, name: String) : Option<FieldSpec> {
+  let n = fields.len()
+  for i in 0..n {
+    if fields[i].name == name {
+      return Option::Some(fields[i])
+    }
+  }
+  return Option::None
+}
+
+/// Check schema evolution compatibility between `old_s` and `new_s` under `mode`.
+pub fn schema_evolution_compatible(
+old_s: SchemaSpec,
+new_s: SchemaSpec,
+mode: CompatMode
+) : Bool {
+  let check_backward = match mode {
+    CompatMode::Backward => true,
+    CompatMode::Full => true,
+    CompatMode::Forward => false,
+  }
+  let check_forward = match mode {
+    CompatMode::Forward => true,
+    CompatMode::Full => true,
+    CompatMode::Backward => false,
+  }
+
+  // Check every field in old_s against new_s
+  let n_old = old_s.fields.len()
+  for i in 0..n_old {
+    let f_old = old_s.fields[i]
+    let f_new_opt = find_field(new_s.fields, f_old.name)
+    if f_new_opt.is_none() {
+      // Removing a required field breaks forward compatibility (old reader expects it)
+      if check_forward && f_old.required {
+        return false
+      }
+      // Removing a field when new_s forbids additional_properties breaks backward compatibility
+      if check_backward && !new_s.additional_properties {
+        return false
+      }
+    } else {
+      let f_new = match f_new_opt {
+        Option::Some(v) => v,
+        Option::None => f_old,
+      }
+      if !type_widening_legal(f_old.field_type, f_new.field_type) {
+        return false
+      }
+      if !enum_evolution_legal(f_old.enum_values, f_new.enum_values, mode) {
+        return false
+      }
+      if check_backward && !f_old.required && f_new.required && !f_new.has_default {
+        return false
+      }
+      if check_forward && f_old.required && !f_new.required {
+        return false
+      }
+    }
+  }
+
+  // Check newly added fields in new_s
+  let n_new = new_s.fields.len()
+  for j in 0..n_new {
+    let f_new = new_s.fields[j]
+    let f_old_opt = find_field(old_s.fields, f_new.name)
+    if f_old_opt.is_none() {
+      // Backward: new schema cannot add a required field without a default
+      if check_backward && f_new.required && !f_new.has_default {
+        return false
+      }
+      // Forward: old schema with additional_properties=false rejects new fields
+      if check_forward && !old_s.additional_properties {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+fn value_matches_field(val: JsonValue, spec: FieldSpec) : Bool {
+  let type_ok = match spec.field_type {
+    FieldType::NullType => json_is_null(val),
+    FieldType::BoolType => json_as_bool(val).is_some(),
+    FieldType::IntType => json_as_num(val).is_some(),
+    FieldType::NumberType => json_as_num(val).is_some(),
+    FieldType::StringType => json_as_str(val).is_some(),
+    FieldType::ArrayType => match val {
+      JsonValue::Array(_) => true,
+      _ => false,
+    },
+    FieldType::ObjectType => match val {
+      JsonValue::Object(_) => true,
+      _ => false,
+    },
+  }
+  if !type_ok {
+    return false
+  }
+  if strset_len(spec.enum_values) > 0 {
+    return match json_as_str(val) {
+      Option::Some(s) => strset_contains(spec.enum_values, s),
+      Option::None => false,
+    }
+  }
+  return true
+}
+
+/// Parse `raw_json` and validate it strictly against `schema`.
+pub fn validate_json_payload(schema: SchemaSpec, raw_json: String) : Bool {
+  let parsed = json_parse(raw_json)
+  let root = match parsed {
+    Result::Ok(v) => v,
+    Result::Err(_) => JsonValue::Null,
+  }
+  if parsed.is_err() {
+    return false
+  }
+  let is_obj = match root {
+    JsonValue::Object(_) => true,
+    _ => false,
+  }
+  if !is_obj {
+    return false
+  }
+
+  let n = schema.fields.len()
+  for i in 0..n {
+    let spec = schema.fields[i]
+    let v_opt = json_get(root, spec.name)
+    if v_opt.is_none() {
+      if spec.required {
+        return false
+      }
+    } else {
+      let v = match v_opt {
+        Option::Some(inner) => inner,
+        Option::None => JsonValue::Null,
+      }
+      if !value_matches_field(v, spec) {
+        return false
+      }
+    }
+  }
+
+  if !schema.additional_properties {
+    let keys = json_object_keys(root)
+    let m = keys.len()
+    for j in 0..m {
+      if find_field(schema.fields, keys[j]).is_none() {
+        return false
+      }
+    }
+  }
+  return true
+}

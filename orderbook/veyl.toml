@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/orderbook"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Institutional CLOB matching engine (limit/market/IOC/FOK/iceberg/stop orders, auctions, halts, STP, L2/L3 market-data feed)."
+license = "MIT OR Apache-2.0"
+keywords = ["orderbook", "clob", "matching-engine", "stp", "auction", "iceberg", "l2"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/order-rules" = { version = "1.0.0", path = "../order-rules" }
+"@core/priority-timeline" = { version = "1.0.0", path = "../priority-timeline" }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+
+[constraints]
+NonCrossedBook = "forall t: BestBidPx(t) < BestAskPx(t)"
+BookHaltedBinary = "forall t: BookHalted(t) == 0 || BookHalted(t) == 1"
+NonNegativeBookQty = "forall t: TotalBidQty(t) >= 0 && TotalAskQty(t) >= 0 && ExecutedQty(t) >= 0"
+PositiveOrderSeq = "forall t: NextOrderSeq(t) >= 1"

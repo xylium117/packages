@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/anomaly-guard"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic streaming anomaly detector (EWMA, CUSUM, MAD, seasonal decomposition) with alert deduplication."
+license = "MIT OR Apache-2.0"
+keywords = ["anomaly-detection", "ewma", "cusum", "mad", "seasonal", "streaming", "dedup"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@core/reversible-ring" = { version = "1.0.0", path = "../reversible-ring" }
+"@veyll/sla-bounds" = { version = "1.0.0", path = "../sla-bounds" }
+
+[constraints]
+NonNegativeSamples = "forall t: SamplesProcessed(t) >= 0"
+NonNegativeAlerts = "forall t: AlertsEmitted(t) >= 0"
+NonNegativeSuppressed = "forall t: SuppressedAlerts(t) >= 0"
+SlaBreachBounded = "forall t: SlaBreaches(t) == 0"

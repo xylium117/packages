@@ -1,0 +1,83 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/order-rules`.
+
+use std::decimal
+use std::state_machine
+use src::lib
+
+branch submit_aligned_order(bid: Int, ask: Int, px: Int, qty: Int) {
+  commit ~> BestBid(t + 1) = bid
+  commit ~> BestAsk(t + 1) = ask
+  commit ~> OrderPrice(t + 1) = px
+  commit ~> OrderQty(t + 1) = qty
+  revert ~> BestBid(t + 1) = BestBid(t)
+  revert ~> BestAsk(t + 1) = BestAsk(t)
+  revert ~> OrderPrice(t + 1) = OrderPrice(t)
+  revert ~> OrderQty(t + 1) = OrderQty(t)
+}
+
+test witness_temporal_order_and_book {
+  submit_aligned_order(10000, 10015, 10005, 50)
+  assert BestBid(1) == 10000
+  assert BestAsk(1) == 10015
+  assert OrderPrice(1) == 10005
+  assert OrderQty(1) == 50
+}
+
+test witness_priority_stp_collar_and_circuit_fsm {
+  let top = BookTop {
+    best_bid: decimal_cents(9995),
+    best_ask: decimal_cents(10005),
+    tick_size: decimal_cents(5),
+    lot_size: 10,
+  }
+  assert book_non_crossed(top)
+  assert price_tick_aligned(decimal_cents(10005), top.tick_size)
+  assert qty_lot_aligned(100, top.lot_size)
+
+  let o1 = LimitOrder {
+    order_id: 1,
+    trader_id: 10,
+    side: OrderSide::Buy,
+    price: decimal_cents(10000),
+    qty: 100,
+    timestamp_ns: 1000,
+  }
+  let o2 = LimitOrder {
+    order_id: 2,
+    trader_id: 20,
+    side: OrderSide::Buy,
+    price: decimal_cents(10000),
+    qty: 100,
+    timestamp_ns: 1050,
+  }
+  let o3 = LimitOrder {
+    order_id: 3,
+    trader_id: 10,
+    side: OrderSide::Sell,
+    price: decimal_cents(10000),
+    qty: 50,
+    timestamp_ns: 1100,
+  }
+  assert price_time_beats(o1, o2)
+  assert self_trade_detected(o1, o3)
+  assert !self_trade_detected(o2, o3)
+
+  let alloc = pro_rata_allocation(100, [300, 100])
+  assert alloc[0] + alloc[1] == 100
+  assert auction_within_collar(decimal_cents(10500), decimal_cents(10000), 1000)
+
+  let m0 = market_circuit_fsm()
+  assert can_submit_order(m0)
+  let m1 = match fsm_step(m0, "open_market") {
+    Result::Ok(v) => v,
+    Result::Err(_) => m0,
+  }
+  assert fsm_state(m1) == "Continuous"
+  assert can_submit_order(m1)
+  let m2 = match fsm_step(m1, "circuit_trip") {
+    Result::Ok(v) => v,
+    Result::Err(_) => m1,
+  }
+  assert fsm_state(m2) == "Halted"
+  assert !can_submit_order(m2)
+}

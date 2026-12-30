@@ -1,0 +1,98 @@
+/// `@veyll/outbox-laws` — Formal Transactional Outbox & Inbox Idempotence Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::collections` and `std::temporal`.
+
+use std::collections
+use std::temporal
+
+// ── Domain Structures ──────────────────────────────────────────────────────
+
+pub struct OutboxEvent {
+  event_id: Int,
+  ordering_key: String,
+  seq_no: Int,
+  db_committed: Bool,
+  outbox_written: Bool,
+  attempts: Int,
+  max_attempts: Int,
+  routed_to_dlq: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state DbCommitted(t) : Int = 10
+state OutboxStaged(t) : Int = 10
+state DeliveryAttempts(t) : Int = 1
+state MaxDeliveryBound(t) : Int = 5
+state DuplicateProcessed(t) : Int = 0
+state OutOfOrderCount(t) : Int = 0
+state DlqLostMessages(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Commit-implies-publish atomicity: every DB commit stages an outbox record in the same tx.
+constraint CommitImpliesPublish {
+  forall t: OutboxStaged(t) == DbCommitted(t)
+}
+
+/// At-least-once delivery attempts remain within `[1, MaxDeliveryBound]`.
+constraint DeliveryWithinBounds {
+  forall t: DeliveryAttempts(t) >= 1 && DeliveryAttempts(t) <= MaxDeliveryBound(t)
+}
+
+/// Inbox deduplication ensures zero duplicate side-effects are processed.
+constraint InboxDedupIdempotent {
+  forall t: DuplicateProcessed(t) == 0
+}
+
+/// Per-key sequence numbers are never delivered out of order.
+constraint OrderingKeyPreserved {
+  forall t: OutOfOrderCount(t) == 0
+}
+
+/// Poison-pill messages exhausting retries are routed to DLQ with zero loss.
+constraint DlqNoMessageLoss {
+  forall t: DlqLostMessages(t) == 0
+}
+
+// ── Pure Domain Calculators & Outbox/Inbox Validators ─────────────────────
+
+/// Verify commit-implies-publish atomicity for a single `OutboxEvent`.
+pub fn outbox_atomicity_valid(e: OutboxEvent) : Bool {
+  return e.db_committed == e.outbox_written
+}
+
+/// Verify at-least-once delivery bounds (either within `max_attempts` or routed to DLQ).
+pub fn at_least_once_within_bound(e: OutboxEvent) : Bool {
+  if e.attempts < 1 || e.max_attempts < 1 {
+    return false
+  }
+  return e.attempts <= e.max_attempts || e.routed_to_dlq
+}
+
+pub struct DedupResult {
+  next_seen: IntSet,
+  should_apply: Bool,
+}
+
+/// Idempotent inbox deduplication: returns `DedupResult { next_seen, should_apply }`.
+pub fn inbox_dedup_process(seen: IntSet, event_id: Int) : DedupResult {
+  if set_contains(seen, event_id) {
+    return DedupResult { next_seen: seen, should_apply: false }
+  } else {
+    return DedupResult { next_seen: set_insert(seen, event_id), should_apply: true }
+  }
+}
+
+/// Verify per-key sequence numbers are strictly increasing.
+pub fn ordering_key_monotonic(seq_trace: List<Int>) : Bool {
+  return is_strictly_increasing(seq_trace)
+}
+
+/// Verify DLQ routing guarantee: exceeding `max_attempts` mandates `routed_to_dlq == true`.
+pub fn dlq_routing_valid(e: OutboxEvent) : Bool {
+  if e.attempts > e.max_attempts {
+    return e.routed_to_dlq
+  }
+  return true
+}

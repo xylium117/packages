@@ -1,0 +1,220 @@
+/// `@veyll/inbox-dedup` — Idempotent Message Deduplicator (Strand).
+///
+/// Implements idempotent message ingestion with sliding nonce windows,
+/// BLAKE3 payload-hash verification (`std::hash`), conflicting-retry detection,
+/// and deterministic TTL compaction.
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state DedupEntries(t) : Int = 0
+state DedupConflicts(t) : Int = 0
+state WindowFloorTick(t) : Int = 0
+state CompactedCount(t) : Int = 0
+
+constraint NonNegativeEntries {
+  forall t: DedupEntries(t) >= 0
+}
+
+constraint NonNegativeConflicts {
+  forall t: DedupConflicts(t) >= 0
+}
+
+constraint NonNegativeFloor {
+  forall t: WindowFloorTick(t) >= 0
+}
+
+constraint NonNegativeCompacted {
+  forall t: CompactedCount(t) >= 0
+}
+
+branch record_unique(delta: Int) {
+  commit ~> DedupEntries(t + 1) = DedupEntries(t) + delta
+  revert ~> DedupEntries(t + 1) = DedupEntries(t)
+}
+
+branch record_conflict(delta: Int) {
+  commit ~> DedupConflicts(t + 1) = DedupConflicts(t) + delta
+  revert ~> DedupConflicts(t + 1) = DedupConflicts(t)
+}
+
+branch compact_ttl(evicted: Int, new_floor: Int) {
+  commit ~> DedupEntries(t + 1) = DedupEntries(t) - evicted
+  commit ~> WindowFloorTick(t + 1) = new_floor
+  commit ~> CompactedCount(t + 1) = CompactedCount(t) + evicted
+  revert ~> DedupEntries(t + 1) = DedupEntries(t)
+  revert ~> WindowFloorTick(t + 1) = WindowFloorTick(t)
+  revert ~> CompactedCount(t + 1) = CompactedCount(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum DedupOutcome {
+  AcceptedNew,
+  IdempotentDuplicate,
+  ConflictPayloadMismatch,
+  StaleNonceExpired,
+}
+
+pub struct NonceRecord {
+  msg_id: String,
+  nonce: Int,
+  payload_hash: String,
+  seen_tick: Int,
+  expires_tick: Int,
+}
+
+pub struct InboxDedup {
+  entries: Map<String, NonceRecord>,
+  window_size: Int,
+  ttl_ticks: Int,
+  highest_nonce: Int,
+  floor_tick: Int,
+  conflict_count: Int,
+  duplicate_count: Int,
+  compacted_count: Int,
+}
+
+// ── Core Deduplication Operations ──────────────────────────────────────────
+
+/// Construct a new `InboxDedup` with sliding `window_size` and `ttl_ticks`.
+pub fn dedup_new(window_size: Int, ttl_ticks: Int) : InboxDedup {
+  return InboxDedup {
+    entries: map_empty(),
+    window_size: max(1, window_size),
+    ttl_ticks: max(1, ttl_ticks),
+    highest_nonce: -1,
+    floor_tick: 0,
+    conflict_count: 0,
+    duplicate_count: 0,
+    compacted_count: 0,
+  }
+}
+
+/// Check and record `(msg_id, nonce, payload)` at `now_tick`.
+pub fn dedup_check_and_record(
+d: InboxDedup,
+msg_id: String,
+nonce: Int,
+payload: String,
+now_tick: Int
+) : (InboxDedup, DedupOutcome) {
+  let phash = blake3_str(payload)
+  let existing = map_lookup(d.entries, msg_id)
+  let has_active = match existing {
+    Option::Some(rec) => rec.expires_tick > now_tick,
+    Option::None => false,
+  }
+
+  if has_active {
+    let matches_hash = match existing {
+      Option::Some(rec) => rec.payload_hash == phash,
+      Option::None => false,
+    }
+    if matches_hash {
+      let next_d = InboxDedup {
+        entries: d.entries,
+        window_size: d.window_size,
+        ttl_ticks: d.ttl_ticks,
+        highest_nonce: d.highest_nonce,
+        floor_tick: d.floor_tick,
+        conflict_count: d.conflict_count,
+        duplicate_count: d.duplicate_count + 1,
+        compacted_count: d.compacted_count,
+      }
+      return (next_d, DedupOutcome::IdempotentDuplicate)
+    } else {
+      let next_d = InboxDedup {
+        entries: d.entries,
+        window_size: d.window_size,
+        ttl_ticks: d.ttl_ticks,
+        highest_nonce: d.highest_nonce,
+        floor_tick: d.floor_tick,
+        conflict_count: d.conflict_count + 1,
+        duplicate_count: d.duplicate_count,
+        compacted_count: d.compacted_count,
+      }
+      return (next_d, DedupOutcome::ConflictPayloadMismatch)
+    }
+  }
+
+  // Sliding nonce window guard
+  if d.highest_nonce >= 0 {
+    if nonce <= d.highest_nonce - d.window_size {
+      return (d, DedupOutcome::StaleNonceExpired)
+    }
+  }
+  if nonce < 0 {
+    return (d, DedupOutcome::StaleNonceExpired)
+  }
+
+  let safe_tick = max(0, now_tick)
+  let rec = NonceRecord {
+    msg_id: msg_id,
+    nonce: nonce,
+    payload_hash: phash,
+    seen_tick: safe_tick,
+    expires_tick: safe_tick + d.ttl_ticks,
+  }
+  let next_high = if nonce > d.highest_nonce { nonce } else { d.highest_nonce }
+  let next_d = InboxDedup {
+    entries: map_insert(d.entries, msg_id, rec),
+    window_size: d.window_size,
+    ttl_ticks: d.ttl_ticks,
+    highest_nonce: next_high,
+    floor_tick: d.floor_tick,
+    conflict_count: d.conflict_count,
+    duplicate_count: d.duplicate_count,
+    compacted_count: d.compacted_count,
+  }
+  return (next_d, DedupOutcome::AcceptedNew)
+}
+
+/// Evict all expired records (`expires_tick <= now_tick`) and advance `floor_tick`.
+pub fn dedup_compact(d: InboxDedup, now_tick: Int) : (InboxDedup, Int) {
+  let keys = map_keys(d.entries)
+  let n = keys.len()
+  let next_entries = d.entries
+  let evicted = 0
+  for i in 0..n {
+    let k = keys[i]
+    let expired = match map_lookup(d.entries, k) {
+      Option::Some(rec) => rec.expires_tick <= now_tick,
+      Option::None => false,
+    }
+    if expired {
+      let next_entries = map_remove(next_entries, k)
+      let evicted = evicted + 1
+    }
+  }
+  let next_floor = max(d.floor_tick, max(0, now_tick))
+  let next_d = InboxDedup {
+    entries: next_entries,
+    window_size: d.window_size,
+    ttl_ticks: d.ttl_ticks,
+    highest_nonce: d.highest_nonce,
+    floor_tick: next_floor,
+    conflict_count: d.conflict_count,
+    duplicate_count: d.duplicate_count,
+    compacted_count: d.compacted_count + evicted,
+  }
+  return (next_d, evicted)
+}
+
+/// Return the number of currently stored dedup records.
+pub fn dedup_len(d: InboxDedup) : Int {
+  return map_len(d.entries)
+}
+
+/// Verify structural invariants of `InboxDedup`.
+pub fn dedup_invariants_hold(d: InboxDedup) : Bool {
+  if d.window_size < 1 || d.ttl_ticks < 1 || d.floor_tick < 0 {
+    return false
+  }
+  if d.conflict_count < 0 || d.duplicate_count < 0 || d.compacted_count < 0 {
+    return false
+  }
+  return true
+}

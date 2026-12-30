@@ -1,0 +1,74 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/basel-iii-rules`.
+
+use std::decimal
+use std::stats
+use src::lib
+
+branch valid_capital_injection(cet1_delta_bps: Int, amt: Int) {
+  commit ~> Cet1Bps(t + 1) = Cet1Bps(t) + cet1_delta_bps
+  commit ~> Tier1Bps(t + 1) = Tier1Bps(t) + cet1_delta_bps
+  commit ~> TotalCapitalBps(t + 1) = TotalCapitalBps(t) + cet1_delta_bps
+  commit ~> Cet1Amount(t + 1) = Cet1Amount(t) + amt
+  commit ~> Tier1Amount(t + 1) = Tier1Amount(t) + amt
+  commit ~> TotalCapitalAmount(t + 1) = TotalCapitalAmount(t) + amt
+  revert ~> Cet1Bps(t + 1) = Cet1Bps(t)
+  revert ~> Tier1Bps(t + 1) = Tier1Bps(t)
+  revert ~> TotalCapitalBps(t + 1) = TotalCapitalBps(t)
+  revert ~> Cet1Amount(t + 1) = Cet1Amount(t)
+  revert ~> Tier1Amount(t + 1) = Tier1Amount(t)
+  revert ~> TotalCapitalAmount(t + 1) = TotalCapitalAmount(t)
+}
+
+test witness_temporal_capital_injection {
+  valid_capital_injection(100, 1000)
+  assert Cet1Bps(1) >= 450
+  assert Tier1Bps(1) >= 600
+  assert TotalCapitalBps(1) >= 800
+  assert Cet1Amount(1) <= Tier1Amount(1)
+}
+
+test witness_capital_liquidity_leverage {
+  let pos = CapitalPosition {
+    cet1: decimal_cents(1100000),
+    at1: decimal_cents(200000),
+    tier2: decimal_cents(250000),
+    rwa: decimal_cents(10000000),
+    ccb_bps: 250,
+    gsib_surcharge_bps: 150,
+  }
+  assert capital_ratios_valid(pos, BankRegime::BaselIII_Standard)
+  assert capital_ratios_valid(pos, BankRegime::BaselIII_GSIB)
+
+  let liq = LiquidityPosition {
+    hqla_level1: decimal_cents(900000),
+    hqla_level2a: decimal_cents(300000),
+    hqla_level2b: decimal_cents(100000),
+    net_cash_outflows_30d: decimal_cents(1100000),
+    available_stable_funding: decimal_cents(5500000),
+    required_stable_funding: decimal_cents(5000000),
+  }
+  assert lcr_valid(liq)
+  assert nsfr_valid(liq)
+
+  let lev = LeveragePosition {
+    tier1_capital: decimal_cents(600000),
+    on_balance_exposures: decimal_cents(9000000),
+    derivative_add_on: decimal_cents(500000),
+    off_balance_commitments: decimal_cents(500000),
+  }
+  assert leverage_ratio_valid(lev, BankRegime::BaselIII_Standard)
+  assert leverage_ratio_valid(lev, BankRegime::US_EnhancedSLR)
+}
+
+test witness_rwa_monotonicity_and_stress_stats {
+  let base = [
+    ExposureItem { amount: decimal_cents(100000), risk_class: AssetRiskClass::Bank20 },
+    ExposureItem { amount: decimal_cents(200000), risk_class: AssetRiskClass::Mortgage35 },
+  ]
+  let shocked = [
+    ExposureItem { amount: decimal_cents(100000), risk_class: AssetRiskClass::Corporate100 },
+    ExposureItem { amount: decimal_cents(200000), risk_class: AssetRiskClass::Subordinated150 },
+  ]
+  assert rwa_monotonic(base, shocked)
+  assert stress_loss_stats_valid([12.5, 18.0, 22.5, 15.0], 20.0, 25.0)
+}

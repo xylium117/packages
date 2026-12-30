@@ -1,0 +1,487 @@
+/// `@veyll/complex-num` — Deterministic Complex Algebra, Mobius Transforms & Polynomial Root Finders (Strand).
+
+use std::math
+use std::collections
+
+state RootEvalCount(t) : Int = 0
+state ActiveDegree(t) : Int = 0
+state LastResidualScaled(t) : Int = 0
+
+constraint RootEvalsNonNeg {
+  forall t: RootEvalCount(t) >= 0
+}
+
+constraint DegreeNonNeg {
+  forall t: ActiveDegree(t) >= 0
+}
+
+constraint ResidualScaledNonNeg {
+  forall t: LastResidualScaled(t) >= 0
+}
+
+branch record_root_solve(evals: Int, deg: Int, res_scaled: Int) {
+  commit ~> RootEvalCount(t + 1) = RootEvalCount(t) + evals
+  commit ~> ActiveDegree(t + 1) = deg
+  commit ~> LastResidualScaled(t + 1) = res_scaled
+  revert ~> RootEvalCount(t + 1) = RootEvalCount(t)
+  revert ~> ActiveDegree(t + 1) = ActiveDegree(t)
+  revert ~> LastResidualScaled(t + 1) = LastResidualScaled(t)
+}
+
+pub struct Complex {
+  re: Float,
+  im: Float,
+}
+
+pub struct Mobius {
+  a: Complex,
+  b: Complex,
+  c: Complex,
+  d: Complex,
+}
+
+pub struct RootReport {
+  roots: List<Complex>,
+  iterations: Int,
+  max_residual: Float,
+  converged: Bool,
+}
+
+fn itof(n: Int) : Float {
+  let sign = 1.0
+  let k = n
+  if k < 0 {
+    let sign = -1.0
+    let k = -k
+  }
+  let acc = 0.0
+  let base = 1.0
+  while k > 0 {
+    if k % 2 == 1 {
+      let acc = acc + base
+    }
+    let base = base * 2.0
+    let k = k / 2
+  }
+  return sign * acc
+}
+
+pub fn c_new(re: Float, im: Float) : Complex {
+  return Complex { re: re, im: im }
+}
+
+pub fn c_zero() : Complex {
+  return Complex { re: 0.0, im: 0.0 }
+}
+
+pub fn c_one() : Complex {
+  return Complex { re: 1.0, im: 0.0 }
+}
+
+pub fn c_i() : Complex {
+  return Complex { re: 0.0, im: 1.0 }
+}
+
+pub fn c_from_polar(r: Float, theta: Float) : Complex {
+  return Complex { re: r * cos(theta), im: r * sin(theta) }
+}
+
+pub fn c_add(x: Complex, y: Complex) : Complex {
+  return Complex { re: x.re + y.re, im: x.im + y.im }
+}
+
+pub fn c_sub(x: Complex, y: Complex) : Complex {
+  return Complex { re: x.re - y.re, im: x.im - y.im }
+}
+
+pub fn c_neg(x: Complex) : Complex {
+  return Complex { re: -x.re, im: -x.im }
+}
+
+pub fn c_scale(x: Complex, s: Float) : Complex {
+  return Complex { re: x.re * s, im: x.im * s }
+}
+
+pub fn c_conj(x: Complex) : Complex {
+  return Complex { re: x.re, im: -x.im }
+}
+
+pub fn c_mul(x: Complex, y: Complex) : Complex {
+  return Complex {
+    re: x.re * y.re - x.im * y.im,
+    im: x.re * y.im + x.im * y.re,
+  }
+}
+
+pub fn c_abs2(x: Complex) : Float {
+  return x.re * x.re + x.im * x.im
+}
+
+pub fn c_abs(x: Complex) : Float {
+  let ar = abs(x.re)
+  let ai = abs(x.im)
+  if ar == 0.0 {
+    return ai
+  }
+  if ai == 0.0 {
+    return ar
+  }
+  if ar >= ai {
+    let q = ai / ar
+    return ar * sqrt(1.0 + q * q)
+  }
+  let q = ar / ai
+  return ai * sqrt(1.0 + q * q)
+}
+
+pub fn c_arg(x: Complex) : Float {
+  return atan2(x.im, x.re)
+}
+
+pub fn c_div(x: Complex, y: Complex) : Complex {
+  let denom = c_abs2(y)
+  if denom <= 0.0 {
+    return c_zero()
+  }
+  return Complex {
+    re: (x.re * y.re + x.im * y.im) / denom,
+    im: (x.im * y.re - x.re * y.im) / denom,
+  }
+}
+
+pub fn c_recip(x: Complex) : Complex {
+  return c_div(c_one(), x)
+}
+
+pub fn c_exp(z: Complex) : Complex {
+  let e = exp(z.re)
+  return Complex { re: e * cos(z.im), im: e * sin(z.im) }
+}
+
+pub fn c_ln(z: Complex) : Complex {
+  let r = c_abs(z)
+  if r <= 0.0 {
+    return c_new(-700.0, 0.0)
+  }
+  return Complex { re: ln(r), im: c_arg(z) }
+}
+
+pub fn c_sqrt(z: Complex) : Complex {
+  let r = c_abs(z)
+  if r == 0.0 {
+    return c_zero()
+  }
+  if z.re >= 0.0 {
+    let t = sqrt(0.5 * (r + z.re))
+    return Complex { re: t, im: z.im / (2.0 * t) }
+  }
+  let t = sqrt(0.5 * (r - z.re))
+  let sign_im = 1.0
+  if z.im < 0.0 {
+    let sign_im = -1.0
+  }
+  return Complex { re: abs(z.im) / (2.0 * t), im: sign_im * t }
+}
+
+pub fn c_pow_c(base: Complex, exp_z: Complex) : Complex {
+  if c_abs(base) <= 0.0 {
+    if c_abs(exp_z) <= 0.0 {
+      return c_one()
+    }
+    return c_zero()
+  }
+  return c_exp(c_mul(exp_z, c_ln(base)))
+}
+
+pub fn c_pow_i(base: Complex, n: Int) : Complex {
+  if n == 0 {
+    return c_one()
+  }
+  let p = n
+  let b = base
+  if p < 0 {
+    let b = c_recip(base)
+    let p = -p
+  }
+  let acc = c_one()
+  while p > 0 {
+    if p % 2 == 1 {
+      let acc = c_mul(acc, b)
+    }
+    let b = c_mul(b, b)
+    let p = p / 2
+  }
+  return acc
+}
+
+pub fn c_sin(z: Complex) : Complex {
+  let iz = c_mul(c_i(), z)
+  let diff = c_sub(c_exp(iz), c_exp(c_neg(iz)))
+  return c_div(diff, c_new(0.0, 2.0))
+}
+
+pub fn c_cos(z: Complex) : Complex {
+  let iz = c_mul(c_i(), z)
+  return c_scale(c_add(c_exp(iz), c_exp(c_neg(iz))), 0.5)
+}
+
+pub fn c_tan(z: Complex) : Complex {
+  return c_div(c_sin(z), c_cos(z))
+}
+
+pub fn c_sinh(z: Complex) : Complex {
+  return c_scale(c_sub(c_exp(z), c_exp(c_neg(z))), 0.5)
+}
+
+pub fn c_cosh(z: Complex) : Complex {
+  return c_scale(c_add(c_exp(z), c_exp(c_neg(z))), 0.5)
+}
+
+pub fn c_tanh(z: Complex) : Complex {
+  return c_div(c_sinh(z), c_cosh(z))
+}
+
+pub fn c_asin(z: Complex) : Complex {
+  let iz = c_mul(c_i(), z)
+  let inner = c_sqrt(c_sub(c_one(), c_mul(z, z)))
+  let l = c_ln(c_add(iz, inner))
+  return c_mul(c_new(0.0, -1.0), l)
+}
+
+pub fn c_acos(z: Complex) : Complex {
+  return c_sub(c_new(1.5707963267948966, 0.0), c_asin(z))
+}
+
+pub fn c_atan(z: Complex) : Complex {
+  let num = c_add(c_i(), z)
+  let den = c_sub(c_i(), z)
+  return c_mul(c_new(0.0, 0.5), c_ln(c_div(num, den)))
+}
+
+pub fn mobius_new(a: Complex, b: Complex, c: Complex, d: Complex) : Mobius {
+  return Mobius { a: a, b: b, c: c, d: d }
+}
+
+pub fn mobius_det(m: Mobius) : Complex {
+  return c_sub(c_mul(m.a, m.d), c_mul(m.b, m.c))
+}
+
+pub fn mobius_apply(m: Mobius, z: Complex) : Complex {
+  return c_div(c_add(c_mul(m.a, z), m.b), c_add(c_mul(m.c, z), m.d))
+}
+
+pub fn mobius_compose(m1: Mobius, m2: Mobius) : Mobius {
+  return Mobius {
+    a: c_add(c_mul(m1.a, m2.a), c_mul(m1.b, m2.c)),
+    b: c_add(c_mul(m1.a, m2.b), c_mul(m1.b, m2.d)),
+    c: c_add(c_mul(m1.c, m2.a), c_mul(m1.d, m2.c)),
+    d: c_add(c_mul(m1.c, m2.b), c_mul(m1.d, m2.d)),
+  }
+}
+
+pub fn mobius_inverse(m: Mobius) : Mobius {
+  return Mobius { a: m.d, b: c_neg(m.b), c: c_neg(m.c), d: m.a }
+}
+
+pub fn poly_eval(coeffs: List<Complex>, z: Complex) : Complex {
+  let n = coeffs.len()
+  if n == 0 {
+    return c_zero()
+  }
+  let acc = coeffs[n - 1]
+  let i = n - 2
+  while i >= 0 {
+    let acc = c_add(c_mul(acc, z), coeffs[i])
+    let i = i - 1
+  }
+  return acc
+}
+
+pub fn poly_deriv(coeffs: List<Complex>) : List<Complex> {
+  let n = coeffs.len()
+  let out : List<Complex> = []
+  if n <= 1 {
+    return out
+  }
+  for i in 1..n {
+    let out = list_push(out, c_scale(coeffs[i], itof(i)))
+  }
+  return out
+}
+
+fn poly_monic(coeffs: List<Complex>) : List<Complex> {
+  let d = coeffs.len() - 1
+  let trimming = true
+  while trimming {
+    if d > 0 {
+      if c_abs(coeffs[d]) <= 0.000000000000001 {
+        let d = d - 1
+      } else {
+        let trimming = false
+      }
+    } else {
+      let trimming = false
+    }
+  }
+  let out : List<Complex> = []
+  let lead = coeffs[d]
+  for i in 0..(d + 1) {
+    let out = list_push(out, c_div(coeffs[i], lead))
+  }
+  return out
+}
+
+fn cauchy_radius(monic: List<Complex>) : Float {
+  let d = monic.len() - 1
+  let max_c = 0.0
+  for i in 0..d {
+    let m = c_abs(monic[i])
+    if m > max_c {
+      let max_c = m
+    }
+  }
+  return 1.0 + max_c
+}
+
+fn init_root_guesses(monic: List<Complex>) : List<Complex> {
+  let d = monic.len() - 1
+  let r = 0.5 * cauchy_radius(monic) + 0.5
+  let two_pi = 6.283185307179586
+  let roots : List<Complex> = []
+  for k in 0..d {
+    let angle = two_pi * itof(k) / itof(d) + 0.137
+    let roots = list_push(roots, c_from_polar(r, angle))
+  }
+  return roots
+}
+
+fn compute_max_residual(monic: List<Complex>, roots: List<Complex>) : Float {
+  let max_res = 0.0
+  for i in 0..roots.len() {
+    let r = c_abs(poly_eval(monic, roots[i]))
+    if r > max_res {
+      let max_res = r
+    }
+  }
+  return max_res
+}
+
+pub fn roots_durand_kerner(coeffs: List<Complex>, tol: Float, max_iter: Int) : RootReport {
+  if coeffs.len() <= 1 {
+    return RootReport { roots: [], iterations: 0, max_residual: 0.0, converged: true }
+  }
+  let monic = poly_monic(coeffs)
+  let d = monic.len() - 1
+  if d == 0 {
+    return RootReport { roots: [], iterations: 0, max_residual: 0.0, converged: true }
+  }
+  if d == 1 {
+    let r0 = c_neg(monic[0])
+    return RootReport { roots: [r0], iterations: 1, max_residual: c_abs(poly_eval(monic, r0)), converged: true }
+  }
+
+  let roots = init_root_guesses(monic)
+  let it = 0
+  let converged = false
+  let max_res = compute_max_residual(monic, roots)
+
+  while it < max_iter && !converged {
+    let max_step = 0.0
+    for i in 0..d {
+      let denom = c_one()
+      for j in 0..d {
+        if j != i {
+          let denom = c_mul(denom, c_sub(roots[i], roots[j]))
+        }
+      }
+      let p_val = poly_eval(monic, roots[i])
+      let step = c_zero()
+      if c_abs(denom) > 0.000000000000000000000000000001 {
+        let step = c_div(p_val, denom)
+      }
+      let roots = list_set(roots, i, c_sub(roots[i], step))
+      let step_abs = c_abs(step)
+      if step_abs > max_step {
+        let max_step = step_abs
+      }
+    }
+    let it = it + 1
+    let max_res = compute_max_residual(monic, roots)
+    if max_res <= tol {
+      let converged = true
+    } else {
+      if max_step <= tol * 0.1 {
+        if max_res <= tol * 100.0 {
+          let converged = true
+        }
+      }
+    }
+  }
+
+  return RootReport { roots: roots, iterations: it, max_residual: max_res, converged: converged }
+}
+
+pub fn roots_aberth(coeffs: List<Complex>, tol: Float, max_iter: Int) : RootReport {
+  if coeffs.len() <= 1 {
+    return RootReport { roots: [], iterations: 0, max_residual: 0.0, converged: true }
+  }
+  let monic = poly_monic(coeffs)
+  let d = monic.len() - 1
+  if d == 0 {
+    return RootReport { roots: [], iterations: 0, max_residual: 0.0, converged: true }
+  }
+  if d == 1 {
+    let r0 = c_neg(monic[0])
+    return RootReport { roots: [r0], iterations: 1, max_residual: c_abs(poly_eval(monic, r0)), converged: true }
+  }
+
+  let d_monic = poly_deriv(monic)
+  let roots = init_root_guesses(monic)
+  let it = 0
+  let converged = false
+  let max_res = compute_max_residual(monic, roots)
+
+  while it < max_iter && !converged {
+    let max_step = 0.0
+    for i in 0..d {
+      let zi = roots[i]
+      let p_val = poly_eval(monic, zi)
+      let dp_val = poly_eval(d_monic, zi)
+      if c_abs(dp_val) > 0.000000000000000000000000000001 {
+        let ratio = c_div(p_val, dp_val)
+        let sum_inv = c_zero()
+        for j in 0..d {
+          if j != i {
+            let diff = c_sub(zi, roots[j])
+            if c_abs(diff) > 0.000000000000000000000000000001 {
+              let sum_inv = c_add(sum_inv, c_recip(diff))
+            }
+          }
+        }
+        let denom = c_sub(c_one(), c_mul(ratio, sum_inv))
+        let w = ratio
+        if c_abs(denom) > 0.000000000000000000000000000001 {
+          let w = c_div(ratio, denom)
+        }
+        let roots = list_set(roots, i, c_sub(zi, w))
+        let w_abs = c_abs(w)
+        if w_abs > max_step {
+          let max_step = w_abs
+        }
+      }
+    }
+    let it = it + 1
+    let max_res = compute_max_residual(monic, roots)
+    if max_res <= tol {
+      let converged = true
+    } else {
+      if max_step <= tol * 0.1 {
+        if max_res <= tol * 100.0 {
+          let converged = true
+        }
+      }
+    }
+  }
+
+  return RootReport { roots: roots, iterations: it, max_residual: max_res, converged: converged }
+}

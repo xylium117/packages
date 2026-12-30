@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/window-tumbling"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "High-throughput tumbling and hopping window accumulator with incremental pre-aggregation, pane firing, and exact retraction diffs."
+license = "MIT OR Apache-2.0"
+keywords = ["window", "tumbling", "hopping", "pre-aggregation", "pane", "retraction"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+ActiveWindowsNonNegative = "forall t: ActiveWindows(t) >= 0"
+FiredPanesNonNegative = "forall t: FiredPanes(t) >= 0"
+RetractionsNonNegative = "forall t: RetractionCount(t) >= 0"
+IngestedNonNegative = "forall t: IngestedEvents(t) >= 0"

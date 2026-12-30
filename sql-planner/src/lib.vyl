@@ -1,0 +1,410 @@
+/// `@veyll/sql-planner` — Deterministic Relational Query Optimizer (Weave).
+///
+/// Implements:
+/// - Table & column statistics catalog with NDV and sortedness metadata
+/// - Predicate pushdown below joins & projections
+/// - Interval-bounded cardinality estimation (`min_rows <= est_rows <= max_rows`)
+/// - Cost-based physical operator selection (`SeqScan`, `IndexScan`, `HashJoin`, `MergeJoin`, `NestedLoopJoin`)
+/// - Deterministic left-deep join ordering over join graphs
+/// - Structured `EXPLAIN` plan generation
+
+use std::collections
+use std::graph
+use std::math
+
+// ── Temporal State & Formal Constraints ───────────────────────────────────
+
+state PlannedOperators(t) : Int = 0
+state PlanCostUnits(t) : Int = 0
+state MaxPlanCostUnits(t) : Int = 5000000
+state EstRowsMin(t) : Int = 0
+state EstRowsMax(t) : Int = 1000000
+state PushedPredicates(t) : Int = 0
+
+constraint PlannedOperatorsNonNeg {
+  forall t: PlannedOperators(t) >= 0
+}
+
+constraint EstimatedCostBounded {
+  forall t: PlanCostUnits(t) <= MaxPlanCostUnits(t)
+}
+
+constraint CardinalityBoundsValid {
+  forall t: EstRowsMin(t) <= EstRowsMax(t)
+}
+
+constraint PushdownAppliedNonNeg {
+  forall t: PushedPredicates(t) >= 0
+}
+
+branch record_query_plan(ops: Int, cost_units: Int, rows_min: Int, rows_max: Int, pushed: Int) {
+  commit ~> PlannedOperators(t + 1) = ops
+  commit ~> PlanCostUnits(t + 1) = cost_units
+  commit ~> EstRowsMin(t + 1) = rows_min
+  commit ~> EstRowsMax(t + 1) = rows_max
+  commit ~> PushedPredicates(t + 1) = pushed
+  revert ~> PlannedOperators(t + 1) = PlannedOperators(t)
+  revert ~> PlanCostUnits(t + 1) = PlanCostUnits(t)
+  revert ~> EstRowsMin(t + 1) = EstRowsMin(t)
+  revert ~> EstRowsMax(t + 1) = EstRowsMax(t)
+  revert ~> PushedPredicates(t + 1) = PushedPredicates(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum PredicateOp {
+  Eq,
+  Lt,
+  Gt,
+  Between,
+}
+
+pub enum PhysicalOpKind {
+  SeqScan,
+  IndexScan,
+  Filter,
+  Project,
+  HashJoin,
+  MergeJoin,
+  NestedLoopJoin,
+  Sort,
+  Aggregate,
+}
+
+pub struct TableStat {
+  name: String,
+  row_count: Int,
+  avg_row_bytes: Int,
+  has_index: Bool,
+  indexed_col: String,
+  ndv_default: Int,
+  is_sorted: Bool,
+}
+
+pub struct Predicate {
+  table: String,
+  column: String,
+  op: PredicateOp,
+  literal: String,
+}
+
+pub struct JoinEdge {
+  left_table: String,
+  left_col: String,
+  right_table: String,
+  right_col: String,
+  ndv_left: Int,
+  ndv_right: Int,
+}
+
+pub struct CardinalityBound {
+  min_rows: Int,
+  est_rows: Int,
+  max_rows: Int,
+}
+
+pub struct ExplainNode {
+  depth: Int,
+  op_kind: PhysicalOpKind,
+  label: String,
+  est_rows: Int,
+  min_rows: Int,
+  max_rows: Int,
+  cost: Float,
+}
+
+pub struct OptimizedPlan {
+  join_order: List<String>,
+  pushed_predicates: Int,
+  total_cost: Float,
+  root_cardinality: CardinalityBound,
+  explain: List<ExplainNode>,
+}
+
+// ── Selectivity & Cardinality Bounds ──────────────────────────────────────
+
+/// Compute selectivity factor in `(0.0, 1.0]` for a single predicate.
+pub fn predicate_selectivity(pred: Predicate, ndv: Int) : Float {
+  let safe_ndv = if ndv < 1 { 1 } else { ndv }
+  return match pred.op {
+    PredicateOp::Eq => 1.0 / int_to_float(safe_ndv),
+    PredicateOp::Lt => 0.33,
+    PredicateOp::Gt => 0.33,
+    PredicateOp::Between => 0.2,
+  }
+}
+
+/// Estimate filtered table cardinality with conservative `[min_rows, est_rows, max_rows]` bounds.
+pub fn estimate_scan_cardinality(tbl: TableStat, preds: List<Predicate>) : CardinalityBound {
+  if tbl.row_count <= 0 {
+    return CardinalityBound { min_rows: 0, est_rows: 0, max_rows: 0 }
+  }
+  let sel = 1.0
+  let n = preds.len()
+  for i in 0..n {
+    let p = preds[i]
+    if p.table == tbl.name {
+      let s = predicate_selectivity(p, tbl.ndv_default)
+      let sel = sel * s
+    }
+  }
+  let raw_est = int_to_float(tbl.row_count) * sel
+  let est_i = if raw_est < 1.0 { 1 } else { float_to_int(raw_est) }
+  let min_i = if n > 0 { 0 } else { tbl.row_count }
+  let max_i = tbl.row_count
+  return CardinalityBound {
+    min_rows: min_i,
+    est_rows: est_i,
+    max_rows: max_i,
+  }
+}
+
+/// Estimate equi-join cardinality bounds using `max(ndv_left, ndv_right)`.
+pub fn estimate_join_cardinality(left: CardinalityBound, right: CardinalityBound, edge: JoinEdge) : CardinalityBound {
+  let denom = if edge.ndv_left > edge.ndv_right { edge.ndv_left } else { edge.ndv_right }
+  let safe_denom = if denom < 1 { 1 } else { denom }
+  let prod_est = int_to_float(left.est_rows) * int_to_float(right.est_rows) / int_to_float(safe_denom)
+  let est_i = if prod_est < 1.0 { 1 } else { float_to_int(prod_est) }
+  let max_prod = left.max_rows * right.max_rows
+  let safe_max = if max_prod < est_i { est_i } else { max_prod }
+  return CardinalityBound {
+    min_rows: 0,
+    est_rows: est_i,
+    max_rows: safe_max,
+  }
+}
+
+// ── Physical Operator Cost Model ──────────────────────────────────────────
+
+fn choose_scan_op(tbl: TableStat, preds: List<Predicate>) : PhysicalOpKind {
+  let n = preds.len()
+  for i in 0..n {
+    let p = preds[i]
+    if p.table == tbl.name && tbl.has_index && p.column == tbl.indexed_col {
+      return PhysicalOpKind::IndexScan
+    }
+  }
+  return PhysicalOpKind::SeqScan
+}
+
+fn scan_cost(tbl: TableStat, op: PhysicalOpKind, card: CardinalityBound) : Float {
+  let rows_f = int_to_float(tbl.row_count)
+  let out_f = int_to_float(card.est_rows)
+  return match op {
+    PhysicalOpKind::IndexScan => 10.0 + out_f * 1.5,
+    PhysicalOpKind::SeqScan => rows_f * 1.0 + out_f * 0.2,
+    _ => rows_f,
+  }
+}
+
+fn choose_join_op(left_rows: Int, right_rows: Int, left_sorted: Bool, right_sorted: Bool) : PhysicalOpKind {
+  if left_rows < 200 && right_rows < 200 {
+    return PhysicalOpKind::NestedLoopJoin
+  }
+  if left_sorted && right_sorted {
+    return PhysicalOpKind::MergeJoin
+  }
+  return PhysicalOpKind::HashJoin
+}
+
+fn join_cost(op: PhysicalOpKind, left_rows: Int, right_rows: Int, out_rows: Int) : Float {
+  let lf = int_to_float(left_rows)
+  let rf = int_to_float(right_rows)
+  let of = int_to_float(out_rows)
+  return match op {
+    PhysicalOpKind::NestedLoopJoin => lf * rf * 0.05 + of * 0.2,
+    PhysicalOpKind::MergeJoin => (lf + rf) * 1.2 + of * 0.2,
+    PhysicalOpKind::HashJoin => rf * 1.8 + lf * 1.1 + of * 0.3,
+    _ => lf * rf,
+  }
+}
+
+// ── Predicate Pushdown & Join Ordering Optimizer ──────────────────────────
+
+fn find_table(tables: List<TableStat>, name: String) : Option<TableStat> {
+  let n = tables.len()
+  for i in 0..n {
+    if tables[i].name == name {
+      return Option::Some(tables[i])
+    }
+  }
+  return Option::None
+}
+
+fn sql_contains_str(xs: List<String>, target: String) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+fn find_connecting_edge(joined: List<String>, candidate: String, edges: List<JoinEdge>) : Option<JoinEdge> {
+  let m = edges.len()
+  for i in 0..m {
+    let e = edges[i]
+    if sql_contains_str(joined, e.left_table) && e.right_table == candidate {
+      return Option::Some(e)
+    }
+    if sql_contains_str(joined, e.right_table) && e.left_table == candidate {
+      return Option::Some(e)
+    }
+  }
+  return Option::None
+}
+
+/// Run deterministic predicate pushdown + greedy cost-based left-deep join ordering.
+pub fn optimize_query(tables: List<TableStat>, preds: List<Predicate>, edges: List<JoinEdge>, project_cols: List<String>, order_by_col: String) : Option<OptimizedPlan> {
+  let nt = tables.len()
+  if nt == 0 {
+    return Option::None
+  }
+
+  // Push predicates down to individual table scans
+  let pushed_count = 0
+  let np = preds.len()
+  for i in 0..np {
+    let p = preds[i]
+    if find_table(tables, p.table).is_some() {
+      let pushed_count = pushed_count + 1
+    }
+  }
+
+  // Score each table's filtered scan
+  let scan_cards = []
+  let scan_costs = []
+  let scan_ops = []
+  for i in 0..nt {
+    let t = tables[i]
+    let card = estimate_scan_cardinality(t, preds)
+    let op = choose_scan_op(t, preds)
+    let c = scan_cost(t, op, card)
+    let scan_cards = push(scan_cards, card)
+    let scan_costs = push(scan_costs, c)
+    let scan_ops = push(scan_ops, op)
+  }
+
+  // Pick smallest-cardinality table as initial left-deep seed
+  let best_seed = 0
+  for i in 1..nt {
+    if scan_cards[i].est_rows < scan_cards[best_seed].est_rows {
+      let best_seed = i
+    }
+  }
+
+  let join_order = [tables[best_seed].name]
+  let used = []
+  for i in 0..nt {
+    let used = push(used, i == best_seed)
+  }
+
+  let cur_card = scan_cards[best_seed]
+  let total_cost = scan_costs[best_seed]
+  let explain = [
+  ExplainNode {
+    depth: 1,
+    op_kind: scan_ops[best_seed],
+    label: tables[best_seed].name,
+    est_rows: cur_card.est_rows,
+    min_rows: cur_card.min_rows,
+    max_rows: cur_card.max_rows,
+    cost: total_cost,
+  },
+  ]
+
+  // Greedily pick next lowest-cost join partner
+  for step in 1..nt {
+    let best_idx = -1
+    let best_step_cost = 999999999.0
+    let best_join_op = PhysicalOpKind::HashJoin
+    let best_next_card = cur_card
+
+    for i in 0..nt {
+      if !used[i] {
+        let cand = tables[i]
+        let edge_opt = find_connecting_edge(join_order, cand.name, edges)
+        let edge = match edge_opt {
+          Option::Some(e) => e,
+          Option::None => JoinEdge {
+            left_table: join_order[0],
+            left_col: "id",
+            right_table: cand.name,
+            right_col: "id",
+            ndv_left: 1,
+            ndv_right: 1,
+          },
+        }
+        let next_card = estimate_join_cardinality(cur_card, scan_cards[i], edge)
+        let jop = choose_join_op(cur_card.est_rows, scan_cards[i].est_rows, false, cand.is_sorted)
+        let jc = scan_costs[i] + join_cost(jop, cur_card.est_rows, scan_cards[i].est_rows, next_card.est_rows)
+        if jc < best_step_cost {
+          let best_step_cost = jc
+          let best_idx = i
+          let best_join_op = jop
+          let best_next_card = next_card
+        }
+      }
+    }
+
+    if best_idx >= 0 {
+      let used = list_set(used, best_idx, true)
+      let join_order = push(join_order, tables[best_idx].name)
+      let total_cost = total_cost + best_step_cost
+      let cur_card = best_next_card
+      let explain = push(explain, ExplainNode {
+        depth: step + 1,
+        op_kind: scan_ops[best_idx],
+        label: tables[best_idx].name,
+        est_rows: scan_cards[best_idx].est_rows,
+        min_rows: scan_cards[best_idx].min_rows,
+        max_rows: scan_cards[best_idx].max_rows,
+        cost: scan_costs[best_idx],
+      })
+      let explain = push(explain, ExplainNode {
+        depth: step,
+        op_kind: best_join_op,
+        label: "join",
+        est_rows: cur_card.est_rows,
+        min_rows: cur_card.min_rows,
+        max_rows: cur_card.max_rows,
+        cost: total_cost,
+      })
+    }
+  }
+
+  if order_by_col != "" {
+    let sort_cost = int_to_float(cur_card.est_rows) * 1.5
+    let total_cost = total_cost + sort_cost
+    let explain = push(explain, ExplainNode {
+      depth: 0,
+      op_kind: PhysicalOpKind::Sort,
+      label: order_by_col,
+      est_rows: cur_card.est_rows,
+      min_rows: cur_card.min_rows,
+      max_rows: cur_card.max_rows,
+      cost: total_cost,
+    })
+  }
+
+  if project_cols.len() > 0 {
+    let explain = push(explain, ExplainNode {
+      depth: 0,
+      op_kind: PhysicalOpKind::Project,
+      label: "projection",
+      est_rows: cur_card.est_rows,
+      min_rows: cur_card.min_rows,
+      max_rows: cur_card.max_rows,
+      cost: total_cost,
+    })
+  }
+
+  return Option::Some(OptimizedPlan {
+    join_order: join_order,
+    pushed_predicates: pushed_count,
+    total_cost: total_cost,
+    root_cardinality: cur_card,
+    explain: explain,
+  })
+}

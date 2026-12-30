@@ -1,0 +1,581 @@
+/// `@veyll/nbody-sim` — Deterministic Gravitational & Molecular N-Body Simulator (Weave).
+///
+/// Implements:
+/// - Direct O(N^2) Velocity Verlet integration for Gravitational, Lennard-Jones, and HarmonicTrap forces
+/// - Barnes-Hut 3D Octree O(N log N) force approximation with opening angle theta
+/// - Total energy, linear momentum, and drift auditing across trajectories
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state SimSteps(t) : Int = 0
+state EnergyDriftMicro(t) : Int = 0
+state MaxEnergyDriftMicro(t) : Int = 25000
+state MomentumDriftMicro(t) : Int = 0
+state MaxMomentumDriftMicro(t) : Int = 1000
+
+constraint NonNegativeSimSteps {
+  forall t: SimSteps(t) >= 0
+}
+
+constraint EnergyDriftBounded {
+  forall t: EnergyDriftMicro(t) <= MaxEnergyDriftMicro(t)
+}
+
+constraint MomentumConserved {
+  forall t: MomentumDriftMicro(t) <= MaxMomentumDriftMicro(t)
+}
+
+branch record_nbody_step(steps_delta: Int, e_drift_micro: Int, p_drift_micro: Int) {
+  commit ~> SimSteps(t + 1) = SimSteps(t) + steps_delta
+  commit ~> EnergyDriftMicro(t + 1) = e_drift_micro
+  commit ~> MomentumDriftMicro(t + 1) = p_drift_micro
+  revert ~> SimSteps(t + 1) = SimSteps(t)
+  revert ~> EnergyDriftMicro(t + 1) = EnergyDriftMicro(t)
+  revert ~> MomentumDriftMicro(t + 1) = MomentumDriftMicro(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum ForceModel {
+  Gravitational,
+  LennardJones,
+  HarmonicTrap,
+}
+
+pub enum SolverMethod {
+  DirectVerlet,
+  BarnesHutOctree,
+}
+
+pub struct Body3D {
+  id: Int,
+  mass: Float,
+  px: Float,
+  py: Float,
+  pz: Float,
+  vx: Float,
+  vy: Float,
+  vz: Float,
+}
+
+pub struct OctreeNode {
+  cx: Float,
+  cy: Float,
+  cz: Float,
+  half_size: Float,
+  total_mass: Float,
+  com_x: Float,
+  com_y: Float,
+  com_z: Float,
+  body_idx: Int,
+  is_leaf: Bool,
+  children: List<Int>,
+}
+
+pub struct NBodyConfig {
+  model: ForceModel,
+  method: SolverMethod,
+  g_const: Float,
+  softening: Float,
+  theta: Float,
+  lj_eps: Float,
+  lj_sigma: Float,
+  dt: Float,
+}
+
+pub struct NBodyAudit {
+  initial_energy: Float,
+  final_energy: Float,
+  max_energy_drift: Float,
+  initial_mom_norm: Float,
+  final_mom_norm: Float,
+  max_momentum_drift: Float,
+  steps_taken: Int,
+  final_bodies: List<Body3D>,
+}
+
+// ── Energy & Momentum Diagnostics ─────────────────────────────────────────
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 { return -x }
+  return x
+}
+
+pub fn vec3_norm(v: List<Float>) : Float {
+  return sqrt_f(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+pub fn kinetic_energy(bodies: List<Body3D>) : Float {
+  let ke = 0.0
+  for i in 0..bodies.len() {
+    let b = bodies[i]
+    let v2 = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz
+    let ke = ke + 0.5 * b.mass * v2
+  }
+  return ke
+}
+
+pub fn potential_energy(bodies: List<Body3D>, cfg: NBodyConfig) : Float {
+  let pe = 0.0
+  let n = bodies.len()
+  let eps2 = cfg.softening * cfg.softening
+  for i in 0..n {
+    let bi = bodies[i]
+    let is_trap = match cfg.model {
+      ForceModel::HarmonicTrap => true,
+      _ => false,
+    }
+    if is_trap {
+      let r2 = bi.px * bi.px + bi.py * bi.py + bi.pz * bi.pz
+      let pe = pe + 0.5 * bi.mass * r2
+    } else {
+      for j in (i + 1)..n {
+        let bj = bodies[j]
+        let dx = bj.px - bi.px
+        let dy = bj.py - bi.py
+        let dz = bj.pz - bi.pz
+        let r2 = dx * dx + dy * dy + dz * dz + eps2
+        let r = sqrt_f(r2)
+        let pair_pe = match cfg.model {
+          ForceModel::Gravitational => -cfg.g_const * bi.mass * bj.mass / r,
+          ForceModel::LennardJones => {
+            let sr2 = (cfg.lj_sigma * cfg.lj_sigma) / r2
+            let sr6 = sr2 * sr2 * sr2
+            let sr12 = sr6 * sr6
+            4.0 * cfg.lj_eps * (sr12 - sr6)
+          },
+          ForceModel::HarmonicTrap => 0.0,
+        }
+        let pe = pe + pair_pe
+      }
+    }
+  }
+  return pe
+}
+
+pub fn total_momentum(bodies: List<Body3D>) : List<Float> {
+  let px = 0.0
+  let py = 0.0
+  let pz = 0.0
+  for i in 0..bodies.len() {
+    let b = bodies[i]
+    let px = px + b.mass * b.vx
+    let py = py + b.mass * b.vy
+    let pz = pz + b.mass * b.vz
+  }
+  return [px, py, pz]
+}
+
+// ── Direct Pairwise Force Evaluation ──────────────────────────────────────
+
+fn eval_lj_fscale(r2: Float, lj_eps: Float, lj_sigma: Float) : Float {
+  let sr2 = (lj_sigma * lj_sigma) / r2
+  let sr6 = sr2 * sr2 * sr2
+  let sr12 = sr6 * sr6
+  return -24.0 * lj_eps * (2.0 * sr12 - sr6) / r2
+}
+
+pub fn compute_direct_accels(bodies: List<Body3D>, cfg: NBodyConfig) : List<List<Float>> {
+  let n = bodies.len()
+  let ax : List<Float> = []
+  let ay : List<Float> = []
+  let az : List<Float> = []
+  for i in 0..n {
+    let ax = push(ax, 0.0)
+    let ay = push(ay, 0.0)
+    let az = push(az, 0.0)
+  }
+  let eps2 = cfg.softening * cfg.softening
+  for i in 0..n {
+    let bi = bodies[i]
+    let is_trap = match cfg.model {
+      ForceModel::HarmonicTrap => true,
+      _ => false,
+    }
+    if is_trap {
+      let ax = list_set(ax, i, -bi.px)
+      let ay = list_set(ay, i, -bi.py)
+      let az = list_set(az, i, -bi.pz)
+    } else {
+      for j in (i + 1)..n {
+        let bj = bodies[j]
+        let dx = bj.px - bi.px
+        let dy = bj.py - bi.py
+        let dz = bj.pz - bi.pz
+        let r2 = dx * dx + dy * dy + dz * dz + eps2
+        let inv_r3 = 1.0 / (r2 * sqrt_f(r2))
+        let f_scale = match cfg.model {
+          ForceModel::Gravitational => cfg.g_const * inv_r3,
+          ForceModel::LennardJones => eval_lj_fscale(r2, cfg.lj_eps, cfg.lj_sigma),
+          ForceModel::HarmonicTrap => 0.0,
+        }
+        let fx_m = f_scale * dx
+        let fy_m = f_scale * dy
+        let fz_m = f_scale * dz
+        let ax = list_set(ax, i, ax[i] + fx_m * bj.mass)
+        let ay = list_set(ay, i, ay[i] + fy_m * bj.mass)
+        let az = list_set(az, i, az[i] + fz_m * bj.mass)
+        let ax = list_set(ax, j, ax[j] - fx_m * bi.mass)
+        let ay = list_set(ay, j, ay[j] - fy_m * bi.mass)
+        let az = list_set(az, j, az[j] - fz_m * bi.mass)
+      }
+    }
+  }
+  let out : List<List<Float>> = []
+  for i in 0..n {
+    let out = push(out, [ax[i], ay[i], az[i]])
+  }
+  return out
+}
+
+// ── Barnes-Hut 3D Octree Construction & Traversal ─────────────────────────
+
+fn empty_children() : List<Int> {
+  return [-1, -1, -1, -1, -1, -1, -1, -1]
+}
+
+fn octant_index(node: OctreeNode, x: Float, y: Float, z: Float) : Int {
+  let idx = 0
+  if x >= node.cx { let idx = idx + 1 }
+  if y >= node.cy { let idx = idx + 2 }
+  if z >= node.cz { let idx = idx + 4 }
+  return idx
+}
+
+fn make_child_node(parent: OctreeNode, oct: Int) : OctreeNode {
+  let q = parent.half_size * 0.5
+  let dx = if (oct % 2) == 1 { q } else { -q }
+  let dy = if ((oct / 2) % 2) == 1 { q } else { -q }
+  let dz = if (oct >= 4) { q } else { -q }
+  return OctreeNode {
+    cx: parent.cx + dx,
+    cy: parent.cy + dy,
+    cz: parent.cz + dz,
+    half_size: q,
+    total_mass: 0.0,
+    com_x: 0.0,
+    com_y: 0.0,
+    com_z: 0.0,
+    body_idx: -1,
+    is_leaf: true,
+    children: empty_children(),
+  }
+}
+
+fn insert_body_into_tree(
+tree: List<OctreeNode>,
+bodies: List<Body3D>,
+node_idx: Int,
+b_idx: Int,
+depth: Int
+) : List<OctreeNode> {
+  let t = tree
+  let curr_idx = node_idx
+  let b = bodies[b_idx]
+  let d = depth
+  let done = false
+  while !done && d < 24 {
+    let nd = t[curr_idx]
+    if nd.is_leaf && nd.body_idx < 0 {
+      let updated = OctreeNode {
+        cx: nd.cx,
+        cy: nd.cy,
+        cz: nd.cz,
+        half_size: nd.half_size,
+        total_mass: b.mass,
+        com_x: b.px,
+        com_y: b.py,
+        com_z: b.pz,
+        body_idx: b_idx,
+        is_leaf: true,
+        children: nd.children,
+      }
+      let t = list_set(t, curr_idx, updated)
+      let done = true
+    } else if nd.is_leaf && nd.body_idx >= 0 {
+      let old_idx = nd.body_idx
+      let old_b = bodies[old_idx]
+      let oct_old = octant_index(nd, old_b.px, old_b.py, old_b.pz)
+      let child_old_idx = t.len()
+      let t = push(t, make_child_node(nd, oct_old))
+      let t = list_set(t, child_old_idx, OctreeNode {
+        cx: t[child_old_idx].cx,
+        cy: t[child_old_idx].cy,
+        cz: t[child_old_idx].cz,
+        half_size: t[child_old_idx].half_size,
+        total_mass: old_b.mass,
+        com_x: old_b.px,
+        com_y: old_b.py,
+        com_z: old_b.pz,
+        body_idx: old_idx,
+        is_leaf: true,
+        children: empty_children(),
+      })
+      let new_children = list_set(nd.children, oct_old, child_old_idx)
+      let new_mass = nd.total_mass + b.mass
+      let new_com_x = (nd.com_x * nd.total_mass + b.px * b.mass) / new_mass
+      let new_com_y = (nd.com_y * nd.total_mass + b.py * b.mass) / new_mass
+      let new_com_z = (nd.com_z * nd.total_mass + b.pz * b.mass) / new_mass
+      let t = list_set(t, curr_idx, OctreeNode {
+        cx: nd.cx,
+        cy: nd.cy,
+        cz: nd.cz,
+        half_size: nd.half_size,
+        total_mass: new_mass,
+        com_x: new_com_x,
+        com_y: new_com_y,
+        com_z: new_com_z,
+        body_idx: -1,
+        is_leaf: false,
+        children: new_children,
+      })
+      let oct_new = octant_index(nd, b.px, b.py, b.pz)
+      let next_child = t[curr_idx].children[oct_new]
+      if next_child < 0 {
+        let next_child = t.len()
+        let t = push(t, make_child_node(t[curr_idx], oct_new))
+        let ch = list_set(t[curr_idx].children, oct_new, next_child)
+        let parent_nd = t[curr_idx]
+        let t = list_set(t, curr_idx, OctreeNode {
+          cx: parent_nd.cx,
+          cy: parent_nd.cy,
+          cz: parent_nd.cz,
+          half_size: parent_nd.half_size,
+          total_mass: parent_nd.total_mass,
+          com_x: parent_nd.com_x,
+          com_y: parent_nd.com_y,
+          com_z: parent_nd.com_z,
+          body_idx: -1,
+          is_leaf: false,
+          children: ch,
+        })
+      }
+      let curr_idx = next_child
+      let d = d + 1
+    } else {
+      let new_mass = nd.total_mass + b.mass
+      let new_com_x = (nd.com_x * nd.total_mass + b.px * b.mass) / new_mass
+      let new_com_y = (nd.com_y * nd.total_mass + b.py * b.mass) / new_mass
+      let new_com_z = (nd.com_z * nd.total_mass + b.pz * b.mass) / new_mass
+      let oct_new = octant_index(nd, b.px, b.py, b.pz)
+      let ch = nd.children
+      let next_child = ch[oct_new]
+      if next_child < 0 {
+        let next_child = t.len()
+        let t = push(t, make_child_node(nd, oct_new))
+        let ch = list_set(ch, oct_new, next_child)
+      }
+      let t = list_set(t, curr_idx, OctreeNode {
+        cx: nd.cx,
+        cy: nd.cy,
+        cz: nd.cz,
+        half_size: nd.half_size,
+        total_mass: new_mass,
+        com_x: new_com_x,
+        com_y: new_com_y,
+        com_z: new_com_z,
+        body_idx: -1,
+        is_leaf: false,
+        children: ch,
+      })
+      let curr_idx = next_child
+      let d = d + 1
+    }
+  }
+  return t
+}
+
+pub fn build_octree(bodies: List<Body3D>) : List<OctreeNode> {
+  if bodies.len() == 0 {
+    return []
+  }
+  let min_x = bodies[0].px
+  let max_x = bodies[0].px
+  let min_y = bodies[0].py
+  let max_y = bodies[0].py
+  let min_z = bodies[0].pz
+  let max_z = bodies[0].pz
+  for i in 1..bodies.len() {
+    let b = bodies[i]
+    if b.px < min_x { let min_x = b.px }
+    if b.px > max_x { let max_x = b.px }
+    if b.py < min_y { let min_y = b.py }
+    if b.py > max_y { let max_y = b.py }
+    if b.pz < min_z { let min_z = b.pz }
+    if b.pz > max_z { let max_z = b.pz }
+  }
+  let cx = 0.5 * (min_x + max_x)
+  let cy = 0.5 * (min_y + max_y)
+  let cz = 0.5 * (min_z + max_z)
+  let span = max(max_x - min_x, max(max_y - min_y, max_z - min_z))
+  let half = max(1.0, 0.55 * span)
+  let root = OctreeNode {
+    cx: cx,
+    cy: cy,
+    cz: cz,
+    half_size: half,
+    total_mass: 0.0,
+    com_x: 0.0,
+    com_y: 0.0,
+    com_z: 0.0,
+    body_idx: -1,
+    is_leaf: true,
+    children: empty_children(),
+  }
+  let tree = [root]
+  for i in 0..bodies.len() {
+    let tree = insert_body_into_tree(tree, bodies, 0, i, 0)
+  }
+  return tree
+}
+
+pub fn barnes_hut_accel_for_body(
+bodies: List<Body3D>,
+tree: List<OctreeNode>,
+target_idx: Int,
+cfg: NBodyConfig
+) : List<Float> {
+  if tree.len() == 0 {
+    return [0.0, 0.0, 0.0]
+  }
+  let bi = bodies[target_idx]
+  let ax = 0.0
+  let ay = 0.0
+  let az = 0.0
+  let eps2 = cfg.softening * cfg.softening
+  let stack = [0]
+  while stack.len() > 0 {
+    let top_i = stack.len() - 1
+    let n_idx = stack[top_i]
+    let next_stack : List<Int> = []
+    for k in 0..top_i {
+      let next_stack = push(next_stack, stack[k])
+    }
+    let stack = next_stack
+    let nd = tree[n_idx]
+    if nd.total_mass > 0.0 {
+      if nd.is_leaf && nd.body_idx == target_idx {
+        // Skip self
+      } else {
+        let dx = nd.com_x - bi.px
+        let dy = nd.com_y - bi.py
+        let dz = nd.com_z - bi.pz
+        let dist2 = dx * dx + dy * dy + dz * dz + eps2
+        let dist = sqrt_f(dist2)
+        let size = nd.half_size * 2.0
+        if nd.is_leaf || (size / dist) < cfg.theta {
+          let f = cfg.g_const * nd.total_mass / (dist2 * dist)
+          let ax = ax + f * dx
+          let ay = ay + f * dy
+          let az = az + f * dz
+        } else {
+          for c in 0..8 {
+            if nd.children[c] >= 0 {
+              let stack = push(stack, nd.children[c])
+            }
+          }
+        }
+      }
+    }
+  }
+  return [ax, ay, az]
+}
+
+fn compute_accels(bodies: List<Body3D>, cfg: NBodyConfig) : List<List<Float>> {
+  return match cfg.method {
+    SolverMethod::DirectVerlet => compute_direct_accels(bodies, cfg),
+    SolverMethod::BarnesHutOctree => {
+      let tree = build_octree(bodies)
+      let out : List<List<Float>> = []
+      for i in 0..bodies.len() {
+        let out = push(out, barnes_hut_accel_for_body(bodies, tree, i, cfg))
+      }
+      out
+    },
+  }
+}
+
+// ── Symplectic Velocity Verlet Step & Simulation ──────────────────────────
+
+pub fn step_nbody_verlet(bodies: List<Body3D>, cfg: NBodyConfig) : List<Body3D> {
+  let n = bodies.len()
+  let a0 = compute_accels(bodies, cfg)
+  let dt = cfg.dt
+  let half_dt = 0.5 * dt
+  let drifted : List<Body3D> = []
+  for i in 0..n {
+    let b = bodies[i]
+    let vx_h = b.vx + half_dt * a0[i][0]
+    let vy_h = b.vy + half_dt * a0[i][1]
+    let vz_h = b.vz + half_dt * a0[i][2]
+    let drifted = push(drifted, Body3D {
+      id: b.id,
+      mass: b.mass,
+      px: b.px + dt * vx_h,
+      py: b.py + dt * vy_h,
+      pz: b.pz + dt * vz_h,
+      vx: vx_h,
+      vy: vy_h,
+      vz: vz_h,
+    })
+  }
+  let a1 = compute_accels(drifted, cfg)
+  let next_bodies : List<Body3D> = []
+  for i in 0..n {
+    let b = drifted[i]
+    let next_bodies = push(next_bodies, Body3D {
+      id: b.id,
+      mass: b.mass,
+      px: b.px,
+      py: b.py,
+      pz: b.pz,
+      vx: b.vx + half_dt * a1[i][0],
+      vy: b.vy + half_dt * a1[i][1],
+      vz: b.vz + half_dt * a1[i][2],
+    })
+  }
+  return next_bodies
+}
+
+pub fn run_nbody_simulation(bodies: List<Body3D>, cfg: NBodyConfig, steps: Int) : Option<NBodyAudit> {
+  if bodies.len() == 0 || steps <= 0 || cfg.dt <= 0.0 || cfg.softening < 0.0 {
+    return Option::None
+  }
+  for i in 0..bodies.len() {
+    if bodies[i].mass <= 0.0 {
+      return Option::None
+    }
+  }
+  let e0 = kinetic_energy(bodies) + potential_energy(bodies, cfg)
+  let p0 = total_momentum(bodies)
+  let p0_norm = vec3_norm(p0)
+  let max_e_drift = 0.0
+  let max_p_drift = 0.0
+  let curr = bodies
+  let e_last = e0
+  let p_last_norm = p0_norm
+  for s in 0..steps {
+    let curr = step_nbody_verlet(curr, cfg)
+    let e_curr = kinetic_energy(curr) + potential_energy(curr, cfg)
+    let p_curr = total_momentum(curr)
+    let dp = vec3_norm([p_curr[0] - p0[0], p_curr[1] - p0[1], p_curr[2] - p0[2]])
+    let de = abs_f(e_curr - e0)
+    if de > max_e_drift { let max_e_drift = de }
+    if dp > max_p_drift { let max_p_drift = dp }
+    let e_last = e_curr
+    let p_last_norm = vec3_norm(p_curr)
+  }
+  return Option::Some(NBodyAudit {
+    initial_energy: e0,
+    final_energy: e_last,
+    max_energy_drift: max_e_drift,
+    initial_mom_norm: p0_norm,
+    final_mom_norm: p_last_norm,
+    max_momentum_drift: max_p_drift,
+    steps_taken: steps,
+    final_bodies: curr,
+  })
+}

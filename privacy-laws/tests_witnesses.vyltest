@@ -1,0 +1,70 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/privacy-laws`.
+
+use std::collections
+use std::time
+use src::lib
+
+branch valid_privacy_processing() {
+  commit ~> ExcessiveFieldsCount(t + 1) = 0
+  commit ~> UnconsentedPurposeCount(t + 1) = 0
+  commit ~> ProcessingWithoutConsent(t + 1) = 0
+  commit ~> ExpiredRetentionCount(t + 1) = 0
+  commit ~> IllegalTransferCount(t + 1) = 0
+  commit ~> ResidualErasedCopies(t + 1) = 0
+  revert ~> ExcessiveFieldsCount(t + 1) = ExcessiveFieldsCount(t)
+  revert ~> UnconsentedPurposeCount(t + 1) = UnconsentedPurposeCount(t)
+  revert ~> ProcessingWithoutConsent(t + 1) = ProcessingWithoutConsent(t)
+  revert ~> ExpiredRetentionCount(t + 1) = ExpiredRetentionCount(t)
+  revert ~> IllegalTransferCount(t + 1) = IllegalTransferCount(t)
+  revert ~> ResidualErasedCopies(t + 1) = ResidualErasedCopies(t)
+}
+
+test witness_temporal_privacy {
+  valid_privacy_processing()
+  assert ExcessiveFieldsCount(1) == 0
+  assert ProcessingWithoutConsent(1) == 0
+  assert ResidualErasedCopies(1) == 0
+}
+
+test witness_minimization_purpose_and_consent {
+  let req = strset_insert(strset_insert(strset_new(), "email"), "country")
+  let col = strset_insert(strset_new(), "email")
+  assert check_data_minimization(col, req)
+  assert strset_len(excessive_fields(col, req)) == 0
+
+  let purposes = strset_insert(strset_insert(strset_new(), "billing"), "support")
+  assert check_purpose_limitation("billing", purposes)
+
+  let consent = ConsentRecord {
+    subject_id: "subj-1",
+    regime: PrivacyRegime::GDPR,
+    granted: true,
+    withdrawn: false,
+    consented_at: 100,
+    withdrawn_at: 0,
+    retention_until: 500,
+    consented_purposes: purposes,
+  }
+  assert check_consent_before_process(consent, 250)
+  assert check_retention_bound(100, 400, 250)
+}
+
+test witness_residency_and_erasure {
+  let eu = strset_insert(strset_insert(strset_new(), "eu-west-1"), "eu-central-1")
+  let local_tx = TransferRequest {
+    subject_jurisdiction: "EU",
+    target_region: "eu-central-1",
+    has_adequacy_or_scc: false,
+    is_strictly_necessary: false,
+  }
+  assert check_cross_border_residency(local_tx, eu)
+
+  let proof = ErasureProof {
+    subject_id: "subj-1",
+    requested_at: 1000,
+    erased_at: 1020,
+    residual_copies: 0,
+    backup_tombstoned: true,
+  }
+  assert verify_erasure_proof(proof, 30)
+}

@@ -1,0 +1,230 @@
+/// `@veyll/uniqueness` — Formal Idempotency, Anti-Replay & Nullifier Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::collections` and `std::hash`.
+/// Covers:
+/// - Global idempotency keys & payload-hash consistency
+/// - Sliding-window nonce anti-replay
+/// - Single-spend cryptographic nullifiers
+/// - Deterministic partition uniqueness & disjointness
+/// - Domain-separated collision-free namespaces
+
+use std::collections
+use std::hash
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum IdempotencyStatus {
+  FreshAccepted,
+  ReplayedCached,
+  ConflictPayloadMismatch,
+}
+
+pub struct IdempotencyRecord {
+  key: String,
+  payload_hash: String,
+  outcome: String,
+}
+
+pub struct IdempotencyResult {
+  status: IdempotencyStatus,
+  outcome: String,
+  next_store: Map<String, IdempotencyRecord>,
+}
+
+pub struct NonceWindow {
+  floor: Int,
+  width: Int,
+  seen: IntSet,
+}
+
+pub struct NonceCheckResult {
+  accepted: Bool,
+  next_window: NonceWindow,
+}
+
+pub struct NullifierResult {
+  accepted: Bool,
+  next_spent: StringSet,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state DuplicateEffectCount(t) : Int = 0
+state PayloadMismatchCount(t) : Int = 0
+state ReplayedNonceCount(t) : Int = 0
+state OutOfWindowNonceCount(t) : Int = 0
+state DoubleSpendCount(t) : Int = 0
+state CrossPartitionDupCount(t) : Int = 0
+state NamespaceCollisionCount(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// An idempotency key must never produce more than one side effect.
+constraint IdempotencySingleEffect {
+  forall t: DuplicateEffectCount(t) == 0
+}
+
+/// Reusing an idempotency key with a different payload hash is forbidden.
+constraint IdempotencyPayloadConsistent {
+  forall t: PayloadMismatchCount(t) == 0
+}
+
+/// No nonce may be accepted more than once.
+constraint SlidingNonceAntiReplay {
+  forall t: ReplayedNonceCount(t) == 0
+}
+
+/// Nonces outside the active sliding window `[floor, floor + width]` are rejected.
+constraint NonceWindowBounds {
+  forall t: OutOfWindowNonceCount(t) == 0
+}
+
+/// A nullifier may be spent at most once.
+constraint SingleSpendNullifier {
+  forall t: DoubleSpendCount(t) == 0
+}
+
+/// Distinct partitions must never claim ownership of the same entity key.
+constraint PartitionUniqueness {
+  forall t: CrossPartitionDupCount(t) == 0
+}
+
+/// Domain-separated namespace keys must remain collision-free.
+constraint NamespaceCollisionFree {
+  forall t: NamespaceCollisionCount(t) == 0
+}
+
+// ── Pure Uniqueness & Anti-Replay Evaluators ──────────────────────────────
+
+/// Derive a deterministic domain-separated idempotency key via BLAKE3.
+pub fn derive_idempotency_key(
+namespace: String,
+actor: String,
+operation: String,
+request_id: String
+) : String {
+  let ns_h = blake3_str(namespace)
+  let act_h = blake3_str(actor + ":" + operation)
+  let head = hash_pair(ns_h, act_h)
+  return hash_pair(head, blake3_str(request_id))
+}
+
+/// Process an idempotent request against `store`.
+pub fn process_idempotent_request(
+store: Map<String, IdempotencyRecord>,
+key: String,
+payload_hash: String,
+outcome: String
+) : IdempotencyResult {
+  return match map_lookup(store, key) {
+    Option::Some(rec) => if rec.payload_hash == payload_hash {
+      IdempotencyResult {
+        status: IdempotencyStatus::ReplayedCached,
+        outcome: rec.outcome,
+        next_store: store,
+      }
+    } else {
+      IdempotencyResult {
+        status: IdempotencyStatus::ConflictPayloadMismatch,
+        outcome: "",
+        next_store: store,
+      }
+    },
+    Option::None => IdempotencyResult {
+      status: IdempotencyStatus::FreshAccepted,
+      outcome: outcome,
+      next_store: map_insert(store, key, IdempotencyRecord {
+        key: key,
+        payload_hash: payload_hash,
+        outcome: outcome,
+      }),
+    },
+  }
+}
+
+/// Create a fresh sliding nonce window `[floor, floor + width]`.
+pub fn nonce_window_new(floor: Int, width: Int) : NonceWindow {
+  let f = if floor < 0 { 0 } else { floor }
+  let w = if width < 1 { 1 } else { width }
+  return NonceWindow { floor: f, width: w, seen: set_new() }
+}
+
+/// Check and record `nonce` against `win`, advancing `floor` if needed.
+pub fn check_and_record_nonce(win: NonceWindow, nonce: Int) : NonceCheckResult {
+  if nonce < win.floor || nonce > win.floor + win.width {
+    return NonceCheckResult { accepted: false, next_window: win }
+  }
+  if set_contains(win.seen, nonce) {
+    return NonceCheckResult { accepted: false, next_window: win }
+  }
+  let next_seen = set_insert(win.seen, nonce)
+  return NonceCheckResult {
+    accepted: true,
+    next_window: NonceWindow { floor: win.floor, width: win.width, seen: next_seen },
+  }
+}
+
+/// Advance the sliding window floor to `new_floor` and prune expired nonces.
+pub fn advance_nonce_window(win: NonceWindow, new_floor: Int) : NonceWindow {
+  if new_floor <= win.floor {
+    return win
+  }
+  let kept = set_new()
+  let n = win.seen.items.len()
+  for i in 0..n {
+    let v = win.seen.items[i]
+    if v >= new_floor {
+      let kept = set_insert(kept, v)
+    }
+  }
+  return NonceWindow { floor: new_floor, width: win.width, seen: kept }
+}
+
+/// Attempt to spend `nullifier`; fails if already present in `spent`.
+pub fn spend_nullifier(spent: StringSet, nullifier: String) : NullifierResult {
+  if nullifier == "" || strset_contains(spent, nullifier) {
+    return NullifierResult { accepted: false, next_spent: spent }
+  }
+  return NullifierResult { accepted: true, next_spent: strset_insert(spent, nullifier) }
+}
+
+/// Deterministically assign `entity_id` in `namespace` to one of `num_partitions`.
+pub fn partition_slot(namespace: String, entity_id: String, num_partitions: Int) : Int {
+  if num_partitions <= 1 {
+    return 0
+  }
+  let digest = hash_pair(blake3_str(namespace), blake3_str(entity_id))
+  let h = abs(hash_state(digest).len() * 31 + digest.len())
+  // Use deterministic character-independent numeric mixing from hash_state
+  let rng = rng_from_seed(digest.len() + entity_id.len() * 131 + namespace.len() * 17)
+  let step = rng_next_range(rng, 0, num_partitions)
+  return step[1]
+}
+
+/// Return true if all partition key sets are pairwise disjoint.
+pub fn check_partition_uniqueness(partitions: List<StringSet>) : Bool {
+  let seen = strset_new()
+  let n = partitions.len()
+  for i in 0..n {
+    let p = partitions[i]
+    let overlap = strset_intersect(seen, p)
+    if strset_len(overlap) > 0 {
+      return false
+    }
+    let seen = strset_union(seen, p)
+  }
+  return true
+}
+
+/// Compute a collision-free domain-separated identifier `H(0x01 || H(ns) || H(local_id))`.
+pub fn domain_separated_id(namespace: String, local_id: String) : String {
+  return hash_pair(blake3_str(namespace), blake3_str(local_id))
+}
+
+/// Return true when two namespaces are non-empty and distinct.
+pub fn namespaces_disjoint(ns_a: String, ns_b: String) : Bool {
+  if ns_a == "" || ns_b == "" {
+    return false
+  }
+  return blake3_str(ns_a) != blake3_str(ns_b)
+}

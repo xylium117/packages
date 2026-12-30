@@ -1,0 +1,26 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/crdt-seq`.
+
+use src::lib
+
+test pruned_negative_visible_len {
+  seq_delete_char(1)
+  assert VisibleLen(1) == 0
+  assert TotalNodes(1) == 0
+}
+
+test adversarial_out_of_bounds_delete_and_empty_undo {
+  let d = rich_new()
+  // Undo/redo on empty stack are safe no-ops
+  let d1 = rich_undo(d)
+  let d2 = rich_redo(d1)
+  assert rga_to_text(d2.rga) == ""
+
+  // Out-of-bounds delete and mark are safe no-ops
+  let d3 = rich_delete_at(d2, 99)
+  let d4 = rich_add_mark(d3, "bad", "bold", 0, 5, 1)
+  assert d4.marks.len() == 0
+
+  // Cursor anchor on empty doc resolves to 0
+  let anc = rga_anchor_at(d4.rga, 0, false)
+  assert rga_resolve_cursor(d4.rga, anc) == 0
+}

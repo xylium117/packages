@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/raft-core"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Full Raft consensus engine with pre-vote, leader elections, log compaction/snapshots, joint-consensus membership changes, and ReadIndex."
+license = "MIT OR Apache-2.0"
+keywords = ["raft", "consensus", "pre-vote", "snapshot", "joint-consensus", "read-index", "distributed"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/quorum-rules" = { version = "1.0.0", path = "../quorum-rules" }
+"@veyll/leader-lease" = { version = "1.0.0", path = "../leader-lease" }
+
+[constraints]
+MonotonicTerm = "forall t: RaftCurrentTerm(t) >= RaftPrevTerm(t)"
+SingleLeaderPerTerm = "forall t: RaftLeadersInTerm(t) <= 1 && RaftLeadersInTerm(t) >= 0"
+QuorumIntersection = "forall t: 2 * RaftQuorumSize(t) > RaftClusterSize(t)"
+CommitIndexMonotonic = "forall t: RaftCommitIndex(t) >= RaftPrevCommitIndex(t)"
+SnapshotWithinCommit = "forall t: RaftSnapshotIndex(t) <= RaftCommitIndex(t)"
+MonotonicRaftTick = "forall t: RaftTick(t) >= 0"

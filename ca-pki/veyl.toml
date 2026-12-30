@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/ca-pki"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Internal PKI & certificate lifecycle engine (CSR policy, chain validation, CRL/OCSP stapling, short-lived certs)."
+license = "MIT OR Apache-2.0"
+keywords = ["pki", "x509", "csr", "crl", "ocsp", "certificate", "chain-validation"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/retention-laws" = { version = "1.0.0", path = "../retention-laws" }
+
+[constraints]
+NonNegativeIssued = "forall t: IssuedCerts(t) >= 0"
+RevokedWithinIssued = "forall t: RevokedCerts(t) <= IssuedCerts(t)"
+ShortLivedCertTtl = "forall t: LastCertTtlMs(t) <= MaxCertTtlMs(t)"
+ZeroChainViolations = "forall t: ChainViolations(t) == 0"

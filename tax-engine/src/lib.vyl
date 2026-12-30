@@ -1,0 +1,409 @@
+/// `@veyll/tax-engine` — Multi-Country Tax Determination & Filing Engine (Weave).
+///
+/// Composes `@veyll/tax-bounds`, `@core/bitemporal-log`, and `@veyll/invoice-rules`:
+/// - Multi-jurisdiction Sales Tax (US), VAT (EU/UK), and GST (CA/AU/IN) determination
+/// - Economic & physical nexus threshold tracking
+/// - Exemption certificate validation (resale, government, zero-rated export)
+/// - Reverse-charge B2B VAT & invoice line-item audit
+/// - Periodic tax return / filing export aggregation
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state TaxTick(t) : Int = 0
+state TaxTotalBase(t) : Int = 0
+state TaxTotalCollected(t) : Int = 0
+state TaxTotalExempt(t) : Int = 0
+state TaxAuditValid(t) : Int = 1
+
+constraint NonNegativeTaxableBase {
+  forall t: TaxTotalBase(t) >= 0
+}
+
+constraint NonNegativeTaxCollected {
+  forall t: TaxTotalCollected(t) >= 0
+}
+
+constraint TaxBoundedByBase {
+  forall t: TaxTotalCollected(t) <= TaxTotalBase(t)
+}
+
+constraint ExemptWithinBase {
+  forall t: TaxTotalExempt(t) <= TaxTotalBase(t)
+}
+
+constraint AuditIntegrityValid {
+  forall t: TaxAuditValid(t) == 1
+}
+
+constraint MonotonicTaxTick {
+  forall t: TaxTick(t) >= 0
+}
+
+branch record_tax_invoice(base_amt: Int, tax_amt: Int, exempt_amt: Int) {
+  commit ~> TaxTick(t + 1) = TaxTick(t) + 1
+  commit ~> TaxTotalBase(t + 1) = TaxTotalBase(t) + base_amt
+  commit ~> TaxTotalCollected(t + 1) = TaxTotalCollected(t) + tax_amt
+  commit ~> TaxTotalExempt(t + 1) = TaxTotalExempt(t) + exempt_amt
+  revert ~> TaxTick(t + 1) = TaxTick(t)
+  revert ~> TaxTotalBase(t + 1) = TaxTotalBase(t)
+  revert ~> TaxTotalCollected(t + 1) = TaxTotalCollected(t)
+  revert ~> TaxTotalExempt(t + 1) = TaxTotalExempt(t)
+}
+
+branch invalidate_audit(flag: Int) {
+  commit ~> TaxTick(t + 1) = TaxTick(t) + 1
+  commit ~> TaxAuditValid(t + 1) = flag
+  revert ~> TaxTick(t + 1) = TaxTick(t)
+  revert ~> TaxAuditValid(t + 1) = TaxAuditValid(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum TaxRegime {
+  SalesTax,
+  VAT,
+  GST
+}
+
+pub enum TaxCategory {
+  Standard,
+  Reduced,
+  ZeroRated,
+  Exempt
+}
+
+pub struct JurisdictionRule {
+  jurisdiction_id: Int,
+  country_code: Int,
+  regime: TaxRegime,
+  standard_rate_bps: Int,
+  reduced_rate_bps: Int,
+  nexus_sales_threshold: Int,
+  nexus_tx_threshold: Int,
+  physical_nexus: Bool,
+}
+
+pub struct NexusTracker {
+  jurisdiction_id: Int,
+  cumulative_sales: Int,
+  cumulative_txs: Int,
+  registered: Bool,
+}
+
+pub struct ExemptionCert {
+  cert_id: Int,
+  customer_id: Int,
+  jurisdiction_id: Int,
+  valid_from: Int,
+  valid_until: Int,
+  revoked: Bool,
+}
+
+pub struct InvoiceLine {
+  line_id: Int,
+  net_amount: Int,
+  category: TaxCategory,
+}
+
+pub struct TaxInvoice {
+  invoice_id: Int,
+  customer_id: Int,
+  jurisdiction_id: Int,
+  period: Int,
+  is_b2b_reverse_charge: Bool,
+  subtotal: Int,
+  taxable_amount: Int,
+  exempt_amount: Int,
+  tax_amount: Int,
+  total_amount: Int,
+  audit_passed: Bool,
+}
+
+pub struct FilingReturn {
+  jurisdiction_id: Int,
+  period: Int,
+  gross_sales: Int,
+  exempt_sales: Int,
+  taxable_sales: Int,
+  tax_due: Int,
+  invoice_count: Int,
+}
+
+pub struct TaxEngine {
+  rules: List<JurisdictionRule>,
+  nexus: List<NexusTracker>,
+  certs: List<ExemptionCert>,
+  invoices: List<TaxInvoice>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn tax_engine_new() : TaxEngine {
+  return TaxEngine {
+    rules: [],
+    nexus: [],
+    certs: [],
+    invoices: []
+  }
+}
+
+pub fn register_jurisdiction(
+eng: TaxEngine,
+jurisdiction_id: Int,
+country_code: Int,
+regime: TaxRegime,
+standard_rate_bps: Int,
+reduced_rate_bps: Int,
+nexus_sales_threshold: Int,
+nexus_tx_threshold: Int,
+physical_nexus: Bool
+) : Option<TaxEngine> {
+  if standard_rate_bps < 0 || standard_rate_bps > 5000 {
+    return Option::None
+  }
+  if reduced_rate_bps < 0 || reduced_rate_bps > standard_rate_bps {
+    return Option::None
+  }
+  for i in 0..len(eng.rules) {
+    if eng.rules[i].jurisdiction_id == jurisdiction_id {
+      return Option::None
+    }
+  }
+  let rule = JurisdictionRule {
+    jurisdiction_id: jurisdiction_id,
+    country_code: country_code,
+    regime: regime,
+    standard_rate_bps: standard_rate_bps,
+    reduced_rate_bps: reduced_rate_bps,
+    nexus_sales_threshold: nexus_sales_threshold,
+    nexus_tx_threshold: nexus_tx_threshold,
+    physical_nexus: physical_nexus
+  }
+  let tracker = NexusTracker {
+    jurisdiction_id: jurisdiction_id,
+    cumulative_sales: 0,
+    cumulative_txs: 0,
+    registered: physical_nexus
+  }
+  return Option::Some(TaxEngine {
+    rules: push(eng.rules, rule),
+    nexus: push(eng.nexus, tracker),
+    certs: eng.certs,
+    invoices: eng.invoices
+  })
+}
+
+pub fn add_exemption_cert(
+eng: TaxEngine,
+cert_id: Int,
+customer_id: Int,
+jurisdiction_id: Int,
+valid_from: Int,
+valid_until: Int
+) : Option<TaxEngine> {
+  if valid_until <= valid_from {
+    return Option::None
+  }
+  let cert = ExemptionCert {
+    cert_id: cert_id,
+    customer_id: customer_id,
+    jurisdiction_id: jurisdiction_id,
+    valid_from: valid_from,
+    valid_until: valid_until,
+    revoked: false
+  }
+  return Option::Some(TaxEngine {
+    rules: eng.rules,
+    nexus: eng.nexus,
+    certs: push(eng.certs, cert),
+    invoices: eng.invoices
+  })
+}
+
+pub fn has_valid_exemption(
+eng: TaxEngine,
+customer_id: Int,
+jurisdiction_id: Int,
+period: Int
+) : Bool {
+  for i in 0..len(eng.certs) {
+    let c = eng.certs[i]
+    if c.customer_id == customer_id && c.jurisdiction_id == jurisdiction_id && !c.revoked {
+      if period >= c.valid_from && period <= c.valid_until {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+pub fn has_nexus(rule: JurisdictionRule, tracker: NexusTracker) : Bool {
+  if rule.physical_nexus || tracker.registered {
+    return true
+  }
+  if tracker.cumulative_sales >= rule.nexus_sales_threshold {
+    return true
+  }
+  if rule.nexus_tx_threshold > 0 && tracker.cumulative_txs >= rule.nexus_tx_threshold {
+    return true
+  }
+  return false
+}
+
+// ── Determination & Invoice Audit ─────────────────────────────────────────
+
+pub fn determine_and_post_invoice(
+eng: TaxEngine,
+invoice_id: Int,
+customer_id: Int,
+jurisdiction_id: Int,
+period: Int,
+is_b2b_reverse_charge: Bool,
+lines: List<InvoiceLine>
+) : Option<TaxEngine> {
+  if len(lines) == 0 {
+    return Option::None
+  }
+  for i in 0..len(eng.invoices) {
+    if eng.invoices[i].invoice_id == invoice_id {
+      return Option::None
+    }
+  }
+  let r_idx = -1
+  for i in 0..len(eng.rules) {
+    if eng.rules[i].jurisdiction_id == jurisdiction_id {
+      let r_idx = i
+    }
+  }
+  if r_idx < 0 {
+    return Option::None
+  }
+  let rule = eng.rules[r_idx]
+  let tracker = eng.nexus[r_idx]
+  let nexus_active = has_nexus(rule, tracker)
+  let exempt_cert = has_valid_exemption(eng, customer_id, jurisdiction_id, period)
+
+  let subtotal = 0
+  let taxable_amt = 0
+  let exempt_amt = 0
+  let tax_amt = 0
+
+  for i in 0..len(lines) {
+    let ln_item = lines[i]
+    if ln_item.net_amount < 0 {
+      return Option::None
+    }
+    let subtotal = subtotal + ln_item.net_amount
+    if exempt_cert || is_b2b_reverse_charge || !nexus_active {
+      let exempt_amt = exempt_amt + ln_item.net_amount
+    } else {
+      let rate_bps = match ln_item.category {
+        TaxCategory::Standard => rule.standard_rate_bps,
+        TaxCategory::Reduced => rule.reduced_rate_bps,
+        TaxCategory::ZeroRated => 0,
+        TaxCategory::Exempt => 0
+      }
+      if rate_bps == 0 {
+        let exempt_amt = exempt_amt + ln_item.net_amount
+      } else {
+        let taxable_amt = taxable_amt + ln_item.net_amount
+        let line_tax = (ln_item.net_amount * rate_bps) / 10000
+        let tax_amt = tax_amt + line_tax
+      }
+    }
+  }
+
+  let total_amt = subtotal + tax_amt
+  let audit_ok = (taxable_amt + exempt_amt == subtotal) && (tax_amt <= taxable_amt) && (total_amt >= subtotal)
+  let inv = TaxInvoice {
+    invoice_id: invoice_id,
+    customer_id: customer_id,
+    jurisdiction_id: jurisdiction_id,
+    period: period,
+    is_b2b_reverse_charge: is_b2b_reverse_charge,
+    subtotal: subtotal,
+    taxable_amount: taxable_amt,
+    exempt_amount: exempt_amt,
+    tax_amount: tax_amt,
+    total_amount: total_amt,
+    audit_passed: audit_ok
+  }
+
+  let new_sales = tracker.cumulative_sales + subtotal
+  let new_txs = tracker.cumulative_txs + 1
+  let now_reg = tracker.registered || (new_sales >= rule.nexus_sales_threshold) || (rule.nexus_tx_threshold > 0 && new_txs >= rule.nexus_tx_threshold)
+  let updated_tracker = NexusTracker {
+    jurisdiction_id: tracker.jurisdiction_id,
+    cumulative_sales: new_sales,
+    cumulative_txs: new_txs,
+    registered: now_reg
+  }
+  return Option::Some(TaxEngine {
+    rules: eng.rules,
+    nexus: list_set(eng.nexus, r_idx, updated_tracker),
+    certs: eng.certs,
+    invoices: push(eng.invoices, inv)
+  })
+}
+
+pub fn audit_invoice(inv: TaxInvoice) : Bool {
+  if inv.subtotal < 0 || inv.tax_amount < 0 || inv.exempt_amount < 0 {
+    return false
+  }
+  if inv.taxable_amount + inv.exempt_amount != inv.subtotal {
+    return false
+  }
+  if inv.total_amount != inv.subtotal + inv.tax_amount {
+    return false
+  }
+  return inv.audit_passed
+}
+
+pub fn export_filing_return(eng: TaxEngine, jurisdiction_id: Int, period: Int) : FilingReturn {
+  let gross = 0
+  let exempt = 0
+  let taxable = 0
+  let tax_due = 0
+  let cnt = 0
+  for i in 0..len(eng.invoices) {
+    let inv = eng.invoices[i]
+    if inv.jurisdiction_id == jurisdiction_id && inv.period == period {
+      let gross = gross + inv.subtotal
+      let exempt = exempt + inv.exempt_amount
+      let taxable = taxable + inv.taxable_amount
+      let tax_due = tax_due + inv.tax_amount
+      let cnt = cnt + 1
+    }
+  }
+  return FilingReturn {
+    jurisdiction_id: jurisdiction_id,
+    period: period,
+    gross_sales: gross,
+    exempt_sales: exempt,
+    taxable_sales: taxable,
+    tax_due: tax_due,
+    invoice_count: cnt
+  }
+}

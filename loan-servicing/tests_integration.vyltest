@@ -1,0 +1,74 @@
+/// Integration & Witness Tests (● VERIFIED) for `@veyll/loan-servicing`.
+
+use src::lib
+
+test integration_amortization_escrow_and_payoff {
+  let p0 = portfolio_new()
+  // $100,000 loan at 6.00% (600 bps) for 360 months, $300/mo escrow, $1000 initial escrow
+  let p1 = match originate_new_loan(p0, 1, 10, 10000000, 600, 360, 30000, 100000, 15) {
+    Option::Some(x) => x,
+    Option::None => p0,
+  }
+  assert p1.loans[0].monthly_pi_cents > 59000
+  assert p1.loans[0].monthly_pi_cents < 61000
+
+  let total_due = p1.loans[0].monthly_pi_cents + 30000
+  let p2 = match service_monthly_payment(p1, 1, total_due) {
+    Option::Some(x) => x,
+    Option::None => p1,
+  }
+  assert p2.loans[0].principal_balance_cents < 10000000
+  assert p2.loans[0].escrow_balance_cents == 130000
+
+  // Disburse $1,100 tax bill from escrow
+  let p3 = match disburse_escrow_bill(p2, 1, 110000) {
+    Option::Some(x) => x,
+    Option::None => p2,
+  }
+  assert p3.loans[0].escrow_balance_cents == 20000
+  assert p3.disbursements_cents == 110000
+
+  let q = match compute_payoff_quote(p3, 1, 15) {
+    Option::Some(x) => x,
+    Option::None => PayoffQuote { loan_id: 0, principal_cents: 0, accrued_interest_cents: 0, unpaid_fees_cents: 0, escrow_credit_cents: 0, total_payoff_cents: 0 },
+  }
+  assert q.escrow_credit_cents == 20000
+  assert q.total_payoff_cents > 9900000
+}
+
+test integration_delinquency_and_forbearance_capitalization {
+  let p0 = portfolio_new()
+  let p1 = match originate_new_loan(p0, 2, 20, 5000000, 600, 120, 0, 0, 15) {
+    Option::Some(x) => x,
+    Option::None => p0,
+  }
+  // 20 days past due (> 15 grace days) -> DPD30 + $50 late fee
+  let p2 = match advance_delinquency(p1, 2, 20, 5000) {
+    Option::Some(x) => x,
+    Option::None => p1,
+  }
+  assert p2.loans[0].unpaid_fees_cents == 5000
+
+  // 3-month forbearance then capitalize deferred interest
+  let p3 = match enter_forbearance(p2, 2, 3) {
+    Option::Some(x) => x,
+    Option::None => p2,
+  }
+  assert p3.loans[0].deferred_interest_cents == 75000
+  let p4 = match exit_forbearance_capitalize(p3, 2) {
+    Option::Some(x) => x,
+    Option::None => p3,
+  }
+  assert p4.loans[0].principal_balance_cents == 5075000
+  assert p4.loans[0].deferred_interest_cents == 0
+}
+
+test witness_reversible_loan_branches {
+  originate_loan(10000000, 100000)
+  apply_payment(10000, 50000, 30000)
+  disburse_escrow(80000)
+  assert LoanTick(3) == 3
+  assert PrincipalOutstandingCents(3) == 9990000
+  assert EscrowBalanceCents(3) == 50000
+  assert TotalInterestCollectedCents(3) == 50000
+}

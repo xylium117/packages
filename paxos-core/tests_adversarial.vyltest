@@ -1,0 +1,37 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/paxos-core`.
+
+use src::lib
+
+test pruned_ballot_epoch_and_single_chosen_violations {
+  // Decreasing ballot violates MonotonicBallot -> pruned
+  advance_ballot(5)
+  advance_ballot(3)
+  assert PaxosBallot(2) == 5
+
+  // Two chosen values in one slot violates SingleChosenPerSlot -> pruned
+  choose_slot_value(2)
+  assert PaxosChosenInSlot(3) == 0
+
+  // Decreasing epoch violates EpochMonotonicity -> pruned
+  advance_epoch(2)
+  advance_epoch(1)
+  assert PaxosEpoch(5) == 2
+}
+
+test adversarial_stale_ballot_no_quorum_and_wrong_mencius_owner {
+  let s0 = synod_slot_new(0)
+  let b2 = PaxosBallot { round: 2, proposer_id: 1 }
+  let b1 = PaxosBallot { round: 1, proposer_id: 1 }
+  let p2 = synod_prepare(s0, b2)
+  // Stale ballot b1 < b2 rejected
+  let a1 = synod_accept(p2[0], b1, 99)
+  assert !a1[1]
+
+  // Multi-Paxos without quorum rejected
+  let mp0 = multi_paxos_new(5, 1)
+  assert multi_paxos_propose_slot(mp0, 0, 10, 2).is_none()
+
+  // Mencius wrong slot owner rejected (slot 4 owned by 1, not 0)
+  let ring0 = mencius_new(3)
+  assert mencius_propose(ring0, 0, 4, 55, 2).is_none()
+}

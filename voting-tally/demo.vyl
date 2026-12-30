@@ -1,0 +1,33 @@
+/// End-to-end demonstration of `@veyll/voting-tally`.
+
+use src::lib
+
+fn unwrap_ledger(opt: Option<ElectionLedger>, fallback: ElectionLedger) : ElectionLedger {
+  return match opt {
+    Option::Some(l) => l,
+    Option::None => fallback,
+  }
+}
+
+fn run_voting_demo() : Bool {
+  let e0 = election_new("board-2026", ["Alice", "Bob", "Carol"], 100)
+  let e1 = unwrap_ledger(cast_ballot(e0, "b1", "v-01", ["Alice", "Carol"], [], 1000), e0)
+  let e2 = unwrap_ledger(cast_ballot(e1, "b2", "v-02", ["Bob", "Alice"], [], 1010), e1)
+  let e3 = unwrap_ledger(cast_ballot(e2, "b3", "v-03", ["Carol", "Alice"], [], 1020), e2)
+  let e4 = unwrap_ledger(cast_ballot(e3, "b4", "v-04", ["Alice", "Bob"], [], 1030), e3)
+  let e5 = seal_election(e4)
+
+  let irv = tally_irv(e5)
+  let cond = tally_condorcet(e5)
+  let appr = tally_approval(e5)
+
+  return irv.audit_verified &&
+  len(irv.winners) == 1 &&
+  irv.winners[0] == "Alice" &&
+  len(cond.winners) == 1 &&
+  len(appr.winners) == 1
+}
+
+test demo_verifiable_voting_tally {
+  assert run_voting_demo()
+}

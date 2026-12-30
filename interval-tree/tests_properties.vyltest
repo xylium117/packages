@@ -1,0 +1,105 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/interval-tree`.
+
+use src::lib
+
+fn insert_many_intervals(t: IntervalTree, pairs: List<(Int, Int, Int)>) : IntervalTree {
+  let cur = t
+  for i in 0..pairs.len() {
+    let p = pairs[i]
+    let cur = match itree_insert(cur, p[0], p[1], p[2]) {
+      Option::Some(r) => r[0],
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_stab_overlap_and_containment_queries {
+  let t0 = itree_new(42)
+  let t1 = insert_many_intervals(t0, [
+    (10, 20, 1),
+    (15, 25, 2),
+    (12, 18, 3),
+    (30, 40, 4),
+    (5, 50, 5),
+  ])
+  assert itree_invariants_hold(t1)
+  assert t1.count == 5
+
+  // Stabbing at 16 matches [10,20], [15,25], [12,18], [5,50] -> 4 intervals
+  let s16 = itree_stab(t1, 16)
+  assert s16.len() == 4
+
+  // Overlap with [22, 32] matches [15,25], [30,40], [5,50] -> 3 intervals
+  let ov = itree_overlap(t1, 22, 32)
+  assert ov.len() == 3
+
+  // Contained in [10, 25] matches [10,20], [15,25], [12,18] -> 3 intervals
+  let cin = itree_contained_in(t1, 10, 25)
+  assert cin.len() == 3
+
+  // Containing [13, 17] matches [10,20], [12,18], [5,50] -> 3 intervals
+  let cing = itree_containing(t1, 13, 17)
+  assert cing.len() == 3
+}
+
+test property_nearest_delete_and_temporal_batch {
+  let t0 = itree_new(77)
+  let r1 = match itree_insert_temporal(t0, 10, 20, 100, 1, 5) { Option::Some(r) => r, Option::None => (t0, 0) }
+  let t1 = r1[0]
+  let id1 = r1[1]
+  let r2 = match itree_insert_temporal(t1, 30, 40, 200, 3, 10) { Option::Some(r) => r, Option::None => (t1, 0) }
+  let t2 = r2[0]
+  let r3 = match itree_insert_temporal(t2, 50, 60, 300, 0, -1) { Option::Some(r) => r, Option::None => (t2, 0) }
+  let t3 = r3[0]
+
+  assert itree_invariants_hold(t3)
+
+  // Nearest to 26 is [30, 40] at distance 4
+  let n26 = itree_nearest(t3, 26)
+  assert match n26 {
+    Option::Some(nr) => nr.distance == 4 && nr.item.payload == 200,
+    Option::None => false,
+  }
+
+  // Batch temporal queries at tick 2 and tick 4
+  let batch = itree_batch_temporal(t3, [
+    TemporalQuery { qlo: 0, qhi: 100, tick: 2 },
+    TemporalQuery { qlo: 0, qhi: 100, tick: 4 },
+  ])
+  assert batch.len() == 2
+  assert batch[0].len() == 2
+  assert batch[1].len() == 3
+
+  // Delete id1 and verify invariants hold
+  let t4 = match itree_delete(t3, id1) { Option::Some(nt) => nt, Option::None => t3 }
+  assert itree_invariants_hold(t4)
+  assert t4.count == 2
+  assert itree_stab(t4, 15).len() == 0
+}
+
+fn build_seeded_itree(seed: Int, count: Int) : IntervalTree {
+  let rng = rng_from_seed(seed)
+  let t = itree_new(seed)
+  for i in 0..count {
+    let s1 = rng_next_range(rng, 0, 500)
+    let rng = s1[0]
+    let s2 = rng_next_range(rng, 1, 50)
+    let rng = s2[0]
+    let lo = s1[1]
+    let hi = lo + s2[1]
+    let t = match itree_insert(t, lo, hi, i) { Option::Some(r) => r[0], Option::None => t }
+  }
+  return t
+}
+
+test property_seeded_treap_and_strand_branches {
+  let t = build_seeded_itree(1234, 25)
+  assert itree_invariants_hold(t)
+  assert t.count == 25
+
+  insert_interval(3)
+  remove_interval()
+  assert IndexTick(2) == 2
+  assert IntervalCount(2) == 2
+}

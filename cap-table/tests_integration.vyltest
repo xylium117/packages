@@ -1,0 +1,82 @@
+/// Integration & Witness Tests (● VERIFIED) for `@veyll/cap-table`.
+
+use std::decimal
+use src::lib
+
+test integration_vesting_safe_conversion_dilution_and_exit {
+  let ct0 = match cap_table_new(10000000, 1000000, 10) {
+    Option::Some(x) => x,
+    Option::None => CapTable { authorized_shares: 0, option_pool_shares: 0, fmv_409a: decimal_zero(), holdings: [], convertibles: [] },
+  }
+  let founder = StakeholderHolding {
+    holder_id: 1,
+    kind: SecurityKind::Common,
+    shares: 4000000,
+    vesting_total_months: 0,
+    vesting_cliff_months: 0,
+    vesting_elapsed_months: 0,
+    invested_cents: 0,
+    pref_multiple_bps: 0,
+    strike_cents: 0,
+  }
+  let emp_opt = StakeholderHolding {
+    holder_id: 2,
+    kind: SecurityKind::OptionGrant,
+    shares: 480000,
+    vesting_total_months: 48,
+    vesting_cliff_months: 12,
+    vesting_elapsed_months: 0,
+    invested_cents: 0,
+    pref_multiple_bps: 0,
+    strike_cents: 10,
+  }
+  let ct1 = match issue_equity_holding(ct0, founder) { Option::Some(x) => x, Option::None => ct0 }
+  let ct2 = match issue_equity_holding(ct1, emp_opt) { Option::Some(x) => x, Option::None => ct1 }
+  assert ct2.option_pool_shares == 520000
+  assert vested_shares_for(ct2.holdings[1]) == 0
+
+  // Advance 24 months -> 50% vested (240,000 shares)
+  let ct3 = match advance_vesting_months(ct2, 24) { Option::Some(x) => x, Option::None => ct2 }
+  assert vested_shares_for(ct3.holdings[1]) == 240000
+
+  // Add convertible note & convert at $10M pre-money
+  let note = ConvertibleInstrument {
+    inst_id: 10,
+    holder_id: 3,
+    principal_cents: 100000000,
+    valuation_cap_cents: 800000000,
+    discount_bps: 2000,
+    annual_interest_bps: 600,
+    months_outstanding: 12,
+    is_note: true,
+    converted: false,
+  }
+  let ct4 = match add_convertible(ct3, note) { Option::Some(x) => x, Option::None => ct3 }
+  let ct5 = match convert_all_notes_and_safes(ct4, 1000000000) { Option::Some(x) => x, Option::None => ct4 }
+  assert len(ct5.holdings) == 3
+
+  // Priced Series A round updates 409A FMV
+  let ct6 = match model_priced_round_dilution(ct5, 4, 200000000, 1200000000, 50) {
+    Option::Some(x) => x,
+    Option::None => ct5,
+  }
+  assert dec_eq(ct6.fmv_409a, decimal_cents(50))
+
+  // Exit waterfall conserves 100% of proceeds
+  let exit_amt = 1500000000
+  let w = match compute_exit_waterfall(ct6, exit_amt) {
+    Option::Some(x) => x,
+    Option::None => [],
+  }
+  assert sum_payouts(w) == exit_amt
+}
+
+test witness_reversible_cap_table_branches {
+  issue_shares(4000000)
+  grant_from_pool(200000)
+  record_exit_distribution(500000000, 500000000)
+  assert CapTick(3) == 3
+  assert IssuedShares(3) == 4200000
+  assert PoolRemainingShares(3) == 800000
+  assert ExitProceedsCents(3) == 500000000
+}

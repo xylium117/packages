@@ -1,0 +1,920 @@
+/// `@core/branch-pool` — Speculative Multi-Timeline Fork/Merge/Cherry-Pick/Prune Pool (Strand).
+///
+/// Implements copy-on-write multi-timeline state isolation with:
+/// - O(1) structural fork of KV overlays and `VirtualFs` snapshots
+/// - Commit DAG with Lowest Common Ancestor (LCA) lookup
+/// - 3-way merge with configurable `ConflictStrategy` (`PreferOurs`, `PreferTheirs`, `FailOnConflict`, `PreferLarger`)
+/// - Single-commit cherry-pick across timelines
+/// - Timeline pruning and deterministic BLAKE3 snapshot digests
+
+use std::collections
+use std::hash
+use std::io
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state PoolTick(t) : Int = 0
+state ActiveBranches(t) : Int = 1
+state PrunedBranches(t) : Int = 0
+state MergedBranches(t) : Int = 0
+state PoolInvariantOk(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: PoolTick(t) >= 0
+}
+
+constraint AtLeastOneActive {
+  forall t: ActiveBranches(t) >= 1
+}
+
+constraint NonNegativePruned {
+  forall t: PrunedBranches(t) >= 0
+}
+
+constraint NonNegativeMerged {
+  forall t: MergedBranches(t) >= 0
+}
+
+constraint PoolInvariantValid {
+  forall t: PoolInvariantOk(t) == 1
+}
+
+branch fork_timeline(delta: Int) {
+  commit ~> PoolTick(t + 1) = PoolTick(t) + 1
+  commit ~> ActiveBranches(t + 1) = ActiveBranches(t) + delta
+  revert ~> PoolTick(t + 1) = PoolTick(t)
+  revert ~> ActiveBranches(t + 1) = ActiveBranches(t)
+}
+
+branch commit_timeline() {
+  commit ~> PoolTick(t + 1) = PoolTick(t) + 1
+  revert ~> PoolTick(t + 1) = PoolTick(t)
+}
+
+branch merge_timeline() {
+  commit ~> PoolTick(t + 1) = PoolTick(t) + 1
+  commit ~> ActiveBranches(t + 1) = ActiveBranches(t) - 1
+  commit ~> MergedBranches(t + 1) = MergedBranches(t) + 1
+  revert ~> PoolTick(t + 1) = PoolTick(t)
+  revert ~> ActiveBranches(t + 1) = ActiveBranches(t)
+  revert ~> MergedBranches(t + 1) = MergedBranches(t)
+}
+
+branch prune_timeline() {
+  commit ~> PoolTick(t + 1) = PoolTick(t) + 1
+  commit ~> ActiveBranches(t + 1) = ActiveBranches(t) - 1
+  commit ~> PrunedBranches(t + 1) = PrunedBranches(t) + 1
+  revert ~> PoolTick(t + 1) = PoolTick(t)
+  revert ~> ActiveBranches(t + 1) = ActiveBranches(t)
+  revert ~> PrunedBranches(t + 1) = PrunedBranches(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum ConflictStrategy {
+  PreferOurs,
+  PreferTheirs,
+  FailOnConflict,
+  PreferLarger,
+}
+
+pub enum TimelineStatus {
+  Active,
+  Merged,
+  Pruned,
+}
+
+pub struct MergeConflict {
+  key: String,
+  base_val: Option<Int>,
+  ours_val: Option<Int>,
+  theirs_val: Option<Int>,
+  resolved_val: Option<Int>,
+}
+
+pub struct CommitNode {
+  id: Int,
+  parent_id: Int,
+  tick: Int,
+  message: String,
+  kv_snapshot: Map<String, Int>,
+  fs_snapshot: VirtualFs,
+  digest: String,
+}
+
+pub struct TimelineBranch {
+  id: Int,
+  name: String,
+  parent_branch_id: Int,
+  base_commit_id: Int,
+  head_commit_id: Int,
+  status: TimelineStatus,
+  kv_state: Map<String, Int>,
+  fs: VirtualFs,
+  tick: Int,
+}
+
+pub struct BranchPool {
+  next_branch_id: Int,
+  next_commit_id: Int,
+  active_branch_id: Int,
+  branches: List<TimelineBranch>,
+  commits: List<CommitNode>,
+  tick: Int,
+}
+
+pub struct MergeResult {
+  pool: BranchPool,
+  merged_branch_id: Int,
+  conflicts: List<MergeConflict>,
+  clean: Bool,
+}
+
+// ── Internal Helpers ───────────────────────────────────────────────────────
+
+fn is_active_status(s: TimelineStatus) : Bool {
+  return match s {
+    TimelineStatus::Active => true,
+    TimelineStatus::Merged => false,
+    TimelineStatus::Pruned => false,
+  }
+}
+
+fn find_branch_idx(branches: List<TimelineBranch>, branch_id: Int) : Option<Int> {
+  let n = branches.len()
+  for i in 0..n {
+    if branches[i].id == branch_id {
+      return Option::Some(i)
+    }
+  }
+  return Option::None
+}
+
+fn find_commit_idx(commits: List<CommitNode>, commit_id: Int) : Option<Int> {
+  let n = commits.len()
+  for i in 0..n {
+    if commits[i].id == commit_id {
+      return Option::Some(i)
+    }
+  }
+  return Option::None
+}
+
+fn compute_kv_digest(kv: Map<String, Int>) : String {
+  let ks = map_keys(kv)
+  let acc = blake3_str("veyll-kv-v1")
+  let n = ks.len()
+  for i in 0..n {
+    let k = ks[i]
+    let v = map_get_or_int(kv, k, 0)
+    let acc = hash_pair(acc, hash_pair(blake3_str(k), hash_state(v)))
+  }
+  return acc
+}
+
+fn compute_state_digest(kv: Map<String, Int>, fs: VirtualFs) : String {
+  return hash_pair(compute_kv_digest(kv), vfs_hash(fs))
+}
+
+fn collect_all_keys(a: Map<String, Int>, b: Map<String, Int>, c: Map<String, Int>) : List<String> {
+  let seen : Map<String, Int> = map_empty()
+  let ka = map_keys(a)
+  for i in 0..ka.len() {
+    let seen = map_insert(seen, ka[i], 1)
+  }
+  let kb = map_keys(b)
+  for i in 0..kb.len() {
+    let seen = map_insert(seen, kb[i], 1)
+  }
+  let kc = map_keys(c)
+  for i in 0..kc.len() {
+    let seen = map_insert(seen, kc[i], 1)
+  }
+  return map_keys(seen)
+}
+
+fn collect_all_paths(a: VirtualFs, b: VirtualFs, c: VirtualFs) : List<String> {
+  let seen : Map<String, Int> = map_empty()
+  let pa = vfs_list_paths(a)
+  for i in 0..pa.len() {
+    let seen = map_insert(seen, pa[i], 1)
+  }
+  let pb = vfs_list_paths(b)
+  for i in 0..pb.len() {
+    let seen = map_insert(seen, pb[i], 1)
+  }
+  let pc = vfs_list_paths(c)
+  for i in 0..pc.len() {
+    let seen = map_insert(seen, pc[i], 1)
+  }
+  return map_keys(seen)
+}
+
+fn resolve_int_conflict(
+ours: Option<Int>,
+theirs: Option<Int>,
+strategy: ConflictStrategy
+) : Option<Int> {
+  return match strategy {
+    ConflictStrategy::PreferOurs => ours,
+    ConflictStrategy::PreferTheirs => theirs,
+    ConflictStrategy::FailOnConflict => ours,
+    ConflictStrategy::PreferLarger => match ours {
+      Option::None => theirs,
+      Option::Some(ov) => match theirs {
+        Option::None => Option::Some(ov),
+        Option::Some(tv) => if tv > ov { Option::Some(tv) } else { Option::Some(ov) },
+      },
+    },
+  }
+}
+
+fn resolve_str_conflict(
+ours: Option<String>,
+theirs: Option<String>,
+strategy: ConflictStrategy
+) : Option<String> {
+  return match strategy {
+    ConflictStrategy::PreferOurs => ours,
+    ConflictStrategy::PreferTheirs => theirs,
+    ConflictStrategy::FailOnConflict => ours,
+    ConflictStrategy::PreferLarger => match ours {
+      Option::None => theirs,
+      Option::Some(ov) => match theirs {
+        Option::None => Option::Some(ov),
+        Option::Some(tv) => if tv > ov { Option::Some(tv) } else { Option::Some(ov) },
+      },
+    },
+  }
+}
+
+fn is_fail_strategy(s: ConflictStrategy) : Bool {
+  return match s {
+    ConflictStrategy::FailOnConflict => true,
+    ConflictStrategy::PreferOurs => false,
+    ConflictStrategy::PreferTheirs => false,
+    ConflictStrategy::PreferLarger => false,
+  }
+}
+
+// ── Public Pool API ────────────────────────────────────────────────────────
+
+/// Construct a new `BranchPool` with an initial `"main"` timeline (id `0`) and root commit `0`.
+pub fn pool_new() : BranchPool {
+  let empty_kv : Map<String, Int> = map_empty()
+  let empty_fs = vfs_new()
+  let digest = compute_state_digest(empty_kv, empty_fs)
+  let root_commit = CommitNode {
+    id: 0,
+    parent_id: -1,
+    tick: 0,
+    message: "root",
+    kv_snapshot: empty_kv,
+    fs_snapshot: empty_fs,
+    digest: digest,
+  }
+  let main_branch = TimelineBranch {
+    id: 0,
+    name: "main",
+    parent_branch_id: -1,
+    base_commit_id: 0,
+    head_commit_id: 0,
+    status: TimelineStatus::Active,
+    kv_state: empty_kv,
+    fs: empty_fs,
+    tick: 0,
+  }
+  return BranchPool {
+    next_branch_id: 1,
+    next_commit_id: 1,
+    active_branch_id: 0,
+    branches: [main_branch],
+    commits: [root_commit],
+    tick: 0,
+  }
+}
+
+/// Fork a new speculative timeline from `parent_branch_id` with copy-on-write state isolation.
+pub fn pool_fork(pool: BranchPool, parent_branch_id: Int, new_name: String) : Option<(BranchPool, Int)> {
+  let idx_opt = find_branch_idx(pool.branches, parent_branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let pidx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let parent = pool.branches[pidx]
+  if !is_active_status(parent.status) {
+    return Option::None
+  }
+  let new_id = pool.next_branch_id
+  let next_tick = pool.tick + 1
+  let child = TimelineBranch {
+    id: new_id,
+    name: new_name,
+    parent_branch_id: parent.id,
+    base_commit_id: parent.head_commit_id,
+    head_commit_id: parent.head_commit_id,
+    status: TimelineStatus::Active,
+    kv_state: parent.kv_state,
+    fs: parent.fs,
+    tick: next_tick,
+  }
+  let next_pool = BranchPool {
+    next_branch_id: new_id + 1,
+    next_commit_id: pool.next_commit_id,
+    active_branch_id: new_id,
+    branches: list_push(pool.branches, child),
+    commits: pool.commits,
+    tick: next_tick,
+  }
+  return Option::Some((next_pool, new_id))
+}
+
+/// Write `key -> val` in the specified active timeline.
+pub fn pool_put_kv(pool: BranchPool, branch_id: Int, key: String, val: Int) : Option<BranchPool> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  if !is_active_status(br.status) {
+    return Option::None
+  }
+  let next_tick = pool.tick + 1
+  let next_br = TimelineBranch {
+    id: br.id,
+    name: br.name,
+    parent_branch_id: br.parent_branch_id,
+    base_commit_id: br.base_commit_id,
+    head_commit_id: br.head_commit_id,
+    status: br.status,
+    kv_state: map_insert(br.kv_state, key, val),
+    fs: br.fs,
+    tick: next_tick,
+  }
+  return Option::Some(BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: pool.next_commit_id,
+    active_branch_id: pool.active_branch_id,
+    branches: list_set(pool.branches, idx, next_br),
+    commits: pool.commits,
+    tick: next_tick,
+  })
+}
+
+/// Delete `key` in the specified active timeline.
+pub fn pool_delete_kv(pool: BranchPool, branch_id: Int, key: String) : Option<BranchPool> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  if !is_active_status(br.status) {
+    return Option::None
+  }
+  let next_tick = pool.tick + 1
+  let next_br = TimelineBranch {
+    id: br.id,
+    name: br.name,
+    parent_branch_id: br.parent_branch_id,
+    base_commit_id: br.base_commit_id,
+    head_commit_id: br.head_commit_id,
+    status: br.status,
+    kv_state: map_remove(br.kv_state, key),
+    fs: br.fs,
+    tick: next_tick,
+  }
+  return Option::Some(BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: pool.next_commit_id,
+    active_branch_id: pool.active_branch_id,
+    branches: list_set(pool.branches, idx, next_br),
+    commits: pool.commits,
+    tick: next_tick,
+  })
+}
+
+/// Read `key` from `branch_id`.
+pub fn pool_get_kv(pool: BranchPool, branch_id: Int, key: String) : Option<Int> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  return map_lookup(pool.branches[idx].kv_state, key)
+}
+
+/// Write a file to the branch's isolated `VirtualFs`.
+pub fn pool_write_file(pool: BranchPool, branch_id: Int, path: String, content: String) : Option<BranchPool> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  if !is_active_status(br.status) {
+    return Option::None
+  }
+  let next_tick = pool.tick + 1
+  let next_br = TimelineBranch {
+    id: br.id,
+    name: br.name,
+    parent_branch_id: br.parent_branch_id,
+    base_commit_id: br.base_commit_id,
+    head_commit_id: br.head_commit_id,
+    status: br.status,
+    kv_state: br.kv_state,
+    fs: vfs_write(br.fs, path, content),
+    tick: next_tick,
+  }
+  return Option::Some(BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: pool.next_commit_id,
+    active_branch_id: pool.active_branch_id,
+    branches: list_set(pool.branches, idx, next_br),
+    commits: pool.commits,
+    tick: next_tick,
+  })
+}
+
+/// Read a file from the branch's isolated `VirtualFs`.
+pub fn pool_read_file(pool: BranchPool, branch_id: Int, path: String) : Option<String> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  return vfs_read(pool.branches[idx].fs, path)
+}
+
+/// Commit the current KV + `VirtualFs` state of `branch_id` into the commit DAG.
+pub fn pool_commit(pool: BranchPool, branch_id: Int, message: String) : Option<(BranchPool, Int)> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  if !is_active_status(br.status) {
+    return Option::None
+  }
+  let cid = pool.next_commit_id
+  let next_tick = pool.tick + 1
+  let digest = compute_state_digest(br.kv_state, br.fs)
+  let node = CommitNode {
+    id: cid,
+    parent_id: br.head_commit_id,
+    tick: next_tick,
+    message: message,
+    kv_snapshot: br.kv_state,
+    fs_snapshot: br.fs,
+    digest: digest,
+  }
+  let next_br = TimelineBranch {
+    id: br.id,
+    name: br.name,
+    parent_branch_id: br.parent_branch_id,
+    base_commit_id: br.base_commit_id,
+    head_commit_id: cid,
+    status: br.status,
+    kv_state: br.kv_state,
+    fs: br.fs,
+    tick: next_tick,
+  }
+  let next_pool = BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: cid + 1,
+    active_branch_id: pool.active_branch_id,
+    branches: list_set(pool.branches, idx, next_br),
+    commits: list_push(pool.commits, node),
+    tick: next_tick,
+  }
+  return Option::Some((next_pool, cid))
+}
+
+/// Find the Lowest Common Ancestor commit ID between two commit IDs.
+pub fn pool_find_lca(pool: BranchPool, commit_a: Int, commit_b: Int) : Option<Int> {
+  let ancestors_a : List<Int> = []
+  let cur = commit_a
+  let steps = 0
+  let max_steps = pool.commits.len() + 1
+  while cur >= 0 && steps < max_steps {
+    let ancestors_a = list_push(ancestors_a, cur)
+    let cidx = find_commit_idx(pool.commits, cur)
+    let next_cur = match cidx {
+      Option::Some(i) => pool.commits[i].parent_id,
+      Option::None => -1,
+    }
+    let cur = next_cur
+    let steps = steps + 1
+  }
+  let cur_b = commit_b
+  let steps_b = 0
+  while cur_b >= 0 && steps_b < max_steps {
+    if list_contains(ancestors_a, cur_b) {
+      return Option::Some(cur_b)
+    }
+    let cidx = find_commit_idx(pool.commits, cur_b)
+    let next_b = match cidx {
+      Option::Some(i) => pool.commits[i].parent_id,
+      Option::None => -1,
+    }
+    let cur_b = next_b
+    let steps_b = steps_b + 1
+  }
+  return Option::None
+}
+
+/// Perform a 3-way merge of `source_id` into `target_id` using their LCA commit as base.
+pub fn pool_merge(
+pool: BranchPool,
+target_id: Int,
+source_id: Int,
+strategy: ConflictStrategy
+) : Option<MergeResult> {
+  if target_id == source_id {
+    return Option::None
+  }
+  let tidx_opt = find_branch_idx(pool.branches, target_id)
+  let sidx_opt = find_branch_idx(pool.branches, source_id)
+  if tidx_opt.is_none() || sidx_opt.is_none() {
+    return Option::None
+  }
+  let tidx = match tidx_opt { Option::Some(i) => i, Option::None => 0 }
+  let sidx = match sidx_opt { Option::Some(i) => i, Option::None => 0 }
+  let target = pool.branches[tidx]
+  let source = pool.branches[sidx]
+  if !is_active_status(target.status) || !is_active_status(source.status) {
+    return Option::None
+  }
+
+  let lca_opt = pool_find_lca(pool, target.head_commit_id, source.head_commit_id)
+  let lca_id = match lca_opt { Option::Some(c) => c, Option::None => 0 }
+  let lca_idx_opt = find_commit_idx(pool.commits, lca_id)
+  let base_kv = match lca_idx_opt {
+    Option::Some(i) => pool.commits[i].kv_snapshot,
+    Option::None => map_empty(),
+  }
+  let base_fs = match lca_idx_opt {
+    Option::Some(i) => pool.commits[i].fs_snapshot,
+    Option::None => vfs_new(),
+  }
+
+  let conflicts : List<MergeConflict> = []
+  let merged_kv : Map<String, Int> = map_empty()
+  let all_keys = collect_all_keys(base_kv, target.kv_state, source.kv_state)
+  for i in 0..all_keys.len() {
+    let k = all_keys[i]
+    let bv = map_lookup(base_kv, k)
+    let ov = map_lookup(target.kv_state, k)
+    let tv = map_lookup(source.kv_state, k)
+    let resolved : Option<Int> = ov
+    if ov == tv {
+      let resolved = ov
+    } else {
+      if ov == bv {
+        let resolved = tv
+      } else {
+        if tv == bv {
+          let resolved = ov
+        } else {
+          let r = resolve_int_conflict(ov, tv, strategy)
+          let conflicts = list_push(conflicts, MergeConflict {
+            key: k,
+            base_val: bv,
+            ours_val: ov,
+            theirs_val: tv,
+            resolved_val: r,
+          })
+          let resolved = r
+        }
+      }
+    }
+    let merged_kv = match resolved {
+      Option::Some(v) => map_insert(merged_kv, k, v),
+      Option::None => merged_kv,
+    }
+  }
+
+  let merged_fs = vfs_new()
+  let all_paths = collect_all_paths(base_fs, target.fs, source.fs)
+  for i in 0..all_paths.len() {
+    let p = all_paths[i]
+    let bf = vfs_read(base_fs, p)
+    let of = vfs_read(target.fs, p)
+    let tf = vfs_read(source.fs, p)
+    let resolved_f : Option<String> = of
+    if of == tf {
+      let resolved_f = of
+    } else {
+      if of == bf {
+        let resolved_f = tf
+      } else {
+        if tf == bf {
+          let resolved_f = of
+        } else {
+          let conflicts = list_push(conflicts, MergeConflict {
+            key: "fs:" + p,
+            base_val: Option::None,
+            ours_val: Option::None,
+            theirs_val: Option::None,
+            resolved_val: Option::None,
+          })
+          let resolved_f = resolve_str_conflict(of, tf, strategy)
+        }
+      }
+    }
+    let merged_fs = match resolved_f {
+      Option::Some(content) => vfs_write(merged_fs, p, content),
+      Option::None => merged_fs,
+    }
+  }
+
+  let clean = conflicts.len() == 0
+  if !clean && is_fail_strategy(strategy) {
+    return Option::Some(MergeResult {
+      pool: pool,
+      merged_branch_id: source_id,
+      conflicts: conflicts,
+      clean: false,
+    })
+  }
+
+  let next_tick = pool.tick + 1
+  let cid = pool.next_commit_id
+  let digest = compute_state_digest(merged_kv, merged_fs)
+  let merge_commit = CommitNode {
+    id: cid,
+    parent_id: target.head_commit_id,
+    tick: next_tick,
+    message: "merge:" + source.name,
+    kv_snapshot: merged_kv,
+    fs_snapshot: merged_fs,
+    digest: digest,
+  }
+  let next_target = TimelineBranch {
+    id: target.id,
+    name: target.name,
+    parent_branch_id: target.parent_branch_id,
+    base_commit_id: target.base_commit_id,
+    head_commit_id: cid,
+    status: TimelineStatus::Active,
+    kv_state: merged_kv,
+    fs: merged_fs,
+    tick: next_tick,
+  }
+  let next_source = TimelineBranch {
+    id: source.id,
+    name: source.name,
+    parent_branch_id: source.parent_branch_id,
+    base_commit_id: source.base_commit_id,
+    head_commit_id: source.head_commit_id,
+    status: TimelineStatus::Merged,
+    kv_state: source.kv_state,
+    fs: source.fs,
+    tick: next_tick,
+  }
+  let branches1 = list_set(pool.branches, tidx, next_target)
+  let branches2 = list_set(branches1, sidx, next_source)
+  let next_pool = BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: cid + 1,
+    active_branch_id: target.id,
+    branches: branches2,
+    commits: list_push(pool.commits, merge_commit),
+    tick: next_tick,
+  }
+  return Option::Some(MergeResult {
+    pool: next_pool,
+    merged_branch_id: source_id,
+    conflicts: conflicts,
+    clean: clean,
+  })
+}
+
+/// Cherry-pick a single `commit_id` onto `target_id` using its parent commit as the diff base.
+pub fn pool_cherry_pick(
+pool: BranchPool,
+target_id: Int,
+commit_id: Int,
+strategy: ConflictStrategy
+) : Option<MergeResult> {
+  let tidx_opt = find_branch_idx(pool.branches, target_id)
+  let cidx_opt = find_commit_idx(pool.commits, commit_id)
+  if tidx_opt.is_none() || cidx_opt.is_none() {
+    return Option::None
+  }
+  let tidx = match tidx_opt { Option::Some(i) => i, Option::None => 0 }
+  let cidx = match cidx_opt { Option::Some(i) => i, Option::None => 0 }
+  let target = pool.branches[tidx]
+  let cmt = pool.commits[cidx]
+  if !is_active_status(target.status) {
+    return Option::None
+  }
+  let pidx_opt = find_commit_idx(pool.commits, cmt.parent_id)
+  let base_kv = match pidx_opt {
+    Option::Some(i) => pool.commits[i].kv_snapshot,
+    Option::None => map_empty(),
+  }
+  let base_fs = match pidx_opt {
+    Option::Some(i) => pool.commits[i].fs_snapshot,
+    Option::None => vfs_new(),
+  }
+
+  let conflicts : List<MergeConflict> = []
+  let next_kv : Map<String, Int> = map_empty()
+  let all_keys = collect_all_keys(base_kv, target.kv_state, cmt.kv_snapshot)
+  for i in 0..all_keys.len() {
+    let k = all_keys[i]
+    let bv = map_lookup(base_kv, k)
+    let ov = map_lookup(target.kv_state, k)
+    let tv = map_lookup(cmt.kv_snapshot, k)
+    let resolved : Option<Int> = ov
+    if tv == bv {
+      let resolved = ov
+    } else {
+      if ov == bv || ov == tv {
+        let resolved = tv
+      } else {
+        let r = resolve_int_conflict(ov, tv, strategy)
+        let conflicts = list_push(conflicts, MergeConflict {
+          key: k,
+          base_val: bv,
+          ours_val: ov,
+          theirs_val: tv,
+          resolved_val: r,
+        })
+        let resolved = r
+      }
+    }
+    let next_kv = match resolved {
+      Option::Some(v) => map_insert(next_kv, k, v),
+      Option::None => next_kv,
+    }
+  }
+
+  let next_fs = vfs_new()
+  let all_paths = collect_all_paths(base_fs, target.fs, cmt.fs_snapshot)
+  for i in 0..all_paths.len() {
+    let p = all_paths[i]
+    let bf = vfs_read(base_fs, p)
+    let of = vfs_read(target.fs, p)
+    let tf = vfs_read(cmt.fs_snapshot, p)
+    let resolved_f : Option<String> = of
+    if tf == bf {
+      let resolved_f = of
+    } else {
+      if of == bf || of == tf {
+        let resolved_f = tf
+      } else {
+        let conflicts = list_push(conflicts, MergeConflict {
+          key: "fs:" + p,
+          base_val: Option::None,
+          ours_val: Option::None,
+          theirs_val: Option::None,
+          resolved_val: Option::None,
+        })
+        let resolved_f = resolve_str_conflict(of, tf, strategy)
+      }
+    }
+    let next_fs = match resolved_f {
+      Option::Some(content) => vfs_write(next_fs, p, content),
+      Option::None => next_fs,
+    }
+  }
+
+  let clean = conflicts.len() == 0
+  if !clean && is_fail_strategy(strategy) {
+    return Option::Some(MergeResult {
+      pool: pool,
+      merged_branch_id: target_id,
+      conflicts: conflicts,
+      clean: false,
+    })
+  }
+
+  let next_tick = pool.tick + 1
+  let cid = pool.next_commit_id
+  let digest = compute_state_digest(next_kv, next_fs)
+  let picked_commit = CommitNode {
+    id: cid,
+    parent_id: target.head_commit_id,
+    tick: next_tick,
+    message: "cherry-pick:" + cmt.message,
+    kv_snapshot: next_kv,
+    fs_snapshot: next_fs,
+    digest: digest,
+  }
+  let next_target = TimelineBranch {
+    id: target.id,
+    name: target.name,
+    parent_branch_id: target.parent_branch_id,
+    base_commit_id: target.base_commit_id,
+    head_commit_id: cid,
+    status: TimelineStatus::Active,
+    kv_state: next_kv,
+    fs: next_fs,
+    tick: next_tick,
+  }
+  let next_pool = BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: cid + 1,
+    active_branch_id: target.id,
+    branches: list_set(pool.branches, tidx, next_target),
+    commits: list_push(pool.commits, picked_commit),
+    tick: next_tick,
+  }
+  return Option::Some(MergeResult {
+    pool: next_pool,
+    merged_branch_id: target_id,
+    conflicts: conflicts,
+    clean: clean,
+  })
+}
+
+/// Prune a speculative branch (cannot prune `"main"` with id `0`).
+pub fn pool_prune(pool: BranchPool, branch_id: Int) : Option<BranchPool> {
+  if branch_id == 0 {
+    return Option::None
+  }
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  if !is_active_status(br.status) {
+    return Option::None
+  }
+  let next_tick = pool.tick + 1
+  let next_br = TimelineBranch {
+    id: br.id,
+    name: br.name,
+    parent_branch_id: br.parent_branch_id,
+    base_commit_id: br.base_commit_id,
+    head_commit_id: br.head_commit_id,
+    status: TimelineStatus::Pruned,
+    kv_state: br.kv_state,
+    fs: br.fs,
+    tick: next_tick,
+  }
+  let next_active = if pool.active_branch_id == branch_id { 0 } else { pool.active_branch_id }
+  return Option::Some(BranchPool {
+    next_branch_id: pool.next_branch_id,
+    next_commit_id: pool.next_commit_id,
+    active_branch_id: next_active,
+    branches: list_set(pool.branches, idx, next_br),
+    commits: pool.commits,
+    tick: next_tick,
+  })
+}
+
+/// Return the number of currently active timelines.
+pub fn pool_active_count(pool: BranchPool) : Int {
+  let cnt = 0
+  let n = pool.branches.len()
+  for i in 0..n {
+    if is_active_status(pool.branches[i].status) {
+      let cnt = cnt + 1
+    }
+  }
+  return cnt
+}
+
+/// Compute the deterministic BLAKE3 digest of `branch_id`'s current KV and `VirtualFs` state.
+pub fn pool_snapshot_digest(pool: BranchPool, branch_id: Int) : Option<String> {
+  let idx_opt = find_branch_idx(pool.branches, branch_id)
+  if idx_opt.is_none() {
+    return Option::None
+  }
+  let idx = match idx_opt { Option::Some(i) => i, Option::None => 0 }
+  let br = pool.branches[idx]
+  return Option::Some(compute_state_digest(br.kv_state, br.fs))
+}
+
+/// Verify structural invariants: `"main"` is active, branch/commit IDs are monotonic and valid.
+pub fn pool_invariants_hold(pool: BranchPool) : Bool {
+  if pool.tick < 0 || pool.branches.len() == 0 || pool.commits.len() == 0 {
+    return false
+  }
+  if !is_active_status(pool.branches[0].status) {
+    return false
+  }
+  let n = pool.branches.len()
+  for i in 0..n {
+    let br = pool.branches[i]
+    if br.id < 0 || br.id >= pool.next_branch_id {
+      return false
+    }
+    if find_commit_idx(pool.commits, br.head_commit_id).is_none() {
+      return false
+    }
+    if i > 0 {
+      if br.id <= pool.branches[i - 1].id {
+        return false
+      }
+    }
+  }
+  return true
+}

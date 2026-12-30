@@ -1,0 +1,311 @@
+use std::collections
+
+pub struct SbomComponent {
+  purl: String,
+  name: String,
+  version: String,
+  license_id: String,
+  checksum_sha256: String,
+  provenance_verified: Bool,
+  slsa_level: Int,
+}
+
+pub struct DependencyEdge {
+  parent_purl: String,
+  child_purl: String,
+  scope: String,
+}
+
+pub struct VexAdvisory {
+  cve_id: String,
+  affected_purl: String,
+  status: String,
+  justification: String,
+  severity: String,
+}
+
+pub struct LicensePolicy {
+  allowed_licenses: Map<String, Bool>,
+  copyleft_licenses: Map<String, Bool>,
+  allow_copyleft_in_runtime: Bool,
+  min_slsa_level: Int,
+  require_checksum: Bool,
+}
+
+pub struct SbomDocument {
+  doc_id: String,
+  format: String,
+  spec_version: String,
+  root_purl: String,
+  components: Map<String, SbomComponent>,
+  component_order: List<String>,
+  edges: List<DependencyEdge>,
+  advisories: List<VexAdvisory>,
+}
+
+pub struct AuditReport {
+  passed: Bool,
+  error_code: String,
+  reachable_count: Int,
+  license_violations: Int,
+  reachable_vulns: Int,
+  provenance_failures: Int,
+  has_cycle: Bool,
+}
+
+pub fn new_sbom_document(
+doc_id: String,
+format: String,
+spec_version: String,
+root_purl: String
+) : SbomDocument {
+  return SbomDocument {
+    doc_id: doc_id,
+    format: format,
+    spec_version: spec_version,
+    root_purl: root_purl,
+    components: map_new(),
+    component_order: [],
+    edges: [],
+    advisories: [],
+  }
+}
+
+pub fn add_component(doc: SbomDocument, comp: SbomComponent) : SbomDocument {
+  let next_order = match map_get(doc.components, comp.purl) {
+    Option::Some(_) => doc.component_order,
+    Option::None => push(doc.component_order, comp.purl),
+  }
+  return SbomDocument {
+    doc_id: doc.doc_id,
+    format: doc.format,
+    spec_version: doc.spec_version,
+    root_purl: doc.root_purl,
+    components: map_set(doc.components, comp.purl, comp),
+    component_order: next_order,
+    edges: doc.edges,
+    advisories: doc.advisories,
+  }
+}
+
+pub fn add_dependency_edge(
+doc: SbomDocument,
+parent_purl: String,
+child_purl: String,
+scope: String
+) : SbomDocument {
+  let edge = DependencyEdge {
+    parent_purl: parent_purl,
+    child_purl: child_purl,
+    scope: scope,
+  }
+  return SbomDocument {
+    doc_id: doc.doc_id,
+    format: doc.format,
+    spec_version: doc.spec_version,
+    root_purl: doc.root_purl,
+    components: doc.components,
+    component_order: doc.component_order,
+    edges: push(doc.edges, edge),
+    advisories: doc.advisories,
+  }
+}
+
+pub fn add_vex_advisory(doc: SbomDocument, adv: VexAdvisory) : SbomDocument {
+  return SbomDocument {
+    doc_id: doc.doc_id,
+    format: doc.format,
+    spec_version: doc.spec_version,
+    root_purl: doc.root_purl,
+    components: doc.components,
+    component_order: doc.component_order,
+    edges: doc.edges,
+    advisories: push(doc.advisories, adv),
+  }
+}
+
+pub fn default_license_policy(min_slsa: Int) : LicensePolicy {
+  let allowed = map_new()
+  let allowed = map_set(allowed, "MIT", true)
+  let allowed = map_set(allowed, "Apache-2.0", true)
+  let allowed = map_set(allowed, "BSD-3-Clause", true)
+  let allowed = map_set(allowed, "ISC", true)
+
+  let copyleft = map_new()
+  let copyleft = map_set(copyleft, "GPL-3.0", true)
+  let copyleft = map_set(copyleft, "AGPL-3.0", true)
+
+  return LicensePolicy {
+    allowed_licenses: allowed,
+    copyleft_licenses: copyleft,
+    allow_copyleft_in_runtime: false,
+    min_slsa_level: min_slsa,
+    require_checksum: true,
+  }
+}
+
+pub fn compute_reachable_runtime(doc: SbomDocument) : Map<String, Bool> {
+  let visited = map_new()
+  if doc.root_purl == "" {
+    return visited
+  }
+  let visited = map_set(visited, doc.root_purl, true)
+  let queue: List<String> = [doc.root_purl]
+  let head = 0
+  while head < len(queue) {
+    let cur = queue[head]
+    let head = head + 1
+    let i = 0
+    while i < len(doc.edges) {
+      let e = doc.edges[i]
+      let add_child = e.parent_purl == cur && e.scope == "runtime" && map_get(visited, e.child_purl).is_none()
+      let visited = if add_child { map_set(visited, e.child_purl, true) } else { visited }
+      let queue = if add_child { push(queue, e.child_purl) } else { queue }
+      let i = i + 1
+    }
+  }
+  return visited
+}
+
+pub fn has_dependency_cycle(doc: SbomDocument) : Bool {
+  let i = 0
+  while i < len(doc.component_order) {
+    let start = doc.component_order[i]
+    let visited = map_new()
+    let queue: List<String> = []
+    let j = 0
+    while j < len(doc.edges) {
+      let e = doc.edges[j]
+      if e.parent_purl == start && e.scope == "runtime" && e.child_purl == start {
+        return true
+      }
+      let add_j = e.parent_purl == start && e.scope == "runtime" && map_get(visited, e.child_purl).is_none()
+      let visited = if add_j { map_set(visited, e.child_purl, true) } else { visited }
+      let queue = if add_j { push(queue, e.child_purl) } else { queue }
+      let j = j + 1
+    }
+    let head = 0
+    while head < len(queue) {
+      let cur = queue[head]
+      let head = head + 1
+      let k = 0
+      while k < len(doc.edges) {
+        let e2 = doc.edges[k]
+        if e2.parent_purl == cur && e2.scope == "runtime" && e2.child_purl == start {
+          return true
+        }
+        let add_k = e2.parent_purl == cur && e2.scope == "runtime" && map_get(visited, e2.child_purl).is_none()
+        let visited = if add_k { map_set(visited, e2.child_purl, true) } else { visited }
+        let queue = if add_k { push(queue, e2.child_purl) } else { queue }
+        let k = k + 1
+      }
+    }
+    let i = i + 1
+  }
+  return false
+}
+
+pub fn verify_sbom(doc: SbomDocument, policy: LicensePolicy) : AuditReport {
+  if doc.format != "CycloneDX" && doc.format != "SPDX" {
+    return AuditReport {
+      passed: false,
+      error_code: "UNSUPPORTED_SBOM_FORMAT",
+      reachable_count: 0,
+      license_violations: 0,
+      reachable_vulns: 0,
+      provenance_failures: 0,
+      has_cycle: false,
+    }
+  }
+  let cycle = has_dependency_cycle(doc)
+  let reachable = compute_reachable_runtime(doc)
+
+  let reach_n = 0
+  let lic_err = 0
+  let prov_err = 0
+  let i = 0
+  while i < len(doc.component_order) {
+    let purl = doc.component_order[i]
+    let is_reach = map_get(reachable, purl).is_some()
+    let reach_n = if is_reach { reach_n + 1 } else { reach_n }
+    let lic_delta = match map_get(doc.components, purl) {
+      Option::Some(c) => {
+        let is_allowed = map_get(policy.allowed_licenses, c.license_id).is_some()
+        let is_copyleft = map_get(policy.copyleft_licenses, c.license_id).is_some()
+        if is_copyleft && is_reach && !policy.allow_copyleft_in_runtime {
+          1
+        } else {
+          if !is_allowed && !is_copyleft { 1 } else { 0 }
+        }
+      }
+      Option::None => 0,
+    }
+    let prov_delta = match map_get(doc.components, purl) {
+      Option::Some(c) => {
+        if policy.require_checksum && c.checksum_sha256 == "" {
+          1
+        } else {
+          if !c.provenance_verified || c.slsa_level < policy.min_slsa_level { 1 } else { 0 }
+        }
+      }
+      Option::None => 0,
+    }
+    let lic_err = lic_err + lic_delta
+    let prov_err = prov_err + prov_delta
+    let i = i + 1
+  }
+
+  let vuln_err = 0
+  let v = 0
+  while v < len(doc.advisories) {
+    let adv = doc.advisories[v]
+    let is_reach = map_get(reachable, adv.affected_purl).is_some()
+    let vuln_delta = if is_reach {
+      if adv.status == "affected" || adv.status == "under_investigation" {
+        1
+      } else {
+        if adv.status == "not_affected" && adv.justification == "" { 1 } else { 0 }
+      }
+    } else {
+      0
+    }
+    let vuln_err = vuln_err + vuln_delta
+    let v = v + 1
+  }
+
+  let ok = !cycle && lic_err == 0 && vuln_err == 0 && prov_err == 0
+  let err = if cycle {
+    "DEPENDENCY_CYCLE_DETECTED"
+  } else {
+    if lic_err > 0 {
+      "LICENSE_VIOLATION"
+    } else {
+      if vuln_err > 0 {
+        "REACHABLE_VULNERABILITY"
+      } else {
+        if prov_err > 0 {
+          "PROVENANCE_FAILED"
+        } else {
+          "OK"
+        }
+      }
+    }
+  }
+  return AuditReport {
+    passed: ok,
+    error_code: err,
+    reachable_count: reach_n,
+    license_violations: lic_err,
+    reachable_vulns: vuln_err,
+    provenance_failures: prov_err,
+    has_cycle: cycle,
+  }
+}
+
+state ApprovedReleases(t) : Int = 0
+state BlockedReleases(t) : Int = 0
+
+branch SbomGateStep {
+  commit ~> ApprovedReleases(t + 1) = ApprovedReleases(t) + 1
+  revert ~> BlockedReleases(t + 1) = BlockedReleases(t) + 1
+}

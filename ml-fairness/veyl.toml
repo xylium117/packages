@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/ml-fairness"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Demographic parity, equalized odds, equal opportunity, predictive calibration, differential privacy epsilon-delta budgets, and monotonicity constraints."
+license = "MIT OR Apache-2.0"
+keywords = ["fairness", "ml", "differential-privacy", "demographic-parity", "equalized-odds", "calibration"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+DemographicParityBounded = "forall t: DemographicParityGapBps(t) <= MaxParityGapBps(t)"
+EqualizedOddsTprBounded = "forall t: TprGapBps(t) <= MaxEqOddsGapBps(t)"
+EqualizedOddsFprBounded = "forall t: FprGapBps(t) <= MaxEqOddsGapBps(t)"
+CalibrationErrorBounded = "forall t: CalibrationGapBps(t) <= MaxCalGapBps(t)"
+DpEpsilonBudgetRespected = "forall t: EpsilonSpentMicro(t) <= EpsilonBudgetMicro(t)"
+DpDeltaBudgetRespected = "forall t: DeltaSpentNano(t) <= DeltaBudgetNano(t)"
+EpsilonNonNegative = "forall t: EpsilonSpentMicro(t) >= 0"
+DeltaNonNegative = "forall t: DeltaSpentNano(t) >= 0"
+MonotonicityViolationsZero = "forall t: MonotonicityViolations(t) == 0"
+MinGroupSampleSizeMet = "forall t: MinGroupCount(t) >= RequiredGroupCount(t)"

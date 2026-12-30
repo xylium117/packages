@@ -1,0 +1,28 @@
+/// End-to-end demonstration of `@veyll/sql-planner`.
+
+use src::lib
+
+fn run_sql_planner_demo() : Bool {
+  let tables = [
+  TableStat { name: "orders", row_count: 50000, avg_row_bytes: 128, has_index: true, indexed_col: "customer_id", ndv_default: 5000, is_sorted: false },
+  TableStat { name: "customers", row_count: 5000, avg_row_bytes: 96, has_index: true, indexed_col: "id", ndv_default: 5000, is_sorted: true },
+  TableStat { name: "regions", row_count: 25, avg_row_bytes: 32, has_index: false, indexed_col: "", ndv_default: 25, is_sorted: false },
+  ]
+  let preds = [
+  Predicate { table: "regions", column: "code", op: PredicateOp::Eq, literal: "EU" },
+  Predicate { table: "orders", column: "customer_id", op: PredicateOp::Gt, literal: "100" },
+  ]
+  let edges = [
+  JoinEdge { left_table: "orders", left_col: "customer_id", right_table: "customers", right_col: "id", ndv_left: 5000, ndv_right: 5000 },
+  JoinEdge { left_table: "customers", left_col: "region_id", right_table: "regions", right_col: "id", ndv_left: 25, ndv_right: 25 },
+  ]
+  let plan_opt = optimize_query(tables, preds, edges, ["orders.id", "customers.name"], "orders.id")
+  return match plan_opt {
+    Option::Some(p) => p.pushed_predicates == 2 && p.join_order[0] == "regions" && p.explain.len() >= 5,
+    Option::None => false,
+  }
+}
+
+test demo_sql_query_optimizer {
+  assert run_sql_planner_demo()
+}

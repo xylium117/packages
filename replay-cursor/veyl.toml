@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/replay-cursor"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Bidirectional seekable log cursor (step_fwd, step_rev, seek_tick, seek_hash) with bookmark pools and diff streaming."
+license = "MIT OR Apache-2.0"
+keywords = ["replay", "cursor", "log", "bidirectional", "bookmark", "diff-stream", "deterministic"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: CursorTick(t) >= 0"
+NonNegativeLogLen = "forall t: LogLength(t) >= 0"
+CursorInBounds = "forall t: CursorPos(t) >= 0 && CursorPos(t) <= LogLength(t)"
+NonNegativeBookmarks = "forall t: BookmarkCount(t) >= 0"

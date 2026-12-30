@@ -1,0 +1,71 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/hlc-clock`.
+
+use std::hash
+use src::lib
+
+test property_causal_ordering_and_64_128_packing {
+  let c1 = hlc_new(1, 100, 50)
+  let c2 = hlc_new(2, 95, 50)
+
+  let s1 = match hlc_now(c1, 100) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (c1, c1.last),
+  }
+  let c1 = s1[0]
+  let ts1 = s1[1]
+
+  // Node 2 receives ts1 while its wall clock is behind (95 < 100)
+  let r2 = match hlc_receive(c2, 95, ts1) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (c2, c2.last),
+  }
+  let c2 = r2[0]
+  let ts2 = r2[1]
+
+  assert hlc_happens_before(ts1, ts2)
+  assert ts2.physical == 100
+  assert ts2.logical > ts1.logical
+
+  // 64-bit & 128-bit roundtrip
+  let p64 = hlc_pack_64(ts2)
+  let u64 = hlc_unpack_64(p64, 2)
+  assert u64.physical == ts2.physical && u64.logical == ts2.logical
+
+  let p128 = hlc_pack_128(ts2)
+  let u128 = hlc_unpack_128(p128)
+  assert hlc_compare(u128, ts2) == 0
+  assert hlc_audit_monotonicity([ts1, ts2])
+}
+
+fn generate_hlc_trace(seed: Int, steps: Int) : List<HlcTimestamp> {
+  let rng = rng_from_seed(seed)
+  let c = hlc_new(3, 10, 500)
+  let trace : List<HlcTimestamp> = []
+  let wall = 10
+  for i in 0..steps {
+    let wstep = rng_next_range(rng, 0, 5)
+    let rng = wstep[0]
+    let wall = wall + wstep[1]
+    let res = match hlc_now(c, wall) {
+      Result::Ok(p) => p,
+      Result::Err(_) => (c, c.last),
+    }
+    let c = res[0]
+    let trace = list_push(trace, res[1])
+  }
+  return trace
+}
+
+test property_seeded_hlc_trace_strictly_monotonic {
+  let trace = generate_hlc_trace(888, 15)
+  assert trace.len() == 15
+  assert hlc_audit_monotonicity(trace)
+}
+
+test witness_reversible_strand_branches {
+  hlc_advance(250, 3)
+  record_drift_violation(1)
+  assert HlcPhysical(1) == 250
+  assert HlcLogical(1) == 3
+  assert DriftViolations(2) == 1
+}

@@ -1,0 +1,112 @@
+/// Adversarial tests for `@veyll/mvcc-kv` (conflicts, SSI, invalid watermarks).
+
+use src::lib
+
+test write_write_conflict_rejected {
+  let s0 = mvcc_new()
+  let b1 = mvcc_begin(s0)
+  let s1 = b1[0]
+  let t1 = b1[1]
+  let b2 = mvcc_begin(s1)
+  let s2 = b2[0]
+  let t2 = b2[1]
+
+  let s3 = match mvcc_put(s2, t1, "shared", "a") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s2,
+  }
+  let s4 = match mvcc_put(s3, t2, "shared", "b") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s3,
+  }
+  let s5 = match mvcc_commit(s4, t1) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s4,
+  }
+  let conflict = match mvcc_commit(s5, t2) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MvccError::WriteWriteConflict => true,
+      _ => false,
+    },
+  }
+  assert conflict
+}
+
+test ssi_read_write_skew_rejected {
+  let s0 = mvcc_new()
+  let b0 = mvcc_begin(s0)
+  let s1 = b0[0]
+  let t0 = b0[1]
+  let s2 = match mvcc_put(s1, t0, "x", "1") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s1,
+  }
+  let s3 = match mvcc_commit(s2, t0) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s2,
+  }
+
+  let b1 = mvcc_begin(s3)
+  let s4 = b1[0]
+  let t1 = b1[1]
+  let b2 = mvcc_begin(s4)
+  let s5 = b2[0]
+  let t2 = b2[1]
+
+  // t1 reads x, t2 writes x and commits, then t1 writes y and tries to commit.
+  let gp = match mvcc_get(s5, t1, "x") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (s5, Option::None),
+  }
+  let s6 = gp[0]
+  let s7 = match mvcc_put(s6, t2, "x", "2") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s6,
+  }
+  let s8 = match mvcc_commit(s7, t2) {
+    Result::Ok(p) => p[0],
+    Result::Err(_) => s7,
+  }
+  let s9 = match mvcc_put(s8, t1, "y", "99") {
+    Result::Ok(st) => st,
+    Result::Err(_) => s8,
+  }
+  let ssi_err = match mvcc_commit(s9, t1) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MvccError::SsiSerializationFailure => true,
+      _ => false,
+    },
+  }
+  assert ssi_err
+}
+
+test abort_and_regress_watermark_rejected {
+  let s0 = mvcc_new()
+  let b1 = mvcc_begin(s0)
+  let s1 = b1[0]
+  let t1 = b1[1]
+  let s2 = match mvcc_abort(s1, t1) {
+    Result::Ok(st) => st,
+    Result::Err(_) => s1,
+  }
+  let double_abort = match mvcc_abort(s2, t1) {
+    Result::Ok(_) => false,
+    Result::Err(_) => true,
+  }
+  assert double_abort
+
+  let s3 = match mvcc_compact(s2, 10) {
+    Result::Ok(st) => st,
+    Result::Err(_) => s2,
+  }
+  let bad_wm = match mvcc_compact(s3, 5) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MvccError::InvalidWatermark => true,
+      _ => false,
+    },
+  }
+  assert bad_wm
+}

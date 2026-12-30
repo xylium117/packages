@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/tsdb-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic time-series database with Gorilla delta-of-delta compression, tumbling downsampling, retention policies, and range query engine."
+license = "MIT OR Apache-2.0"
+keywords = ["tsdb", "time-series", "gorilla", "delta-of-delta", "downsampling", "retention"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/columnar-frame" = { version = "1.0.0", path = "../columnar-frame" }
+"@veyll/retention-laws" = { version = "1.0.0", path = "../retention-laws" }
+"@veyll/window-tumbling" = { version = "1.0.0", path = "../window-tumbling" }
+
+[constraints]
+NonNegativeSamples = "forall t: TotalSamples(t) >= 0"
+NonNegativeBlocks = "forall t: CompressedBlocks(t) >= 0"
+NonNegativeCutoff = "forall t: RetentionCutoff(t) >= 0"
+NonNegativeEvicted = "forall t: EvictedSamples(t) >= 0"

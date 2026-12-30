@@ -1,0 +1,448 @@
+/// `@veyll/supply-chain` — End-to-End Lot/Serial Traceability, BOM Lineage,
+/// Cold-Chain Excursions, and Custody-Transfer Ledger (Weave).
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state TotalLotUnits(t) : Int = 0
+state ConservedLotUnits(t) : Int = 0
+state CustodyHops(t) : Int = 0
+state MerkleSeq(t) : Int = 0
+
+constraint NonNegativeLotUnits {
+  forall t: TotalLotUnits(t) >= 0
+}
+
+constraint MassBalanceConserved {
+  forall t: TotalLotUnits(t) == ConservedLotUnits(t)
+}
+
+constraint NonNegativeCustodyHops {
+  forall t: CustodyHops(t) >= 0
+}
+
+constraint MerkleLogSynced {
+  forall t: MerkleSeq(t) >= CustodyHops(t)
+}
+
+branch register_lot_branch(units: Int, conserved_units: Int) {
+  commit ~> TotalLotUnits(t + 1) = TotalLotUnits(t) + units
+  commit ~> ConservedLotUnits(t + 1) = ConservedLotUnits(t) + conserved_units
+  commit ~> MerkleSeq(t + 1) = MerkleSeq(t) + 1
+  revert ~> TotalLotUnits(t + 1) = TotalLotUnits(t)
+  revert ~> ConservedLotUnits(t + 1) = ConservedLotUnits(t)
+  revert ~> MerkleSeq(t + 1) = MerkleSeq(t)
+}
+
+branch custody_hop_branch() {
+  commit ~> CustodyHops(t + 1) = CustodyHops(t) + 1
+  commit ~> MerkleSeq(t + 1) = MerkleSeq(t) + 1
+  revert ~> CustodyHops(t + 1) = CustodyHops(t)
+  revert ~> MerkleSeq(t + 1) = MerkleSeq(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum LotStatus {
+  Active,
+  Quarantined,
+  Consumed,
+  Recalled,
+}
+
+pub struct LotRecord {
+  lot_id: String,
+  sku: String,
+  initial_qty: Int,
+  remaining_qty: Int,
+  custodian: String,
+  status: LotStatus,
+  created_ms: Int,
+}
+
+pub struct BomEdge {
+  parent_lot_id: String,
+  child_lot_id: String,
+  consumed_qty: Int,
+  ts_ms: Int,
+}
+
+pub struct CustodyEvent {
+  seq: Int,
+  lot_id: String,
+  from_actor: String,
+  to_actor: String,
+  ts_ms: Int,
+  prev_hash: String,
+  event_hash: String,
+}
+
+pub struct TempExcursion {
+  lot_id: String,
+  temp_c: Int,
+  min_allowed_c: Int,
+  max_allowed_c: Int,
+  ts_ms: Int,
+}
+
+pub struct SupplyLedger {
+  min_temp_c: Int,
+  max_temp_c: Int,
+  lots: Map<String, LotRecord>,
+  bom_edges: List<BomEdge>,
+  custody_log: List<CustodyEvent>,
+  excursions: List<TempExcursion>,
+}
+
+pub struct LineageReport {
+  lot_id: String,
+  ancestor_lots: List<String>,
+  has_quarantined_ancestor: Bool,
+  custody_verified: Bool,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn chain_hash(prev: String, payload: String, seq: Int) : String {
+  return prev + "->" + payload + "@" + fmt_int(seq)
+}
+
+fn is_compromised(status: LotStatus) : Bool {
+  return match status {
+    LotStatus::Quarantined => true,
+    LotStatus::Recalled => true,
+    LotStatus::Active => false,
+    LotStatus::Consumed => false,
+  }
+}
+
+// ── Ledger Operations ─────────────────────────────────────────────────────
+
+pub fn supply_ledger_new(min_temp_c: Int, max_temp_c: Int) : SupplyLedger {
+  return SupplyLedger {
+    min_temp_c: min_temp_c,
+    max_temp_c: max_temp_c,
+    lots: map_empty(),
+    bom_edges: [],
+    custody_log: [],
+    excursions: [],
+  }
+}
+
+pub fn register_lot(
+ledger: SupplyLedger,
+lot_id: String,
+sku: String,
+qty: Int,
+custodian: String,
+ts_ms: Int
+) : Option<SupplyLedger> {
+  if qty <= 0 || map_get(ledger.lots, lot_id).is_some() {
+    return Option::None
+  }
+  let lot = LotRecord {
+    lot_id: lot_id,
+    sku: sku,
+    initial_qty: qty,
+    remaining_qty: qty,
+    custodian: custodian,
+    status: LotStatus::Active,
+    created_ms: ts_ms,
+  }
+  let seq = len(ledger.custody_log)
+  let prev = if seq == 0 { "GENESIS" } else { ledger.custody_log[seq - 1].event_hash }
+  let ev = CustodyEvent {
+    seq: seq,
+    lot_id: lot_id,
+    from_actor: "ORIGIN",
+    to_actor: custodian,
+    ts_ms: ts_ms,
+    prev_hash: prev,
+    event_hash: chain_hash(prev, lot_id + ":" + custodian, seq),
+  }
+  return Option::Some(SupplyLedger {
+    min_temp_c: ledger.min_temp_c,
+    max_temp_c: ledger.max_temp_c,
+    lots: map_insert(ledger.lots, lot_id, lot),
+    bom_edges: ledger.bom_edges,
+    custody_log: push(ledger.custody_log, ev),
+    excursions: ledger.excursions,
+  })
+}
+
+pub fn assemble_bom(
+ledger: SupplyLedger,
+parent_lot_id: String,
+parent_sku: String,
+parent_qty: Int,
+component_ids: List<String>,
+component_qtys: List<Int>,
+custodian: String,
+ts_ms: Int
+) : Option<SupplyLedger> {
+  if parent_qty <= 0 || len(component_ids) == 0 || len(component_ids) != len(component_qtys) {
+    return Option::None
+  }
+  if map_get(ledger.lots, parent_lot_id).is_some() {
+    return Option::None
+  }
+
+  let cur_lots = ledger.lots
+  let cur_edges = ledger.bom_edges
+  let valid = true
+
+  for i in 0..len(component_ids) {
+    let cid = component_ids[i]
+    let need = component_qtys[i]
+    if need <= 0 {
+      let valid = false
+    } else {
+      let clot_opt = map_get(cur_lots, cid)
+      if clot_opt.is_none() {
+        let valid = false
+      } else {
+        let clot = match clot_opt {
+          Option::Some(x) => x,
+          Option::None => LotRecord {
+            lot_id: "",
+            sku: "",
+            initial_qty: 0,
+            remaining_qty: 0,
+            custodian: "",
+            status: LotStatus::Active,
+            created_ms: 0,
+          },
+        }
+        if is_compromised(clot.status) || clot.remaining_qty < need {
+          let valid = false
+        } else {
+          let new_rem = clot.remaining_qty - need
+          let new_status = if new_rem == 0 { LotStatus::Consumed } else { clot.status }
+          let updated = LotRecord {
+            lot_id: clot.lot_id,
+            sku: clot.sku,
+            initial_qty: clot.initial_qty,
+            remaining_qty: new_rem,
+            custodian: clot.custodian,
+            status: new_status,
+            created_ms: clot.created_ms,
+          }
+          let cur_lots = map_insert(cur_lots, cid, updated)
+          let cur_edges = push(cur_edges, BomEdge {
+            parent_lot_id: parent_lot_id,
+            child_lot_id: cid,
+            consumed_qty: need,
+            ts_ms: ts_ms,
+          })
+        }
+      }
+    }
+  }
+
+  if !valid {
+    return Option::None
+  }
+
+  let parent_lot = LotRecord {
+    lot_id: parent_lot_id,
+    sku: parent_sku,
+    initial_qty: parent_qty,
+    remaining_qty: parent_qty,
+    custodian: custodian,
+    status: LotStatus::Active,
+    created_ms: ts_ms,
+  }
+  let seq = len(ledger.custody_log)
+  let prev = if seq == 0 { "GENESIS" } else { ledger.custody_log[seq - 1].event_hash }
+  let ev = CustodyEvent {
+    seq: seq,
+    lot_id: parent_lot_id,
+    from_actor: "BOM_ASM",
+    to_actor: custodian,
+    ts_ms: ts_ms,
+    prev_hash: prev,
+    event_hash: chain_hash(prev, parent_lot_id + ":" + custodian, seq),
+  }
+
+  return Option::Some(SupplyLedger {
+    min_temp_c: ledger.min_temp_c,
+    max_temp_c: ledger.max_temp_c,
+    lots: map_insert(cur_lots, parent_lot_id, parent_lot),
+    bom_edges: cur_edges,
+    custody_log: push(ledger.custody_log, ev),
+    excursions: ledger.excursions,
+  })
+}
+
+pub fn transfer_custody(
+ledger: SupplyLedger,
+lot_id: String,
+from_actor: String,
+to_actor: String,
+ts_ms: Int
+) : Option<SupplyLedger> {
+  return match map_get(ledger.lots, lot_id) {
+    Option::Some(lot) => {
+      if lot.custodian != from_actor || is_compromised(lot.status) {
+        Option::None
+      } else {
+        let updated = LotRecord {
+          lot_id: lot.lot_id,
+          sku: lot.sku,
+          initial_qty: lot.initial_qty,
+          remaining_qty: lot.remaining_qty,
+          custodian: to_actor,
+          status: lot.status,
+          created_ms: lot.created_ms,
+        }
+        let seq = len(ledger.custody_log)
+        let prev = if seq == 0 { "GENESIS" } else { ledger.custody_log[seq - 1].event_hash }
+        let ev = CustodyEvent {
+          seq: seq,
+          lot_id: lot_id,
+          from_actor: from_actor,
+          to_actor: to_actor,
+          ts_ms: ts_ms,
+          prev_hash: prev,
+          event_hash: chain_hash(prev, lot_id + ":" + from_actor + "->" + to_actor, seq),
+        }
+        Option::Some(SupplyLedger {
+          min_temp_c: ledger.min_temp_c,
+          max_temp_c: ledger.max_temp_c,
+          lots: map_insert(ledger.lots, lot_id, updated),
+          bom_edges: ledger.bom_edges,
+          custody_log: push(ledger.custody_log, ev),
+          excursions: ledger.excursions,
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn record_temperature(
+ledger: SupplyLedger,
+lot_id: String,
+temp_c: Int,
+ts_ms: Int
+) : Option<SupplyLedger> {
+  return match map_get(ledger.lots, lot_id) {
+    Option::Some(lot) => {
+      if temp_c >= ledger.min_temp_c && temp_c <= ledger.max_temp_c {
+        Option::Some(ledger)
+      } else {
+        let q_lot = LotRecord {
+          lot_id: lot.lot_id,
+          sku: lot.sku,
+          initial_qty: lot.initial_qty,
+          remaining_qty: lot.remaining_qty,
+          custodian: lot.custodian,
+          status: LotStatus::Quarantined,
+          created_ms: lot.created_ms,
+        }
+        let exc = TempExcursion {
+          lot_id: lot_id,
+          temp_c: temp_c,
+          min_allowed_c: ledger.min_temp_c,
+          max_allowed_c: ledger.max_temp_c,
+          ts_ms: ts_ms,
+        }
+        Option::Some(SupplyLedger {
+          min_temp_c: ledger.min_temp_c,
+          max_temp_c: ledger.max_temp_c,
+          lots: map_insert(ledger.lots, lot_id, q_lot),
+          bom_edges: ledger.bom_edges,
+          custody_log: ledger.custody_log,
+          excursions: push(ledger.excursions, exc),
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn verify_custody_chain(ledger: SupplyLedger) : Bool {
+  if len(ledger.custody_log) == 0 {
+    return true
+  }
+  let ok = ledger.custody_log[0].seq == 0 && ledger.custody_log[0].prev_hash == "GENESIS"
+  for i in 1..len(ledger.custody_log) {
+    let prev = ledger.custody_log[i - 1]
+    let curr = ledger.custody_log[i]
+    if curr.seq != prev.seq + 1 || curr.prev_hash != prev.event_hash {
+      let ok = false
+    }
+  }
+  return ok
+}
+
+pub fn trace_upstream_lineage(ledger: SupplyLedger, lot_id: String) : LineageReport {
+  let queue = [lot_id]
+  let visited = map_insert(map_empty(), lot_id, true)
+  let ancestors = []
+  let compromised = false
+  let head = 0
+
+  while head < len(queue) {
+    let cur = queue[head]
+    let head = head + 1
+    for i in 0..len(ledger.bom_edges) {
+      let edge = ledger.bom_edges[i]
+      if edge.parent_lot_id == cur {
+        let child = edge.child_lot_id
+        if !map_get(visited, child).is_some() {
+          let visited = map_insert(visited, child, true)
+          let queue = push(queue, child)
+          let ancestors = push(ancestors, child)
+          let clot_opt = map_get(ledger.lots, child)
+          if clot_opt.is_some() {
+            let clot = match clot_opt {
+              Option::Some(x) => x,
+              Option::None => LotRecord {
+                lot_id: "",
+                sku: "",
+                initial_qty: 0,
+                remaining_qty: 0,
+                custodian: "",
+                status: LotStatus::Active,
+                created_ms: 0,
+              },
+            }
+            if is_compromised(clot.status) {
+              let compromised = true
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return LineageReport {
+    lot_id: lot_id,
+    ancestor_lots: ancestors,
+    has_quarantined_ancestor: compromised,
+    custody_verified: verify_custody_chain(ledger),
+  }
+}

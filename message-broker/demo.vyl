@@ -1,0 +1,33 @@
+use src::lib
+
+pub fn run_demo() : Int {
+  let b = new_broker()
+  let b = create_topic(b, "orders", 3, 60000, 4096)
+
+  let r1 = produce_record(b, "orders", 0, "ord-1", "created", 1000, false)
+  let b = r1.broker
+  let r2 = produce_record(b, "orders", 0, "ord-1", "paid", 1500, false)
+  let b = r2.broker
+
+  let b = register_producer(b, "checkout-svc")
+  let tx_open = begin_tx(b, "checkout-svc", 1, "tx-100")
+  let b = tx_open.broker
+  let tx_p = produce_tx(b, "tx-100", 1, 0, "orders", 1, "ord-2", "reserved", 2000)
+  let b = tx_p.broker
+  let tx_c = commit_tx(b, "tx-100")
+  let b = tx_c.broker
+
+  let b = join_and_rebalance(b, "billing-cg", "worker-a", ["orders"])
+  let b = join_and_rebalance(b, "billing-cg", "worker-b", ["orders"])
+
+  let c0 = consume_partition(b, "billing-cg", "orders", 0, 10)
+  let ack = commit_consumer_offset(b, "billing-cg", "worker-a", 2, "orders", 0, c0.high_watermark)
+  let b = ack.broker
+
+  let b = compact_partition(b, "orders", 0, 3000, 5000)
+  return b.total_bytes
+}
+
+test demo_message_broker {
+  assert run_demo() > 0
+}

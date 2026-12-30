@@ -1,0 +1,531 @@
+/// `@veyll/insurance-actuary` — Insurance Actuarial & Claims Engine (Weave).
+///
+/// Composes `std::stats`, `@core/bitemporal-log`, and `@veyll/ledger` concepts:
+/// - Policy underwriting & risk-loaded premium rating
+/// - Loss development triangles: Chain-Ladder & Bornhuetter-Ferguson IBNR
+/// - Claims adjudication with deductible, coinsurance, and policy limit enforcement
+/// - Quota-share and Excess-of-Loss (XoL) reinsurance cession
+
+use std::collections
+use std::stats
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state ActuaryTick(t) : Int = 0
+state ActuaryWrittenPremium(t) : Int = 0
+state ActuarySurplusCapital(t) : Int = 5000000
+state ActuaryTotalReserves(t) : Int = 0
+state ActuaryIncurredClaims(t) : Int = 0
+state ActuaryPaidClaims(t) : Int = 0
+state ActuaryCededClaims(t) : Int = 0
+
+constraint NonNegativeReserves {
+  forall t: ActuaryTotalReserves(t) >= 0
+}
+
+constraint NonNegativeWrittenPremium {
+  forall t: ActuaryWrittenPremium(t) >= 0
+}
+
+constraint SolvencyCapitalHolds {
+  forall t: ActuarySurplusCapital(t) + ActuaryWrittenPremium(t) >= ActuaryTotalReserves(t)
+}
+
+constraint ClaimsWithinPolicyLimits {
+  forall t: ActuaryIncurredClaims(t) >= ActuaryPaidClaims(t)
+}
+
+constraint ReinsuranceCessionBounded {
+  forall t: ActuaryCededClaims(t) <= ActuaryIncurredClaims(t)
+}
+
+constraint MonotonicActuaryTick {
+  forall t: ActuaryTick(t) >= 0
+}
+
+branch bind_policy_premium(premium: Int, initial_reserve: Int) {
+  commit ~> ActuaryTick(t + 1) = ActuaryTick(t) + 1
+  commit ~> ActuaryWrittenPremium(t + 1) = ActuaryWrittenPremium(t) + premium
+  commit ~> ActuaryTotalReserves(t + 1) = ActuaryTotalReserves(t) + initial_reserve
+  revert ~> ActuaryTick(t + 1) = ActuaryTick(t)
+  revert ~> ActuaryWrittenPremium(t + 1) = ActuaryWrittenPremium(t)
+  revert ~> ActuaryTotalReserves(t + 1) = ActuaryTotalReserves(t)
+}
+
+branch adjudicate_claim_step(incurred: Int, paid: Int, ceded: Int) {
+  commit ~> ActuaryTick(t + 1) = ActuaryTick(t) + 1
+  commit ~> ActuaryIncurredClaims(t + 1) = ActuaryIncurredClaims(t) + incurred
+  commit ~> ActuaryPaidClaims(t + 1) = ActuaryPaidClaims(t) + paid
+  commit ~> ActuaryCededClaims(t + 1) = ActuaryCededClaims(t) + ceded
+  revert ~> ActuaryTick(t + 1) = ActuaryTick(t)
+  revert ~> ActuaryIncurredClaims(t + 1) = ActuaryIncurredClaims(t)
+  revert ~> ActuaryPaidClaims(t + 1) = ActuaryPaidClaims(t)
+  revert ~> ActuaryCededClaims(t + 1) = ActuaryCededClaims(t)
+}
+
+branch adjust_ibnr_reserve(delta: Int) {
+  commit ~> ActuaryTick(t + 1) = ActuaryTick(t) + 1
+  commit ~> ActuaryTotalReserves(t + 1) = ActuaryTotalReserves(t) + delta
+  revert ~> ActuaryTick(t + 1) = ActuaryTick(t)
+  revert ~> ActuaryTotalReserves(t + 1) = ActuaryTotalReserves(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum LineOfBusiness {
+  Auto,
+  Property,
+  Liability,
+  Cyber
+}
+
+pub enum PolicyStatus {
+  Quoted,
+  Bound,
+  Endorsed,
+  Cancelled
+}
+
+pub enum ClaimStatus {
+  Reported,
+  Adjudicated,
+  Settled,
+  Denied
+}
+
+pub struct Policy {
+  policy_id: Int,
+  holder_id: Int,
+  lob: LineOfBusiness,
+  status: PolicyStatus,
+  coverage_limit: Int,
+  deductible: Int,
+  coinsurance_bps: Int,
+  annual_premium: Int,
+  effective_period: Int,
+  expiry_period: Int,
+}
+
+pub struct ClaimRecord {
+  claim_id: Int,
+  policy_id: Int,
+  accident_period: Int,
+  dev_period: Int,
+  gross_loss: Int,
+  approved_payout: Int,
+  ceded_payout: Int,
+  status: ClaimStatus,
+}
+
+pub struct ReinsuranceTreaty {
+  treaty_id: Int,
+  quota_share_bps: Int,
+  xol_retention: Int,
+  xol_limit: Int,
+}
+
+pub struct ReserveRow {
+  accident_period: Int,
+  reported_to_date: Int,
+  ultimate_chain_ladder: Int,
+  ultimate_bf: Int,
+  ibnr_chain_ladder: Int,
+  ibnr_bf: Int,
+}
+
+pub struct ActuaryBook {
+  policies: List<Policy>,
+  claims: List<ClaimRecord>,
+  treaties: List<ReinsuranceTreaty>,
+  triangle: List<List<Int>>,
+  earned_premiums: List<Int>,
+  expected_loss_ratios_bps: List<Int>,
+  total_written_premium: Int,
+  total_case_reserves: Int,
+  total_ibnr_reserves: Int,
+  total_paid_claims: Int,
+  total_ceded_claims: Int,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { 0 - n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let out = ""
+  let cur = v
+  while cur > 0 {
+    let d = cur % 10
+    let out = digits[d] + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn lob_base_rate_bps(lob: LineOfBusiness) : Int {
+  return match lob {
+    LineOfBusiness::Auto => 350,
+    LineOfBusiness::Property => 220,
+    LineOfBusiness::Liability => 480,
+    LineOfBusiness::Cyber => 650
+  }
+}
+
+pub fn book_new() : ActuaryBook {
+  return ActuaryBook {
+    policies: [],
+    claims: [],
+    treaties: [],
+    triangle: [],
+    earned_premiums: [],
+    expected_loss_ratios_bps: [],
+    total_written_premium: 0,
+    total_case_reserves: 0,
+    total_ibnr_reserves: 0,
+    total_paid_claims: 0,
+    total_ceded_claims: 0
+  }
+}
+
+// ── Underwriting & Rating ─────────────────────────────────────────────────
+
+pub fn quote_premium(
+lob: LineOfBusiness,
+coverage_limit: Int,
+deductible: Int,
+risk_score_bps: Int,
+expense_load_bps: Int
+) : Int {
+  if coverage_limit <= 0 || deductible < 0 || deductible >= coverage_limit {
+    return 0
+  }
+  let net_exposure = coverage_limit - deductible
+  let base_rate = lob_base_rate_bps(lob)
+  let pure_premium = (net_exposure * base_rate) / 10000
+  let risk_adj = (pure_premium * risk_score_bps) / 10000
+  let loaded = risk_adj + ((risk_adj * expense_load_bps) / 10000)
+  if loaded < 100 {
+    return 100
+  }
+  return loaded
+}
+
+pub fn underwrite_policy(
+book: ActuaryBook,
+policy_id: Int,
+holder_id: Int,
+lob: LineOfBusiness,
+coverage_limit: Int,
+deductible: Int,
+coinsurance_bps: Int,
+risk_score_bps: Int,
+effective_period: Int,
+expiry_period: Int
+) : Option<ActuaryBook> {
+  if coverage_limit <= 0 || deductible < 0 || deductible >= coverage_limit {
+    return Option::None
+  }
+  if coinsurance_bps < 0 || coinsurance_bps > 10000 {
+    return Option::None
+  }
+  if expiry_period <= effective_period {
+    return Option::None
+  }
+  for i in 0..len(book.policies) {
+    if book.policies[i].policy_id == policy_id {
+      return Option::None
+    }
+  }
+  let prem = quote_premium(lob, coverage_limit, deductible, risk_score_bps, 2500)
+  let pol = Policy {
+    policy_id: policy_id,
+    holder_id: holder_id,
+    lob: lob,
+    status: PolicyStatus::Bound,
+    coverage_limit: coverage_limit,
+    deductible: deductible,
+    coinsurance_bps: coinsurance_bps,
+    annual_premium: prem,
+    effective_period: effective_period,
+    expiry_period: expiry_period
+  }
+  return Option::Some(ActuaryBook {
+    policies: push(book.policies, pol),
+    claims: book.claims,
+    treaties: book.treaties,
+    triangle: book.triangle,
+    earned_premiums: book.earned_premiums,
+    expected_loss_ratios_bps: book.expected_loss_ratios_bps,
+    total_written_premium: book.total_written_premium + prem,
+    total_case_reserves: book.total_case_reserves,
+    total_ibnr_reserves: book.total_ibnr_reserves,
+    total_paid_claims: book.total_paid_claims,
+    total_ceded_claims: book.total_ceded_claims
+  })
+}
+
+pub fn add_treaty(
+book: ActuaryBook,
+treaty_id: Int,
+quota_share_bps: Int,
+xol_retention: Int,
+xol_limit: Int
+) : Option<ActuaryBook> {
+  if quota_share_bps < 0 || quota_share_bps > 10000 {
+    return Option::None
+  }
+  if xol_retention < 0 || xol_limit < 0 {
+    return Option::None
+  }
+  let t = ReinsuranceTreaty {
+    treaty_id: treaty_id,
+    quota_share_bps: quota_share_bps,
+    xol_retention: xol_retention,
+    xol_limit: xol_limit
+  }
+  return Option::Some(ActuaryBook {
+    policies: book.policies,
+    claims: book.claims,
+    treaties: push(book.treaties, t),
+    triangle: book.triangle,
+    earned_premiums: book.earned_premiums,
+    expected_loss_ratios_bps: book.expected_loss_ratios_bps,
+    total_written_premium: book.total_written_premium,
+    total_case_reserves: book.total_case_reserves,
+    total_ibnr_reserves: book.total_ibnr_reserves,
+    total_paid_claims: book.total_paid_claims,
+    total_ceded_claims: book.total_ceded_claims
+  })
+}
+
+// ── Claims Adjudication & Reinsurance Cession ─────────────────────────────
+
+pub fn compute_ceded_amount(payout: Int, treaty: ReinsuranceTreaty) : Int {
+  if payout <= 0 {
+    return 0
+  }
+  let qs = (payout * treaty.quota_share_bps) / 10000
+  let retained_after_qs = payout - qs
+  let xol = if retained_after_qs > treaty.xol_retention {
+    let excess = retained_after_qs - treaty.xol_retention
+    if excess > treaty.xol_limit { treaty.xol_limit } else { excess }
+  } else {
+    0
+  }
+  let total = qs + xol
+  if total > payout {
+    return payout
+  }
+  return total
+}
+
+pub fn adjudicate_claim(
+book: ActuaryBook,
+claim_id: Int,
+policy_id: Int,
+accident_period: Int,
+dev_period: Int,
+gross_loss: Int
+) : Option<ActuaryBook> {
+  if gross_loss < 0 {
+    return Option::None
+  }
+  for i in 0..len(book.claims) {
+    if book.claims[i].claim_id == claim_id {
+      return Option::None
+    }
+  }
+  let found_idx = -1
+  for i in 0..len(book.policies) {
+    if book.policies[i].policy_id == policy_id {
+      let found_idx = i
+    }
+  }
+  if found_idx < 0 {
+    return Option::None
+  }
+  let pol = book.policies[found_idx]
+  let is_bound = match pol.status {
+    PolicyStatus::Bound => true,
+    PolicyStatus::Endorsed => true,
+    _ => false
+  }
+  if !is_bound {
+    return Option::None
+  }
+  if accident_period < pol.effective_period || accident_period > pol.expiry_period {
+    let denied = ClaimRecord {
+      claim_id: claim_id,
+      policy_id: policy_id,
+      accident_period: accident_period,
+      dev_period: dev_period,
+      gross_loss: gross_loss,
+      approved_payout: 0,
+      ceded_payout: 0,
+      status: ClaimStatus::Denied
+    }
+    return Option::Some(ActuaryBook {
+      policies: book.policies,
+      claims: push(book.claims, denied),
+      treaties: book.treaties,
+      triangle: book.triangle,
+      earned_premiums: book.earned_premiums,
+      expected_loss_ratios_bps: book.expected_loss_ratios_bps,
+      total_written_premium: book.total_written_premium,
+      total_case_reserves: book.total_case_reserves,
+      total_ibnr_reserves: book.total_ibnr_reserves,
+      total_paid_claims: book.total_paid_claims,
+      total_ceded_claims: book.total_ceded_claims
+    })
+  }
+
+  let after_ded = if gross_loss > pol.deductible { gross_loss - pol.deductible } else { 0 }
+  let coinsured = (after_ded * pol.coinsurance_bps) / 10000
+  let payout = if coinsured > pol.coverage_limit { pol.coverage_limit } else { coinsured }
+  let ceded = if len(book.treaties) > 0 {
+    compute_ceded_amount(payout, book.treaties[0])
+  } else {
+    0
+  }
+  let status = if payout > 0 { ClaimStatus::Adjudicated } else { ClaimStatus::Denied }
+  let rec = ClaimRecord {
+    claim_id: claim_id,
+    policy_id: policy_id,
+    accident_period: accident_period,
+    dev_period: dev_period,
+    gross_loss: gross_loss,
+    approved_payout: payout,
+    ceded_payout: ceded,
+    status: status
+  }
+  return Option::Some(ActuaryBook {
+    policies: book.policies,
+    claims: push(book.claims, rec),
+    treaties: book.treaties,
+    triangle: book.triangle,
+    earned_premiums: book.earned_premiums,
+    expected_loss_ratios_bps: book.expected_loss_ratios_bps,
+    total_written_premium: book.total_written_premium,
+    total_case_reserves: book.total_case_reserves + payout,
+    total_ibnr_reserves: book.total_ibnr_reserves,
+    total_paid_claims: book.total_paid_claims + payout,
+    total_ceded_claims: book.total_ceded_claims + ceded
+  })
+}
+
+// ── Reserve Triangles: Chain-Ladder & Bornhuetter-Ferguson ────────────────
+
+pub fn set_triangle_data(
+book: ActuaryBook,
+triangle: List<List<Int>>,
+earned_premiums: List<Int>,
+expected_loss_ratios_bps: List<Int>
+) : Option<ActuaryBook> {
+  let n = len(triangle)
+  if n == 0 || len(earned_premiums) != n || len(expected_loss_ratios_bps) != n {
+    return Option::None
+  }
+  return Option::Some(ActuaryBook {
+    policies: book.policies,
+    claims: book.claims,
+    treaties: book.treaties,
+    triangle: triangle,
+    earned_premiums: earned_premiums,
+    expected_loss_ratios_bps: expected_loss_ratios_bps,
+    total_written_premium: book.total_written_premium,
+    total_case_reserves: book.total_case_reserves,
+    total_ibnr_reserves: book.total_ibnr_reserves,
+    total_paid_claims: book.total_paid_claims,
+    total_ceded_claims: book.total_ceded_claims
+  })
+}
+
+pub fn compute_age_to_age_factors(triangle: List<List<Int>>) : List<Float> {
+  let n = len(triangle)
+  let factors: List<Float> = []
+  if n <= 1 {
+    return factors
+  }
+  for col in 0..(n - 1) {
+    let sum_curr = 0.0
+    let sum_next = 0.0
+    for row in 0..(n - col - 1) {
+      let r = triangle[row]
+      if len(r) > col + 1 {
+        let sum_curr = sum_curr + int_to_float(r[col])
+        let sum_next = sum_next + int_to_float(r[col + 1])
+      }
+    }
+    let f = if sum_curr > 0.0 { sum_next / sum_curr } else { 1.0 }
+    let factors = push(factors, f)
+  }
+  return factors
+}
+
+pub fn compute_cdf_to_ultimate(factors: List<Float>) : List<Float> {
+  let m = len(factors)
+  let cdfs: List<Float> = []
+  for i in 0..(m + 1) {
+    let cdfs = push(cdfs, 1.0)
+  }
+  let acc = 1.0
+  let idx = m - 1
+  while idx >= 0 {
+    let acc = acc * factors[idx]
+    let cdfs = list_set(cdfs, idx, acc)
+    let idx = idx - 1
+  }
+  return cdfs
+}
+
+pub fn run_reserve_valuation(book: ActuaryBook) : List<ReserveRow> {
+  let n = len(book.triangle)
+  let rows: List<ReserveRow> = []
+  if n == 0 {
+    return rows
+  }
+  let factors = compute_age_to_age_factors(book.triangle)
+  let cdfs = compute_cdf_to_ultimate(factors)
+  for i in 0..n {
+    let row_vals = book.triangle[i]
+    let latest_col = len(row_vals) - 1
+    let reported = if latest_col >= 0 { row_vals[latest_col] } else { 0 }
+    let cdf_idx = if latest_col >= 0 && latest_col < len(cdfs) { latest_col } else { len(cdfs) - 1 }
+    let cdf = cdfs[cdf_idx]
+    let cl_ult_f = int_to_float(reported) * cdf
+    let cl_ult = float_to_int(cl_ult_f)
+    let cl_ibnr = if cl_ult > reported { cl_ult - reported } else { 0 }
+
+    let ap_ri = (book.earned_premiums[i] * book.expected_loss_ratios_bps[i]) / 10000
+    let pct_unreported = if cdf > 1.0 { 1.0 - (1.0 / cdf) } else { 0.0 }
+    let bf_ibnr = float_to_int(int_to_float(ap_ri) * pct_unreported)
+    let bf_ult = reported + bf_ibnr
+
+    let rr = ReserveRow {
+      accident_period: i,
+      reported_to_date: reported,
+      ultimate_chain_ladder: cl_ult,
+      ultimate_bf: bf_ult,
+      ibnr_chain_ladder: cl_ibnr,
+      ibnr_bf: bf_ibnr
+    }
+    let rows = push(rows, rr)
+  }
+  return rows
+}
+
+pub fn total_ibnr_from_rows(rows: List<ReserveRow>, use_bf: Bool) : Int {
+  let total = 0
+  for i in 0..len(rows) {
+    let add = if use_bf { rows[i].ibnr_bf } else { rows[i].ibnr_chain_ladder }
+    let total = total + add
+  }
+  return total
+}

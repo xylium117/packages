@@ -1,0 +1,35 @@
+/// Adversarial tests for `@veyll/workflow-engine`.
+
+use src::lib
+
+test out_of_order_history_breaks_deterministic_replay {
+  let e1 = HistoryEvent {
+    seq: 1,
+    kind: "StepExecuted",
+    step_id: "s1",
+    payload: "ok",
+    timestamp_ms: 10,
+  }
+  let e2 = HistoryEvent {
+    seq: 3,
+    kind: "StepExecuted",
+    step_id: "s2",
+    payload: "ok",
+    timestamp_ms: 20,
+  }
+  assert(!replay_history_deterministic([e1, e2]))
+}
+
+test unmet_dependency_prevents_saga_step_execution {
+  let wf = new_workflow("wf-blocked")
+  let wf = add_saga_step(wf, "s2", "B", "UndoB", ["missing-step"])
+  let wf = execute_next_step(wf, 50)
+  assert len(wf.history) == 0
+  assert wf.steps[0].status == "pending"
+}
+
+test missing_signal_returns_none {
+  let wf = new_workflow("wf-nosig")
+  let res = consume_signal_by_name(wf, "nonexistent")
+  assert(!res.is_some())
+}

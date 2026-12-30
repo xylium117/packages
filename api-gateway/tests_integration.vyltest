@@ -1,0 +1,78 @@
+/// Integration tests for `@veyll/api-gateway`.
+
+use src::lib
+
+test auth_quota_schema_coalescing_and_access_log_pipeline {
+  let gw = new_gateway()
+  let gw = register_token(gw, AuthToken {
+    token_id: "t1",
+    tenant_id: "tenant-a",
+    role: "writer",
+    expires_ms: 50000,
+  })
+  let gw = register_quota(gw, QuotaBucket {
+    tenant_id: "tenant-a",
+    tokens_remaining: 2,
+    max_tokens: 2,
+    window_reset_ms: 10000,
+    window_duration_ms: 10000,
+  })
+  let gw = register_schema(gw, SchemaRule {
+    route: "/v1/widgets",
+    required_role: "writer",
+    required_fields: ["name"],
+    max_body_bytes: 512,
+    coalesceable: true,
+  })
+  let gw = register_upstream(gw, UpstreamCircuit {
+    service_name: "/v1/widgets",
+    is_open: false,
+    failures: 0,
+    threshold: 3,
+  })
+
+  let f = map_set(map_new(), "name", "gear")
+  let req1 = GatewayRequest {
+    request_id: "r1",
+    token_id: "t1",
+    route: "/v1/widgets",
+    coalesce_key: "widget:gear",
+    fields: f,
+    body_bytes: 32,
+    timestamp_ms: 1000,
+  }
+  let d1 = handle_gateway_request(gw, req1)
+  record_gateway_request()
+  assert d1.status_code == 200
+  assert(!d1.coalesced)
+
+  let req2 = GatewayRequest {
+    request_id: "r2",
+    token_id: "t1",
+    route: "/v1/widgets",
+    coalesce_key: "widget:gear",
+    fields: f,
+    body_bytes: 32,
+    timestamp_ms: 1050,
+  }
+  let d2 = handle_gateway_request(d1.gateway, req2)
+  record_gateway_request()
+  record_coalesce_hit()
+  assert d2.status_code == 200
+  assert(d2.coalesced)
+
+  // 3rd request exceeds quota of 2
+  let req3 = GatewayRequest {
+    request_id: "r3",
+    token_id: "t1",
+    route: "/v1/widgets",
+    coalesce_key: "widget:other",
+    fields: f,
+    body_bytes: 32,
+    timestamp_ms: 1100,
+  }
+  let d3 = handle_gateway_request(d2.gateway, req3)
+  record_rate_limit()
+  assert d3.status_code == 429
+  assert len(d3.gateway.access_logs) == 3
+}

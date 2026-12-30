@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/gdpr-vault"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Privacy and consent management platform with purpose tags, DSAR export builders, retention timers, and erasure proofs"
+
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/privacy-laws" = { version = "1.0.0", path = "../privacy-laws" }
+"@veyll/retention-laws" = { version = "1.0.0", path = "../retention-laws" }
+"@veyll/audit-trail" = { version = "1.0.0", path = "../audit-trail" }
+
+[constraints]
+purpose_consent_required = "Ingesting personal data for consent-based purposes requires active granted consent"
+dsar_excludes_erased = "DSAR exports must only include non-erased records belonging to the requesting subject"
+legal_hold_preserved = "Records under statutory legal_hold must not be erased until the hold is lifted"
+retention_timer_enforced = "Expired records without legal_hold must be erased during retention sweeps"
+audit_trail_append_only = "Every consent change, ingest, DSAR export, and erasure must append an audit event"

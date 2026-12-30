@@ -1,0 +1,660 @@
+/// `@veyll/diff-myers` — Myers, Patience & Histogram Diff + 3-Way Merge (Strand).
+///
+/// Implements three sequence diff engines over `List<String>`:
+/// 1. `diff_myers`: O(ND) Myers shortest edit script with full V-trace backtracking
+/// 2. `diff_patience`: unique-element LIS anchor matching + recursive Myers
+/// 3. `diff_histogram`: lowest-frequency common element pivot + recursive diff
+/// Plus unified hunk generation (`diff_to_hunks`), reversible patch apply/invert/unapply,
+/// and 3-way merge (`merge_3way`) with standard conflict markers.
+
+use std::collections
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state DiffTick(t) : Int = 0
+state HunkCount(t) : Int = 0
+state ConflictCount(t) : Int = 0
+state PatchReversible(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: DiffTick(t) >= 0
+}
+
+constraint NonNegativeHunks {
+  forall t: HunkCount(t) >= 0
+}
+
+constraint NonNegativeConflicts {
+  forall t: ConflictCount(t) >= 0
+}
+
+constraint ReversibleValid {
+  forall t: PatchReversible(t) == 1
+}
+
+branch apply_diff_step(hunk_delta: Int, conflict_delta: Int) {
+  commit ~> DiffTick(t + 1) = DiffTick(t) + 1
+  commit ~> HunkCount(t + 1) = HunkCount(t) + hunk_delta
+  commit ~> ConflictCount(t + 1) = ConflictCount(t) + conflict_delta
+  revert ~> DiffTick(t + 1) = DiffTick(t)
+  revert ~> HunkCount(t + 1) = HunkCount(t)
+  revert ~> ConflictCount(t + 1) = ConflictCount(t)
+}
+
+// ── Core Data Structures ───────────────────────────────────────────────────
+
+pub struct EditOp {
+  kind: String,
+  old_idx: Int,
+  new_idx: Int,
+  line: String,
+}
+
+pub struct Hunk {
+  old_start: Int,
+  old_count: Int,
+  new_start: Int,
+  new_count: Int,
+  ops: List<EditOp>,
+}
+
+pub struct Patch {
+  hunks: List<Hunk>,
+  algo: String,
+}
+
+pub struct MergeResult {
+  clean: Bool,
+  conflict_count: Int,
+  lines: List<String>,
+}
+
+fn int_to_str_d(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let out = ""
+  while v > 0 {
+    let d = v % 10
+    let ch = match d {
+      0 => "0",
+      1 => "1",
+      2 => "2",
+      3 => "3",
+      4 => "4",
+      5 => "5",
+      6 => "6",
+      7 => "7",
+      8 => "8",
+      _ => "9",
+    }
+    let out = ch + out
+    let v = v / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn reverse_ops(ops: List<EditOp>) : List<EditOp> {
+  let out : List<EditOp> = []
+  let n = ops.len()
+  for i in 0..n {
+    let out = list_push(out, ops[n - 1 - i])
+  }
+  return out
+}
+
+fn shift_ops(ops: List<EditOp>, old_off: Int, new_off: Int) : List<EditOp> {
+  let out : List<EditOp> = []
+  for i in 0..ops.len() {
+    let op = ops[i]
+    let out = list_push(out, EditOp {
+      kind: op.kind,
+      old_idx: op.old_idx + old_off,
+      new_idx: op.new_idx + new_off,
+      line: op.line,
+    })
+  }
+  return out
+}
+
+// ── 1. Myers O(ND) Diff Engine ─────────────────────────────────────────────
+
+pub fn diff_myers(a: List<String>, b: List<String>) : List<EditOp> {
+  let n = a.len()
+  let m = b.len()
+  if n == 0 && m == 0 {
+    return []
+  }
+  if n == 0 {
+    let ops : List<EditOp> = []
+    for j in 0..m {
+      let ops = list_push(ops, EditOp { kind: "INS", old_idx: 0, new_idx: j, line: b[j] })
+    }
+    return ops
+  }
+  if m == 0 {
+    let ops : List<EditOp> = []
+    for i in 0..n {
+      let ops = list_push(ops, EditOp { kind: "DEL", old_idx: i, new_idx: 0, line: a[i] })
+    }
+    return ops
+  }
+
+  let max_d = n + m
+  let size = 2 * max_d + 1
+  let offset = max_d
+  let v : List<Int> = []
+  for i in 0..size {
+    let v = list_push(v, 0)
+  }
+
+  let trace : List<List<Int>> = []
+  let found_d = -1
+  let d = 0
+  while d <= max_d && found_d < 0 {
+    let trace = list_push(trace, v)
+    let k = -d
+    while k <= d && found_d < 0 {
+      let k_idx = k + offset
+      let x = 0
+      if k == -d {
+        let x = v[k_idx + 1]
+      } else if k != d {
+        if v[k_idx - 1] < v[k_idx + 1] {
+          let x = v[k_idx + 1]
+        } else {
+          let x = v[k_idx - 1] + 1
+        }
+      } else {
+        let x = v[k_idx - 1] + 1
+      }
+      let y = x - k
+      let advancing = true
+      while advancing {
+        if x < n && y < m {
+          if a[x] == b[y] {
+            let x = x + 1
+            let y = y + 1
+          } else {
+            let advancing = false
+          }
+        } else {
+          let advancing = false
+        }
+      }
+      let v = list_set(v, k_idx, x)
+      if x >= n && y >= m {
+        let found_d = d
+      }
+      let k = k + 2
+    }
+    let d = d + 1
+  }
+
+  // Backtrack from (n, m) using saved trace snapshots
+  let rev_ops : List<EditOp> = []
+  let x = n
+  let y = m
+  let step_d = found_d
+  while step_d > 0 {
+    let snap = trace[step_d]
+    let k = x - y
+    let k_idx = k + offset
+    let prev_k = 0
+    if k == -step_d {
+      let prev_k = k + 1
+    } else if k != step_d {
+      if snap[k_idx - 1] < snap[k_idx + 1] {
+        let prev_k = k + 1
+      } else {
+        let prev_k = k - 1
+      }
+    } else {
+      let prev_k = k - 1
+    }
+    let prev_x = snap[prev_k + offset]
+    let prev_y = prev_x - prev_k
+    while x > prev_x && y > prev_y {
+      let x = x - 1
+      let y = y - 1
+      let rev_ops = list_push(rev_ops, EditOp { kind: "EQ", old_idx: x, new_idx: y, line: a[x] })
+    }
+    if x == prev_x {
+      let y = y - 1
+      let rev_ops = list_push(rev_ops, EditOp { kind: "INS", old_idx: x, new_idx: y, line: b[y] })
+    } else {
+      let x = x - 1
+      let rev_ops = list_push(rev_ops, EditOp { kind: "DEL", old_idx: x, new_idx: y, line: a[x] })
+    }
+    let step_d = step_d - 1
+  }
+  while x > 0 && y > 0 {
+    let x = x - 1
+    let y = y - 1
+    let rev_ops = list_push(rev_ops, EditOp { kind: "EQ", old_idx: x, new_idx: y, line: a[x] })
+  }
+  return reverse_ops(rev_ops)
+}
+
+// ── 2. Patience Diff Engine ────────────────────────────────────────────────
+
+fn count_occurrences(xs: List<String>, target: String) : Int {
+  let c = 0
+  for i in 0..xs.len() {
+    if xs[i] == target {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+fn find_first_idx(xs: List<String>, target: String) : Int {
+  for i in 0..xs.len() {
+    if xs[i] == target {
+      return i
+    }
+  }
+  return -1
+}
+
+struct AnchorPair {
+  a_idx: Int,
+  b_idx: Int,
+}
+
+fn patience_lis_anchors(a: List<String>, b: List<String>) : List<AnchorPair> {
+  // Collect pairs (i, j) where a[i] == b[j] is unique in both a and b
+  let pairs : List<AnchorPair> = []
+  for i in 0..a.len() {
+    let line = a[i]
+    if count_occurrences(a, line) == 1 {
+      if count_occurrences(b, line) == 1 {
+        let j = find_first_idx(b, line)
+        if j >= 0 {
+          let pairs = list_push(pairs, AnchorPair { a_idx: i, b_idx: j })
+        }
+      }
+    }
+  }
+  let p_len = pairs.len()
+  if p_len == 0 {
+    return []
+  }
+  // O(P^2) LIS on b_idx
+  let dp : List<Int> = []
+  let prev : List<Int> = []
+  for i in 0..p_len {
+    let dp = list_push(dp, 1)
+    let prev = list_push(prev, -1)
+  }
+  let best_len = 1
+  let best_end = 0
+  for i in 0..p_len {
+    for j in 0..i {
+      if pairs[j].b_idx < pairs[i].b_idx {
+        if dp[j] + 1 > dp[i] {
+          let dp = list_set(dp, i, dp[j] + 1)
+          let prev = list_set(prev, i, j)
+        }
+      }
+    }
+    if dp[i] > best_len {
+      let best_len = dp[i]
+      let best_end = i
+    }
+  }
+  let rev_anchors : List<AnchorPair> = []
+  let cur = best_end
+  while cur >= 0 {
+    let rev_anchors = list_push(rev_anchors, pairs[cur])
+    let cur = prev[cur]
+  }
+  let out : List<AnchorPair> = []
+  let k = rev_anchors.len()
+  for i in 0..k {
+    let out = list_push(out, rev_anchors[k - 1 - i])
+  }
+  return out
+}
+
+pub fn diff_patience(a: List<String>, b: List<String>) : List<EditOp> {
+  let anchors = patience_lis_anchors(a, b)
+  if anchors.len() == 0 {
+    return diff_myers(a, b)
+  }
+  let out : List<EditOp> = []
+  let prev_a = 0
+  let prev_b = 0
+  for i in 0..anchors.len() {
+    let anc = anchors[i]
+    let sub_a = list_slice(a, prev_a, anc.a_idx)
+    let sub_b = list_slice(b, prev_b, anc.b_idx)
+    let sub_ops = shift_ops(diff_myers(sub_a, sub_b), prev_a, prev_b)
+    let out = list_concat(out, sub_ops)
+    let out = list_push(out, EditOp {
+      kind: "EQ",
+      old_idx: anc.a_idx,
+      new_idx: anc.b_idx,
+      line: a[anc.a_idx],
+    })
+    let prev_a = anc.a_idx + 1
+    let prev_b = anc.b_idx + 1
+  }
+  let tail_a = list_slice(a, prev_a, a.len())
+  let tail_b = list_slice(b, prev_b, b.len())
+  let tail_ops = shift_ops(diff_myers(tail_a, tail_b), prev_a, prev_b)
+  return list_concat(out, tail_ops)
+}
+
+// ── 3. Histogram Diff Engine ───────────────────────────────────────────────
+
+fn diff_histogram_rec(a: List<String>, b: List<String>, a_off: Int, b_off: Int, depth: Int) : List<EditOp> {
+  if a.len() == 0 || b.len() == 0 || depth > 64 {
+    return shift_ops(diff_myers(a, b), a_off, b_off)
+  }
+  // Find common element with minimum combined frequency
+  let best_a = -1
+  let best_b = -1
+  let best_score = 1000000000
+  for i in 0..a.len() {
+    let line = a[i]
+    let cb = count_occurrences(b, line)
+    if cb > 0 {
+      let ca = count_occurrences(a, line)
+      let score = ca + cb
+      if score < best_score {
+        let best_score = score
+        let best_a = i
+        let best_b = find_first_idx(b, line)
+      }
+    }
+  }
+  if best_a < 0 {
+    return shift_ops(diff_myers(a, b), a_off, b_off)
+  }
+  let left_ops = diff_histogram_rec(
+  list_slice(a, 0, best_a),
+  list_slice(b, 0, best_b),
+  a_off,
+  b_off,
+  depth + 1
+  )
+  let eq_op = EditOp {
+    kind: "EQ",
+    old_idx: a_off + best_a,
+    new_idx: b_off + best_b,
+    line: a[best_a],
+  }
+  let right_ops = diff_histogram_rec(
+  list_slice(a, best_a + 1, a.len()),
+  list_slice(b, best_b + 1, b.len()),
+  a_off + best_a + 1,
+  b_off + best_b + 1,
+  depth + 1
+  )
+  let with_eq = list_push(left_ops, eq_op)
+  return list_concat(with_eq, right_ops)
+}
+
+pub fn diff_histogram(a: List<String>, b: List<String>) : List<EditOp> {
+  return diff_histogram_rec(a, b, 0, 0, 0)
+}
+
+// ── 4. Unified Hunk Generation & Reversible Patch Apply ────────────────────
+
+pub fn diff_to_hunks(ops: List<EditOp>, context_lines: Int) : List<Hunk> {
+  let ctx = if context_lines < 0 { 0 } else { context_lines }
+  let n = ops.len()
+  let hunks : List<Hunk> = []
+  let i = 0
+  while i < n {
+    // Skip leading EQ lines until within ctx of a non-EQ
+    if ops[i].kind == "EQ" {
+      let i = i + 1
+    } else {
+      let start = i - ctx
+      if start < 0 {
+        let start = 0
+      }
+      let end = i
+      let last_change = i
+      let scanning = true
+      while scanning && end < n {
+        if ops[end].kind != "EQ" {
+          let last_change = end
+          let end = end + 1
+        } else {
+          if end - last_change <= ctx * 2 {
+            let end = end + 1
+          } else {
+            let scanning = false
+          }
+        }
+      }
+      let hunk_end = last_change + 1 + ctx
+      if hunk_end > n {
+        let hunk_end = n
+      }
+      let h_ops = list_slice(ops, start, hunk_end)
+      let old_c = 0
+      let new_c = 0
+      for k in 0..h_ops.len() {
+        let kd = h_ops[k].kind
+        if kd == "EQ" {
+          let old_c = old_c + 1
+          let new_c = new_c + 1
+        } else if kd == "DEL" {
+          let old_c = old_c + 1
+        } else {
+          let new_c = new_c + 1
+        }
+      }
+      let hunks = list_push(hunks, Hunk {
+        old_start: h_ops[0].old_idx,
+        old_count: old_c,
+        new_start: h_ops[0].new_idx,
+        new_count: new_c,
+        ops: h_ops,
+      })
+      let i = hunk_end
+    }
+  }
+  return hunks
+}
+
+pub fn make_patch(a: List<String>, b: List<String>, algo: String, context_lines: Int) : Patch {
+  let ops = if algo == "patience" {
+    diff_patience(a, b)
+  } else if algo == "histogram" {
+    diff_histogram(a, b)
+  } else {
+    diff_myers(a, b)
+  }
+  return Patch {
+    hunks: diff_to_hunks(ops, context_lines),
+    algo: algo,
+  }
+}
+
+pub fn patch_apply(lines: List<String>, patch: Patch) : Option<List<String>> {
+  let out : List<String> = []
+  let cur_old = 0
+  for h_idx in 0..patch.hunks.len() {
+    let h = patch.hunks[h_idx]
+    if h.old_start < cur_old || h.old_start > lines.len() {
+      return Option::None
+    }
+    while cur_old < h.old_start {
+      let out = list_push(out, lines[cur_old])
+      let cur_old = cur_old + 1
+    }
+    for k in 0..h.ops.len() {
+      let op = h.ops[k]
+      if op.kind == "EQ" {
+        if cur_old >= lines.len() {
+          return Option::None
+        }
+        if lines[cur_old] != op.line {
+          return Option::None
+        }
+        let out = list_push(out, op.line)
+        let cur_old = cur_old + 1
+      } else if op.kind == "DEL" {
+        if cur_old >= lines.len() {
+          return Option::None
+        }
+        if lines[cur_old] != op.line {
+          return Option::None
+        }
+        let cur_old = cur_old + 1
+      } else if op.kind == "INS" {
+        let out = list_push(out, op.line)
+      } else {
+        return Option::None
+      }
+    }
+  }
+  while cur_old < lines.len() {
+    let out = list_push(out, lines[cur_old])
+    let cur_old = cur_old + 1
+  }
+  return Option::Some(out)
+}
+
+pub fn patch_invert(patch: Patch) : Patch {
+  let inv_hunks : List<Hunk> = []
+  for h_idx in 0..patch.hunks.len() {
+    let h = patch.hunks[h_idx]
+    let inv_ops : List<EditOp> = []
+    for k in 0..h.ops.len() {
+      let op = h.ops[k]
+      let next_kind = if op.kind == "INS" {
+        "DEL"
+      } else if op.kind == "DEL" {
+        "INS"
+      } else {
+        "EQ"
+      }
+      let inv_ops = list_push(inv_ops, EditOp {
+        kind: next_kind,
+        old_idx: op.new_idx,
+        new_idx: op.old_idx,
+        line: op.line,
+      })
+    }
+    let inv_hunks = list_push(inv_hunks, Hunk {
+      old_start: h.new_start,
+      old_count: h.new_count,
+      new_start: h.old_start,
+      new_count: h.old_count,
+      ops: inv_ops,
+    })
+  }
+  return Patch {
+    hunks: inv_hunks,
+    algo: patch.algo,
+  }
+}
+
+pub fn patch_unapply(lines: List<String>, patch: Patch) : Option<List<String>> {
+  return patch_apply(lines, patch_invert(patch))
+}
+
+// ── 5. Three-Way Merge with Conflict Markers ───────────────────────────────
+
+struct BaseRegion {
+  ins_before: List<String>,
+  deleted: Bool,
+}
+
+fn build_base_regions(base_len: Int, ops: List<EditOp>) : List<BaseRegion> {
+  // base_len + 1 slots: slot i holds insertions before base[i], and whether base[i] was deleted
+  let regs : List<BaseRegion> = []
+  for i in 0..(base_len + 1) {
+    let regs = list_push(regs, BaseRegion { ins_before: [], deleted: false })
+  }
+  let base_pos = 0
+  for k in 0..ops.len() {
+    let op = ops[k]
+    if op.kind == "EQ" {
+      let base_pos = base_pos + 1
+    } else if op.kind == "DEL" {
+      if base_pos < base_len {
+        let cur = regs[base_pos]
+        let regs = list_set(regs, base_pos, BaseRegion { ins_before: cur.ins_before, deleted: true })
+      }
+      let base_pos = base_pos + 1
+    } else {
+      let cur = regs[base_pos]
+      let regs = list_set(regs, base_pos, BaseRegion { ins_before: list_push(cur.ins_before, op.line), deleted: cur.deleted })
+    }
+  }
+  return regs
+}
+
+fn lists_equal_str(a: List<String>, b: List<String>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+pub fn merge_3way(base: List<String>, ours: List<String>, theirs: List<String>) : MergeResult {
+  let ops_o = diff_myers(base, ours)
+  let ops_t = diff_myers(base, theirs)
+  let reg_o = build_base_regions(base.len(), ops_o)
+  let reg_t = build_base_regions(base.len(), ops_t)
+
+  let out : List<String> = []
+  let conflicts = 0
+
+  for i in 0..(base.len() + 1) {
+    let ins_o = reg_o[i].ins_before
+    let ins_t = reg_t[i].ins_before
+    if ins_o.len() > 0 && ins_t.len() > 0 {
+      if lists_equal_str(ins_o, ins_t) {
+        let out = list_concat(out, ins_o)
+      } else {
+        let conflicts = conflicts + 1
+        let out = list_push(out, "<<<<<<< ours")
+        let out = list_concat(out, ins_o)
+        let out = list_push(out, "=======")
+        let out = list_concat(out, ins_t)
+        let out = list_push(out, ">>>>>>> theirs")
+      }
+    } else if ins_o.len() > 0 {
+      let out = list_concat(out, ins_o)
+    } else if ins_t.len() > 0 {
+      let out = list_concat(out, ins_t)
+    }
+
+    if i < base.len() {
+      let del_o = reg_o[i].deleted
+      let del_t = reg_t[i].deleted
+      if !del_o && !del_t {
+        let out = list_push(out, base[i])
+      }
+    }
+  }
+
+  return MergeResult {
+    clean: conflicts == 0,
+    conflict_count: conflicts,
+    lines: out,
+  }
+}
+
+pub fn format_hunk_header(h: Hunk) : String {
+  return "@@ -" + int_to_str_d(h.old_start + 1) + "," + int_to_str_d(h.old_count) + " +" + int_to_str_d(h.new_start + 1) + "," + int_to_str_d(h.new_count) + " @@"
+}

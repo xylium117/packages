@@ -1,0 +1,75 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/basel-iii-rules`.
+
+use std::decimal
+use std::stats
+use src::lib
+
+branch adversarial_cet1_breach(drop: Int) {
+  commit ~> Cet1Bps(t + 1) = 400 - drop
+  revert ~> Cet1Bps(t + 1) = Cet1Bps(t)
+}
+
+branch adversarial_lcr_drain(drop: Int) {
+  commit ~> LcrBps(t + 1) = 9900 - drop
+  revert ~> LcrBps(t + 1) = LcrBps(t)
+}
+
+branch adversarial_rwa_shrink(shrink: Int) {
+  commit ~> RwaAfterShock(t + 1) = RwaBaseline(t) - shrink
+  revert ~> RwaAfterShock(t + 1) = RwaBaseline(t)
+}
+
+test pruned_basel_violations {
+  adversarial_cet1_breach(50)
+  assert Cet1Bps(1) == 1100
+  adversarial_lcr_drain(500)
+  assert LcrBps(2) == 12000
+  adversarial_rwa_shrink(1000)
+  assert RwaAfterShock(3) == 100000
+}
+
+test counterexamples_capital_shortfalls_50 {
+  for k in 1..51 {
+    let bad_cap = CapitalPosition {
+      cet1: decimal_cents(400000 - k * 1000),
+      at1: decimal_cents(100000),
+      tier2: decimal_cents(100000),
+      rwa: decimal_cents(10000000),
+      ccb_bps: 250,
+      gsib_surcharge_bps: 150,
+    }
+    assert !capital_ratios_valid(bad_cap, BankRegime::BaselIII_Standard)
+    assert !capital_ratios_valid(bad_cap, BankRegime::BaselIII_GSIB)
+  }
+}
+
+test counterexamples_liquidity_and_leverage_40 {
+  for k in 1..21 {
+    let bad_liq = LiquidityPosition {
+      hqla_level1: decimal_cents(500000),
+      hqla_level2a: decimal_cents(500000),
+      hqla_level2b: decimal_cents(500000),
+      net_cash_outflows_30d: decimal_cents(1000000 + k * 10000),
+      available_stable_funding: decimal_cents(900000 - k * 1000),
+      required_stable_funding: decimal_cents(1000000),
+    }
+    assert !lcr_valid(bad_liq)
+    assert !nsfr_valid(bad_liq)
+
+    let bad_lev = LeveragePosition {
+      tier1_capital: decimal_cents(450000 - k * 5000),
+      on_balance_exposures: decimal_cents(10000000),
+      derivative_add_on: decimal_zero(),
+      off_balance_commitments: decimal_zero(),
+    }
+    assert !leverage_ratio_valid(bad_lev, BankRegime::US_EnhancedSLR)
+  }
+}
+
+test counterexamples_rwa_and_stress_bounds_20 {
+  let high = [ExposureItem { amount: decimal_cents(100000), risk_class: AssetRiskClass::Corporate100 }]
+  let low = [ExposureItem { amount: decimal_cents(100000), risk_class: AssetRiskClass::Bank20 }]
+  assert !rwa_monotonic(high, low)
+  assert !stress_loss_stats_valid([30.0, 40.0, 50.0], 25.0, 45.0)
+  assert !stress_loss_stats_valid([], 25.0, 45.0)
+}

@@ -1,0 +1,35 @@
+use src::lib
+
+test adversarial_disconnected_source_and_sink {
+  let net = flow_network_new(4)
+  let net = flow_add_edge(net, 0, 1, 10)
+  let net = flow_add_edge(net, 2, 3, 10)
+
+  assert edmonds_karp(net, 0, 3).max_flow == 0
+  assert dinic_max_flow(net, 0, 3).max_flow == 0
+  assert push_relabel_max_flow(net, 0, 3).max_flow == 0
+}
+
+test adversarial_source_equals_sink_zero_flow {
+  let net = flow_network_new(3)
+  let net = flow_add_edge(net, 0, 1, 5)
+  assert dinic_max_flow(net, 0, 0).max_flow == 0
+  assert edmonds_karp(net, 1, 1).max_flow == 0
+  assert push_relabel_max_flow(net, 2, 2).max_flow == 0
+}
+
+test adversarial_infeasible_circulation_rejected {
+  let demands = [-5, 5]
+  let edges : List<DemandEdge> = [
+    DemandEdge { u: 0, v: 1, lower: 1, upper: 3 },
+  ]
+  let res = circulation_with_demands(2, demands, edges)
+  assert !res.feasible
+}
+
+test adversarial_zero_capacity_edges {
+  let net = flow_network_new(3)
+  let net = flow_add_edge(net, 0, 1, 0)
+  let net = flow_add_edge(net, 1, 2, 0)
+  assert dinic_max_flow(net, 0, 2).max_flow == 0
+}

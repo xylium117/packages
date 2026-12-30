@@ -1,0 +1,65 @@
+/// Integration tests for `@veyll/fx-router`.
+
+use src::lib
+
+fn sum_split_inputs(legs: List<SplitExecutionLeg>) : Int {
+  let s = 0
+  for i in 0..legs.len() {
+    let s = s + legs[i].input_src
+  }
+  return s
+}
+
+test split_execution_aggregates_liquidity {
+  let quotes: List<FxVenueQuote> = [
+    FxVenueQuote { venue_id: "V1", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 920000, fee_bps: 10, available_src: 40000, expiry_ms: 5000 },
+    FxVenueQuote { venue_id: "V2", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 925000, fee_bps: 5, available_src: 60000, expiry_ms: 5000 },
+  ]
+  let order = FxOrder {
+    order_id: "ORD-1",
+    src_ccy: "USD",
+    dst_ccy: "EUR",
+    amount_src: 90000,
+    benchmark_rate_ppm: 920000,
+    max_slippage_bps: 30,
+    now_ms: 2000,
+  }
+  let legs = split_order_across_venues(order, quotes)
+  assert legs.len() == 2
+  assert legs[0].venue_id == "V2"
+  assert legs[0].input_src == 60000
+  assert legs[1].venue_id == "V1"
+  assert legs[1].input_src == 30000
+  assert sum_split_inputs(legs) == 90000
+}
+
+test multi_hop_route_beats_direct_quote {
+  let quotes: List<FxVenueQuote> = [
+    FxVenueQuote { venue_id: "DIRECT", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 900000, fee_bps: 10, available_src: 200000, expiry_ms: 9000 },
+    FxVenueQuote { venue_id: "H1", src_ccy: "USD", dst_ccy: "CHF", rate_ppm: 880000, fee_bps: 2, available_src: 200000, expiry_ms: 9000 },
+    FxVenueQuote { venue_id: "H2", src_ccy: "CHF", dst_ccy: "EUR", rate_ppm: 1050000, fee_bps: 2, available_src: 200000, expiry_ms: 9000 },
+  ]
+  let order = FxOrder {
+    order_id: "ORD-2",
+    src_ccy: "USD",
+    dst_ccy: "EUR",
+    amount_src: 100000,
+    benchmark_rate_ppm: 915000,
+    max_slippage_bps: 50,
+    now_ms: 1000,
+  }
+  let route = find_best_multi_hop_route(order, quotes, 2)
+  assert route.valid
+  assert route.hop_count == 2
+  assert route.total_output_dst > 91500
+}
+
+test execute_fx_leg_branch_commits_and_reverts {
+  let q = FxVenueQuote { venue_id: "V1", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 920000, fee_bps: 5, available_src: 50000, expiry_ms: 3000 }
+  let ok_out = eval_fx_leg(q, 10000, 2500, 920000, 20)
+  assert ok_out > 9100
+  let exp_out = eval_fx_leg(q, 10000, 3500, 920000, 20)
+  assert exp_out == 0
+  execute_fx_leg(ok_out)
+  revert_fx_leg()
+}

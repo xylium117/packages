@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/mvcc-kv"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Distributed transactional MVCC key-value store with snapshot isolation, SSI conflict detection, WAL, and compaction."
+license = "MIT OR Apache-2.0"
+keywords = ["mvcc", "ssi", "snapshot-isolation", "wal", "compaction", "kv"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@core/lsm-temporal" = { version = "1.0.0", path = "../lsm-temporal" }
+"@veyll/hlc-clock" = { version = "1.0.0", path = "../hlc-clock" }
+"@veyll/two-phase-commit" = { version = "1.0.0", path = "../two-phase-commit" }
+
+[constraints]
+NonNegativeActiveTxns = "forall t: ActiveTxns(t) >= 0"
+NonNegativeCommittedTxns = "forall t: CommittedTxns(t) >= 0"
+NonNegativeAbortedTxns = "forall t: AbortedTxns(t) >= 0"
+NonNegativeWalSeq = "forall t: WalSeq(t) >= 0"
+NonNegativeGcWatermark = "forall t: GcWatermark(t) >= 0"

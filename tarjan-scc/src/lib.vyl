@@ -1,0 +1,687 @@
+use std::graph
+use std::collections
+
+state SccCount(t) : Int = 0
+state BridgeCount(t) : Int = 0
+state SatClausesChecked(t) : Int = 0
+
+constraint NonNegativeSccCount {
+  forall t: SccCount(t) >= 0
+}
+
+constraint NonNegativeBridgeCount {
+  forall t: BridgeCount(t) >= 0
+}
+
+constraint NonNegativeSatClauses {
+  forall t: SatClausesChecked(t) >= 0
+}
+
+branch clause_activation(delta: Int) {
+  commit ~> SatClausesChecked(t + 1) = SatClausesChecked(t) + delta
+  revert ~> SatClausesChecked(t + 1) = SatClausesChecked(t)
+}
+
+pub struct DiGraph {
+  n: Int,
+  adj: List<List<Int>>,
+}
+
+pub struct UndirectedEdge {
+  to: Int,
+  edge_id: Int,
+}
+
+pub struct UndirectedGraph {
+  n: Int,
+  next_edge_id: Int,
+  adj: List<List<UndirectedEdge>>,
+  edge_u: List<Int>,
+  edge_v: List<Int>,
+}
+
+pub struct SccResult {
+  count: Int,
+  comp_id: List<Int>,
+}
+
+pub struct BridgePair {
+  u: Int,
+  v: Int,
+}
+
+pub struct CutAndBridgeResult {
+  is_articulation: List<Bool>,
+  bridges: List<BridgePair>,
+  bcc_edge_groups: List<List<Int>>,
+}
+
+pub struct TwoSat {
+  num_vars: Int,
+  graph: DiGraph,
+}
+
+pub struct TwoSatResult {
+  satisfiable: Bool,
+  assignment: List<Bool>,
+}
+
+pub struct DominatorResult {
+  idom: List<Int>,
+  reachable: List<Bool>,
+}
+
+fn make_int_list(n: Int, val: Int) : List<Int> {
+  let res : List<Int> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+fn make_bool_list(n: Int, val: Bool) : List<Bool> {
+  let res : List<Bool> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+fn neg_lit(x: Int) : Int {
+  if x % 2 == 0 {
+    return x + 1
+  }
+  return x - 1
+}
+
+pub fn digraph_new(n: Int) : DiGraph {
+  let adj : List<List<Int>> = []
+  for _i in 0..n {
+    let row : List<Int> = []
+    let adj = list_push(adj, row)
+  }
+  return DiGraph { n: n, adj: adj }
+}
+
+pub fn digraph_add_edge(g: DiGraph, u: Int, v: Int) : DiGraph {
+  if u < 0 || u >= g.n || v < 0 || v >= g.n {
+    return g
+  }
+  let next_adj = list_set(g.adj, u, list_push(g.adj[u], v))
+  return DiGraph { n: g.n, adj: next_adj }
+}
+
+pub fn ugraph_new(n: Int) : UndirectedGraph {
+  let adj : List<List<UndirectedEdge>> = []
+  for _i in 0..n {
+    let row : List<UndirectedEdge> = []
+    let adj = list_push(adj, row)
+  }
+  return UndirectedGraph { n: n, next_edge_id: 0, adj: adj, edge_u: [], edge_v: [] }
+}
+
+pub fn ugraph_add_edge(g: UndirectedGraph, u: Int, v: Int) : UndirectedGraph {
+  if u < 0 || u >= g.n || v < 0 || v >= g.n {
+    return g
+  }
+  let eid = g.next_edge_id
+  let next_adj = list_set(g.adj, u, list_push(g.adj[u], UndirectedEdge { to: v, edge_id: eid }))
+  if u != v {
+    let next_adj = list_set(next_adj, v, list_push(next_adj[v], UndirectedEdge { to: u, edge_id: eid }))
+  }
+  return UndirectedGraph {
+    n: g.n,
+    next_edge_id: eid + 1,
+    adj: next_adj,
+    edge_u: list_push(g.edge_u, u),
+    edge_v: list_push(g.edge_v, v),
+  }
+}
+
+struct TarjanState {
+  timer: Int,
+  comp_counter: Int,
+  disc: List<Int>,
+  low: List<Int>,
+  on_stack: List<Bool>,
+  stack: List<Int>,
+  comp_id: List<Int>,
+}
+
+fn tarjan_dfs(g: DiGraph, u: Int, st_in: TarjanState) : TarjanState {
+  let disc = list_set(st_in.disc, u, st_in.timer)
+  let low = list_set(st_in.low, u, st_in.timer)
+  let on_stack = list_set(st_in.on_stack, u, true)
+  let stack = list_push(st_in.stack, u)
+  let st = TarjanState {
+    timer: st_in.timer + 1,
+    comp_counter: st_in.comp_counter,
+    disc: disc,
+    low: low,
+    on_stack: on_stack,
+    stack: stack,
+    comp_id: st_in.comp_id,
+  }
+
+  let neighbors = g.adj[u]
+  for i in 0..neighbors.len() {
+    let v = neighbors[i]
+    if st.disc[v] == -1 {
+      let st = tarjan_dfs(g, v, st)
+      if st.low[v] < st.low[u] {
+        let st = TarjanState {
+          timer: st.timer,
+          comp_counter: st.comp_counter,
+          disc: st.disc,
+          low: list_set(st.low, u, st.low[v]),
+          on_stack: st.on_stack,
+          stack: st.stack,
+          comp_id: st.comp_id,
+        }
+      }
+    } else {
+      if st.on_stack[v] {
+        if st.disc[v] < st.low[u] {
+          let st = TarjanState {
+            timer: st.timer,
+            comp_counter: st.comp_counter,
+            disc: st.disc,
+            low: list_set(st.low, u, st.disc[v]),
+            on_stack: st.on_stack,
+            stack: st.stack,
+            comp_id: st.comp_id,
+          }
+        }
+      }
+    }
+  }
+
+  if st.low[u] == st.disc[u] {
+    let cid = st.comp_counter
+    let done = false
+    let stack = st.stack
+    let on_stack = st.on_stack
+    let comp_id = st.comp_id
+    while !done && stack.len() > 0 {
+      let last_idx = stack.len() - 1
+      let w = stack[last_idx]
+      let stack = list_slice(stack, 0, last_idx)
+      let on_stack = list_set(on_stack, w, false)
+      let comp_id = list_set(comp_id, w, cid)
+      if w == u {
+        let done = true
+      }
+    }
+    return TarjanState {
+      timer: st.timer,
+      comp_counter: cid + 1,
+      disc: st.disc,
+      low: st.low,
+      on_stack: on_stack,
+      stack: stack,
+      comp_id: comp_id,
+    }
+  }
+  return st
+}
+
+pub fn tarjan_scc(g: DiGraph) : SccResult {
+  let st = TarjanState {
+    timer: 0,
+    comp_counter: 0,
+    disc: make_int_list(g.n, -1),
+    low: make_int_list(g.n, -1),
+    on_stack: make_bool_list(g.n, false),
+    stack: [],
+    comp_id: make_int_list(g.n, -1),
+  }
+  for i in 0..g.n {
+    if st.disc[i] == -1 {
+      let st = tarjan_dfs(g, i, st)
+    }
+  }
+  return SccResult { count: st.comp_counter, comp_id: st.comp_id }
+}
+
+fn kosaraju_dfs1(g: DiGraph, u: Int, vis_in: List<Bool>, order_in: List<Int>) : (List<Bool>, List<Int>) {
+  let vis = list_set(vis_in, u, true)
+  let order = order_in
+  let neighbors = g.adj[u]
+  for i in 0..neighbors.len() {
+    let v = neighbors[i]
+    if !vis[v] {
+      let res = kosaraju_dfs1(g, v, vis, order)
+      let vis = res[0]
+      let order = res[1]
+    }
+  }
+  return (vis, list_push(order, u))
+}
+
+fn kosaraju_dfs2(rev_g: DiGraph, u: Int, cid: Int, comp_in: List<Int>) : List<Int> {
+  let comp_id = list_set(comp_in, u, cid)
+  let neighbors = rev_g.adj[u]
+  for i in 0..neighbors.len() {
+    let v = neighbors[i]
+    if comp_id[v] == -1 {
+      let comp_id = kosaraju_dfs2(rev_g, v, cid, comp_id)
+    }
+  }
+  return comp_id
+}
+
+pub fn kosaraju_scc(g: DiGraph) : SccResult {
+  let vis = make_bool_list(g.n, false)
+  let order : List<Int> = []
+  for i in 0..g.n {
+    if !vis[i] {
+      let res = kosaraju_dfs1(g, i, vis, order)
+      let vis = res[0]
+      let order = res[1]
+    }
+  }
+
+  let rev_g = digraph_new(g.n)
+  for u in 0..g.n {
+    let neighbors = g.adj[u]
+    for i in 0..neighbors.len() {
+      let rev_g = digraph_add_edge(rev_g, neighbors[i], u)
+    }
+  }
+
+  let comp_id = make_int_list(g.n, -1)
+  let cid = 0
+  let idx = order.len() - 1
+  while idx >= 0 {
+    let u = order[idx]
+    if comp_id[u] == -1 {
+      let comp_id = kosaraju_dfs2(rev_g, u, cid, comp_id)
+      let cid = cid + 1
+    }
+    let idx = idx - 1
+  }
+  return SccResult { count: cid, comp_id: comp_id }
+}
+
+pub fn build_condensation_dag(g: DiGraph, scc: SccResult) : DiGraph {
+  let dag = digraph_new(scc.count)
+  for u in 0..g.n {
+    let cu = scc.comp_id[u]
+    let neighbors = g.adj[u]
+    for i in 0..neighbors.len() {
+      let cv = scc.comp_id[neighbors[i]]
+      if cu != cv {
+        let found_dup = false
+        let existing = dag.adj[cu]
+        for j in 0..existing.len() {
+          if existing[j] == cv {
+            let found_dup = true
+          }
+        }
+        if !found_dup {
+          let dag = digraph_add_edge(dag, cu, cv)
+        }
+      }
+    }
+  }
+  return dag
+}
+
+struct BccState {
+  timer: Int,
+  disc: List<Int>,
+  low: List<Int>,
+  is_art: List<Bool>,
+  bridges: List<BridgePair>,
+  edge_stack: List<Int>,
+  bcc_groups: List<List<Int>>,
+}
+
+fn bcc_dfs(g: UndirectedGraph, u: Int, parent_eid: Int, st_in: BccState) : BccState {
+  let st = BccState {
+    timer: st_in.timer + 1,
+    disc: list_set(st_in.disc, u, st_in.timer),
+    low: list_set(st_in.low, u, st_in.timer),
+    is_art: st_in.is_art,
+    bridges: st_in.bridges,
+    edge_stack: st_in.edge_stack,
+    bcc_groups: st_in.bcc_groups,
+  }
+  let children = 0
+  let edges = g.adj[u]
+
+  for i in 0..edges.len() {
+    let e = edges[i]
+    if e.edge_id != parent_eid {
+      let v = e.to
+      if st.disc[v] == -1 {
+        let children = children + 1
+        let st = BccState {
+          timer: st.timer,
+          disc: st.disc,
+          low: st.low,
+          is_art: st.is_art,
+          bridges: st.bridges,
+          edge_stack: list_push(st.edge_stack, e.edge_id),
+          bcc_groups: st.bcc_groups,
+        }
+        let st = bcc_dfs(g, v, e.edge_id, st)
+        if st.low[v] < st.low[u] {
+          let st = BccState {
+            timer: st.timer,
+            disc: st.disc,
+            low: list_set(st.low, u, st.low[v]),
+            is_art: st.is_art,
+            bridges: st.bridges,
+            edge_stack: st.edge_stack,
+            bcc_groups: st.bcc_groups,
+          }
+        }
+        if st.low[v] > st.disc[u] {
+          let st = BccState {
+            timer: st.timer,
+            disc: st.disc,
+            low: st.low,
+            is_art: st.is_art,
+            bridges: list_push(st.bridges, BridgePair { u: u, v: v }),
+            edge_stack: st.edge_stack,
+            bcc_groups: st.bcc_groups,
+          }
+        }
+        if parent_eid != -1 && st.low[v] >= st.disc[u] {
+          let st = BccState {
+            timer: st.timer,
+            disc: st.disc,
+            low: st.low,
+            is_art: list_set(st.is_art, u, true),
+            bridges: st.bridges,
+            edge_stack: st.edge_stack,
+            bcc_groups: st.bcc_groups,
+          }
+        }
+        if st.low[v] >= st.disc[u] {
+          let comp : List<Int> = []
+          let es = st.edge_stack
+          let popped_done = false
+          while !popped_done && es.len() > 0 {
+            let top_idx = es.len() - 1
+            let top_e = es[top_idx]
+            let es = list_slice(es, 0, top_idx)
+            let comp = list_push(comp, top_e)
+            if top_e == e.edge_id {
+              let popped_done = true
+            }
+          }
+          let st = BccState {
+            timer: st.timer,
+            disc: st.disc,
+            low: st.low,
+            is_art: st.is_art,
+            bridges: st.bridges,
+            edge_stack: es,
+            bcc_groups: list_push(st.bcc_groups, comp),
+          }
+        }
+      } else {
+        if st.disc[v] < st.disc[u] {
+          let next_es = list_push(st.edge_stack, e.edge_id)
+          let next_low = if st.disc[v] < st.low[u] { list_set(st.low, u, st.disc[v]) } else { st.low }
+          let st = BccState {
+            timer: st.timer,
+            disc: st.disc,
+            low: next_low,
+            is_art: st.is_art,
+            bridges: st.bridges,
+            edge_stack: next_es,
+            bcc_groups: st.bcc_groups,
+          }
+        }
+      }
+    }
+  }
+  if parent_eid == -1 && children > 1 {
+    return BccState {
+      timer: st.timer,
+      disc: st.disc,
+      low: st.low,
+      is_art: list_set(st.is_art, u, true),
+      bridges: st.bridges,
+      edge_stack: st.edge_stack,
+      bcc_groups: st.bcc_groups,
+    }
+  }
+  return st
+}
+
+pub fn find_cut_vertices_and_bridges(g: UndirectedGraph) : CutAndBridgeResult {
+  let st = BccState {
+    timer: 0,
+    disc: make_int_list(g.n, -1),
+    low: make_int_list(g.n, -1),
+    is_art: make_bool_list(g.n, false),
+    bridges: [],
+    edge_stack: [],
+    bcc_groups: [],
+  }
+  for i in 0..g.n {
+    if st.disc[i] == -1 {
+      let st = bcc_dfs(g, i, -1, st)
+      if st.edge_stack.len() > 0 {
+        let rem : List<Int> = []
+        let es = st.edge_stack
+        while es.len() > 0 {
+          let top_idx = es.len() - 1
+          let rem = list_push(rem, es[top_idx])
+          let es = list_slice(es, 0, top_idx)
+        }
+        let st = BccState {
+          timer: st.timer,
+          disc: st.disc,
+          low: st.low,
+          is_art: st.is_art,
+          bridges: st.bridges,
+          edge_stack: es,
+          bcc_groups: list_push(st.bcc_groups, rem),
+        }
+      }
+    }
+  }
+  return CutAndBridgeResult {
+    is_articulation: st.is_art,
+    bridges: st.bridges,
+    bcc_edge_groups: st.bcc_groups,
+  }
+}
+
+pub fn two_sat_new(num_vars: Int) : TwoSat {
+  return TwoSat { num_vars: num_vars, graph: digraph_new(2 * num_vars) }
+}
+
+pub fn two_sat_lit(var_idx: Int, is_true: Bool) : Int {
+  if is_true {
+    return 2 * var_idx + 1
+  }
+  return 2 * var_idx
+}
+
+pub fn two_sat_add_clause(sat: TwoSat, a_var: Int, a_val: Bool, b_var: Int, b_val: Bool) : TwoSat {
+  if a_var < 0 || a_var >= sat.num_vars || b_var < 0 || b_var >= sat.num_vars {
+    return sat
+  }
+  let a = two_sat_lit(a_var, a_val)
+  let b = two_sat_lit(b_var, b_val)
+  let g1 = digraph_add_edge(sat.graph, neg_lit(a), b)
+  let g2 = digraph_add_edge(g1, neg_lit(b), a)
+  return TwoSat { num_vars: sat.num_vars, graph: g2 }
+}
+
+pub fn two_sat_solve(sat: TwoSat) : TwoSatResult {
+  let scc = tarjan_scc(sat.graph)
+  let assignment : List<Bool> = []
+  for v in 0..sat.num_vars {
+    let f_id = scc.comp_id[2 * v]
+    let t_id = scc.comp_id[2 * v + 1]
+    if f_id == t_id {
+      return TwoSatResult { satisfiable: false, assignment: [] }
+    }
+    let assignment = list_push(assignment, t_id < f_id)
+  }
+  return TwoSatResult { satisfiable: true, assignment: assignment }
+}
+
+struct LtDfsState {
+  timer: Int,
+  dfn: List<Int>,
+  rev_dfn: List<Int>,
+  parent_dfs: List<Int>,
+}
+
+fn lt_dfs(g: DiGraph, u: Int, st_in: LtDfsState) : LtDfsState {
+  let id = st_in.timer
+  let st = LtDfsState {
+    timer: id + 1,
+    dfn: list_set(st_in.dfn, u, id),
+    rev_dfn: list_set(st_in.rev_dfn, id, u),
+    parent_dfs: st_in.parent_dfs,
+  }
+  let neighbors = g.adj[u]
+  for i in 0..neighbors.len() {
+    let v = neighbors[i]
+    if st.dfn[v] == -1 {
+      let st = LtDfsState {
+        timer: st.timer,
+        dfn: st.dfn,
+        rev_dfn: st.rev_dfn,
+        parent_dfs: list_set(st.parent_dfs, v, u),
+      }
+      let st = lt_dfs(g, v, st)
+    }
+  }
+  return st
+}
+
+fn lt_find(
+v: Int,
+ancestor_in: List<Int>,
+best_in: List<Int>,
+sdom: List<Int>,
+dfn: List<Int>
+) : (Int, List<Int>, List<Int>) {
+  if ancestor_in[v] == -1 {
+    return (best_in[v], ancestor_in, best_in)
+  }
+  let path : List<Int> = []
+  let cur = v
+  while ancestor_in[cur] != -1 {
+    let path = list_push(path, cur)
+    let cur = ancestor_in[cur]
+  }
+  let root = cur
+  let ancestor = ancestor_in
+  let best_v = best_in
+  let i = path.len() - 1
+  while i >= 0 {
+    let x = path[i]
+    let p = ancestor[x]
+    if p != root {
+      if dfn[sdom[best_v[p]]] < dfn[sdom[best_v[x]]] {
+        let best_v = list_set(best_v, x, best_v[p])
+      }
+      let ancestor = list_set(ancestor, x, root)
+    }
+    let i = i - 1
+  }
+  return (best_v[v], ancestor, best_v)
+}
+
+pub fn lengauer_tarjan_dominators(g: DiGraph, root: Int) : DominatorResult {
+  let idom = make_int_list(g.n, -1)
+  let reachable = make_bool_list(g.n, false)
+  if root < 0 || root >= g.n {
+    return DominatorResult { idom: idom, reachable: reachable }
+  }
+
+  let sdom : List<Int> = []
+  let best_v : List<Int> = []
+  let preds : List<List<Int>> = []
+  let bucket : List<List<Int>> = []
+  for i in 0..g.n {
+    let sdom = list_push(sdom, i)
+    let best_v = list_push(best_v, i)
+    let pr : List<Int> = []
+    let bk : List<Int> = []
+    let preds = list_push(preds, pr)
+    let bucket = list_push(bucket, bk)
+  }
+  for u in 0..g.n {
+    let neighbors = g.adj[u]
+    for i in 0..neighbors.len() {
+      let v = neighbors[i]
+      let preds = list_set(preds, v, list_push(preds[v], u))
+    }
+  }
+
+  let dfs_st = lt_dfs(g, root, LtDfsState {
+    timer: 0,
+    dfn: make_int_list(g.n, -1),
+    rev_dfn: make_int_list(g.n, -1),
+    parent_dfs: make_int_list(g.n, -1),
+  })
+  let m = dfs_st.timer
+  let dfn = dfs_st.dfn
+  let rev_dfn = dfs_st.rev_dfn
+  let parent_dfs = dfs_st.parent_dfs
+
+  for i in 0..m {
+    let reachable = list_set(reachable, rev_dfn[i], true)
+  }
+  let idom = list_set(idom, root, root)
+  let ancestor = make_int_list(g.n, -1)
+
+  let idx = m - 1
+  while idx >= 1 {
+    let w = rev_dfn[idx]
+    let wp = preds[w]
+    for i in 0..wp.len() {
+      let v = wp[i]
+      if dfn[v] != -1 {
+        let fres = lt_find(v, ancestor, best_v, sdom, dfn)
+        let u = fres[0]
+        let ancestor = fres[1]
+        let best_v = fres[2]
+        if dfn[sdom[u]] < dfn[sdom[w]] {
+          let sdom = list_set(sdom, w, sdom[u])
+        }
+      }
+    }
+    let bucket = list_set(bucket, sdom[w], list_push(bucket[sdom[w]], w))
+    let pw = parent_dfs[w]
+    let ancestor = list_set(ancestor, w, pw)
+
+    let bk = bucket[pw]
+    for i in 0..bk.len() {
+      let v = bk[i]
+      let fres = lt_find(v, ancestor, best_v, sdom, dfn)
+      let u = fres[0]
+      let ancestor = fres[1]
+      let best_v = fres[2]
+      if sdom[u] == sdom[v] {
+        let idom = list_set(idom, v, pw)
+      } else {
+        let idom = list_set(idom, v, u)
+      }
+    }
+    let empty_bk : List<Int> = []
+    let bucket = list_set(bucket, pw, empty_bk)
+    let idx = idx - 1
+  }
+
+  for i in 1..m {
+    let w = rev_dfn[i]
+    if idom[w] != sdom[w] {
+      let idom = list_set(idom, w, idom[idom[w]])
+    }
+  }
+
+  return DominatorResult { idom: idom, reachable: reachable }
+}

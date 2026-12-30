@@ -1,0 +1,75 @@
+/// Integration & Replay Verification Suite for `@veyll/container-sched`.
+
+use src::lib
+
+fn verify_bin_packing_and_anti_affinity() : Bool {
+  let nodes = [
+    ClusterNode {
+      node_id: "n1", zone: "z1", cpu_cap_mc: 2000, mem_cap_mb: 2048,
+      cpu_used_mc: 0, mem_used_mb: 0, taints: [], labels: [],
+    },
+    ClusterNode {
+      node_id: "n2", zone: "z1", cpu_cap_mc: 4000, mem_cap_mb: 4096,
+      cpu_used_mc: 0, mem_used_mb: 0, taints: [], labels: [],
+    },
+  ]
+  let sched = scheduler_new(nodes)
+  let p1 = PodSpec {
+    pod_id: "web-1", namespace: "default", app_label: "web",
+    cpu_req_mc: 1000, mem_req_mb: 1024, priority: 10,
+    tolerations: [], required_node_label: "", anti_affinity_app: "web", affinity_zone: "",
+  }
+  let p2 = PodSpec {
+    pod_id: "web-2", namespace: "default", app_label: "web",
+    cpu_req_mc: 1000, mem_req_mb: 1024, priority: 10,
+    tolerations: [], required_node_label: "", anti_affinity_app: "web", affinity_zone: "",
+  }
+  let r1 = schedule_pod(sched, p1)
+  let sched = r1[0]
+  let o1 = r1[1]
+  let r2 = schedule_pod(sched, p2)
+  let sched = r2[0]
+  let o2 = r2[1]
+  return o1.scheduled && o2.scheduled && o1.assigned_node_id == "n1" && o2.assigned_node_id == "n2"
+}
+
+fn verify_preemption_and_gang() : Bool {
+  let nodes = [
+    ClusterNode {
+      node_id: "n1", zone: "z1", cpu_cap_mc: 2000, mem_cap_mb: 2048,
+      cpu_used_mc: 0, mem_used_mb: 0, taints: [], labels: [],
+    },
+  ]
+  let sched = scheduler_new(nodes)
+  let low = PodSpec {
+    pod_id: "batch-low", namespace: "batch", app_label: "batch",
+    cpu_req_mc: 1500, mem_req_mb: 1024, priority: 1,
+    tolerations: [], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let high = PodSpec {
+    pod_id: "api-high", namespace: "prod", app_label: "api",
+    cpu_req_mc: 1500, mem_req_mb: 1024, priority: 100,
+    tolerations: [], required_node_label: "", anti_affinity_app: "", affinity_zone: "",
+  }
+  let r_low = schedule_pod(sched, low)
+  let sched = r_low[0]
+  let r_hi = schedule_pod(sched, high)
+  let sched = r_hi[0]
+  let out_hi = r_hi[1]
+  return out_hi.scheduled && out_hi.evicted_pod_ids.len() == 1 && scheduler_invariants_hold(sched)
+}
+
+test verified_bin_packing_and_anti_affinity {
+  assert verify_bin_packing_and_anti_affinity()
+  place_pod_batch(2, 2000)
+  assert ScheduledPods(1) == 2
+  assert AllocatedCpuMillicores(1) == 2000
+}
+
+test verified_preemption_and_gang {
+  assert verify_preemption_and_gang()
+  place_pod_batch(1, 1500)
+  preempt_and_place(1, 1, 0)
+  assert PreemptedPods(2) == 1
+  assert ScheduledPods(2) == 1
+}

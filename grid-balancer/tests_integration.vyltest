@@ -1,0 +1,44 @@
+/// Integration & Contingency Verification Suite (● VERIFIED) for `@veyll/grid-balancer`.
+
+use src::lib
+
+fn check_n1_contingency_and_storage() : Bool {
+  let buses = [
+    GridBus { id: 0, kind: BusKind::Slack, gen_mw: 100.0, load_mw: 0.0, v_mag_pu: 1.0, theta_rad: 0.0 },
+    GridBus { id: 1, kind: BusKind::PQLoad, gen_mw: 0.0, load_mw: 50.0, v_mag_pu: 1.0, theta_rad: 0.0 },
+    GridBus { id: 2, kind: BusKind::PQLoad, gen_mw: 0.0, load_mw: 50.0, v_mag_pu: 1.0, theta_rad: 0.0 },
+  ]
+  let lines = [
+    TransmissionLine { from_bus: 0, to_bus: 1, reactance_pu: 0.1, thermal_limit_mw: 120.0, in_service: true },
+    TransmissionLine { from_bus: 0, to_bus: 2, reactance_pu: 0.1, thermal_limit_mw: 120.0, in_service: true },
+    TransmissionLine { from_bus: 1, to_bus: 2, reactance_pu: 0.1, thermal_limit_mw: 120.0, in_service: true },
+  ]
+  let n1_opt = run_n1_contingency_audit(buses, lines, 100.0)
+  let n1_ok = match n1_opt {
+    Option::Some(cnts) => cnts.len() == 3 && cnts[0] == 0 && cnts[1] == 0 && cnts[2] == 0,
+    Option::None => false,
+  }
+  let bess = BatteryStorage {
+    bus_id: 1,
+    soc_mwh: 50.0,
+    capacity_mwh: 100.0,
+    min_soc_mwh: 10.0,
+    max_charge_mw: 25.0,
+    max_discharge_mw: 25.0,
+    efficiency: 0.9,
+  }
+  let bess_opt = dispatch_storage_agc(bess, -18.0, 1.0)
+  let bess_ok = match bess_opt {
+    Option::Some(nb) => nb.soc_mwh == 30.0,
+    Option::None => false,
+  }
+  return n1_ok && bess_ok
+}
+
+test verified_n1_contingency_and_bess_agc {
+  assert check_n1_contingency_and_storage()
+  record_grid_dispatch(1, 0, 0, 5)
+  assert DispatchTicks(1) == 1
+  assert ThermalOverloads(1) == 0
+  assert FrequencyDevMHz(1) <= MaxFreqDevMHz(1)
+}

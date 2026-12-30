@@ -1,0 +1,41 @@
+/// Demo for `@veyll/auction-engine`: English anti-sniping, Vickrey, Dutch, and combinatorial auctions.
+
+use src::lib
+
+test demo_auction_engine {
+  let eng_cfg = AuctionConfig {
+    auction_id: "AUC-ENG-1",
+    format: AuctionFormat::English,
+    reserve_cents: 10000,
+    min_increment_cents: 500,
+    base_deadline_ms: 60000,
+    sniping_window_ms: 5000,
+    extension_ms: 10000,
+    collusion_spread_bps: 10,
+  }
+  let bids: List<Bid> = [
+  Bid { bidder_id: "Alice", amount_cents: 10500, timestamp_ms: 40000 },
+  Bid { bidder_id: "Bob", amount_cents: 12000, timestamp_ms: 58000 },
+  Bid { bidder_id: "Alice", amount_cents: 13000, timestamp_ms: 63000 },
+  ]
+  let eng_out = clear_english_auction(eng_cfg, bids)
+  assert eng_out.winner_id == "Alice"
+  assert eng_out.clearing_price_cents == 13000
+  assert eng_out.final_deadline_ms == 70000
+
+  let vick_cfg = AuctionConfig {
+    auction_id: "AUC-VICK-1",
+    format: AuctionFormat::Vickrey,
+    reserve_cents: 10000,
+    min_increment_cents: 100,
+    base_deadline_ms: 60000,
+    sniping_window_ms: 0,
+    extension_ms: 0,
+    collusion_spread_bps: 10,
+  }
+  let vick_out = clear_sealed_auction(vick_cfg, bids)
+  assert vick_out.clearing_price_cents == 10500
+
+  let dutch = step_dutch_clock(50000, 2500, 8, 20000)
+  assert dutch.current_price_cents == 30000
+}

@@ -1,0 +1,533 @@
+/// `@veyll/topic-router` — Wildcard Trie Router with Priority Rules, Retained Messages & QoS Strands.
+
+use std::string
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state NodeCount(t) : Int = 1
+state SubscriptionCount(t) : Int = 0
+state RetainedCount(t) : Int = 0
+state NextMsgId(t) : Int = 1
+
+constraint ValidRootNode {
+  forall t: NodeCount(t) >= 1
+}
+
+constraint NonNegativeSubscriptions {
+  forall t: SubscriptionCount(t) >= 0
+}
+
+constraint NonNegativeRetained {
+  forall t: RetainedCount(t) >= 0
+}
+
+constraint MonotonicMsgId {
+  forall t: NextMsgId(t) >= 1
+}
+
+branch add_subscription(new_nodes: Int) {
+  commit ~> NodeCount(t + 1) = NodeCount(t) + new_nodes
+  commit ~> SubscriptionCount(t + 1) = SubscriptionCount(t) + 1
+  revert ~> NodeCount(t + 1) = NodeCount(t)
+  revert ~> SubscriptionCount(t + 1) = SubscriptionCount(t)
+}
+
+branch store_retained() {
+  commit ~> RetainedCount(t + 1) = RetainedCount(t) + 1
+  revert ~> RetainedCount(t + 1) = RetainedCount(t)
+}
+
+branch allocate_msg_id() {
+  commit ~> NextMsgId(t + 1) = NextMsgId(t) + 1
+  revert ~> NextMsgId(t + 1) = NextMsgId(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum QoS {
+  AtMostOnce,
+  AtLeastOnce,
+  ExactlyOnce,
+}
+
+pub enum QoSPhase {
+  Idle,
+  PublishSent,
+  PubAckPending,
+  PubRecPending,
+  PubRelPending,
+  PubCompDone,
+}
+
+pub struct Subscription {
+  sub_id: String,
+  pattern: List<String>,
+  qos: QoS,
+  priority: Int,
+}
+
+pub struct TrieNode {
+  id: Int,
+  segment: String,
+  children: List<Int>,
+  subscriptions: List<Subscription>,
+}
+
+pub struct RetainedMessage {
+  topic: List<String>,
+  payload: String,
+  qos: QoS,
+  timestamp_ms: Int,
+}
+
+pub struct DeliveryMatch {
+  sub_id: String,
+  pattern: List<String>,
+  effective_qos: Int,
+  priority: Int,
+}
+
+pub struct QoSDeliveryStrand {
+  msg_id: Int,
+  sub_id: String,
+  topic: List<String>,
+  qos_level: Int,
+  phase: QoSPhase,
+  retries: Int,
+}
+
+pub struct TopicRouter {
+  nodes: List<TrieNode>,
+  retained: List<RetainedMessage>,
+  inflight: List<QoSDeliveryStrand>,
+  next_msg_id: Int,
+}
+
+// ── QoS & Pattern Validation ───────────────────────────────────────────────
+
+pub fn qos_to_int(q: QoS) : Int {
+  return match q {
+    QoS::AtMostOnce => 0,
+    QoS::AtLeastOnce => 1,
+    QoS::ExactlyOnce => 2,
+  }
+}
+
+pub fn min_qos_int(a: QoS, b: QoS) : Int {
+  let ia = qos_to_int(a)
+  let ib = qos_to_int(b)
+  if ia < ib {
+    return ia
+  }
+  return ib
+}
+
+pub fn new_router() : TopicRouter {
+  let root = TrieNode {
+    id: 0,
+    segment: "",
+    children: [],
+    subscriptions: [],
+  }
+  return TopicRouter {
+    nodes: [root],
+    retained: [],
+    inflight: [],
+    next_msg_id: 1,
+  }
+}
+
+pub fn validate_pattern(segs: List<String>) : Bool {
+  let n = segs.len()
+  if n == 0 {
+    return false
+  }
+  for i in 0..n {
+    let seg = segs[i]
+    if seg.len() == 0 {
+      return false
+    }
+    if seg == "#" && i != n - 1 {
+      return false
+    }
+  }
+  return true
+}
+
+fn find_child(node: TrieNode, nodes: List<TrieNode>, seg: String) : Int {
+  let n = node.children.len()
+  for i in 0..n {
+    let child_id = node.children[i]
+    if nodes[child_id].segment == seg {
+      return child_id
+    }
+  }
+  return -1
+}
+
+// ── Trie Subscription Management ───────────────────────────────────────────
+
+pub fn subscribe(router: TopicRouter, sub_id: String, pattern: List<String>, qos: QoS, priority: Int) : TopicRouter {
+  if !validate_pattern(pattern) {
+    return router
+  }
+  let n_segs = pattern.len()
+  let nodes = router.nodes
+  let cur_id = 0
+  for i in 0..n_segs {
+    let seg = pattern[i]
+    let existing = find_child(nodes[cur_id], nodes, seg)
+    if existing >= 0 {
+      let cur_id = existing
+    } else {
+      let new_id = nodes.len()
+      let new_node = TrieNode {
+        id: new_id,
+        segment: seg,
+        children: [],
+        subscriptions: [],
+      }
+      let nodes = list_push(nodes, new_node)
+      let parent = nodes[cur_id]
+      let next_children = list_push(parent.children, new_id)
+      let updated_parent = TrieNode {
+        id: parent.id,
+        segment: parent.segment,
+        children: next_children,
+        subscriptions: parent.subscriptions,
+      }
+      let nodes = list_set(nodes, cur_id, updated_parent)
+      let cur_id = new_id
+    }
+  }
+
+  let target = nodes[cur_id]
+  let subs = target.subscriptions
+  let replaced = false
+  let n_subs = subs.len()
+  let new_sub = Subscription {
+    sub_id: sub_id,
+    pattern: pattern,
+    qos: qos,
+    priority: priority,
+  }
+  for s in 0..n_subs {
+    if !replaced && subs[s].sub_id == sub_id {
+      let subs = list_set(subs, s, new_sub)
+      let replaced = true
+    }
+  }
+  if !replaced {
+    let subs = list_push(subs, new_sub)
+  }
+
+  let updated_target = TrieNode {
+    id: target.id,
+    segment: target.segment,
+    children: target.children,
+    subscriptions: subs,
+  }
+  let nodes = list_set(nodes, cur_id, updated_target)
+
+  return TopicRouter {
+    nodes: nodes,
+    retained: router.retained,
+    inflight: router.inflight,
+    next_msg_id: router.next_msg_id,
+  }
+}
+
+pub fn unsubscribe(router: TopicRouter, sub_id: String, pattern: List<String>) : TopicRouter {
+  let n_segs = pattern.len()
+  let nodes = router.nodes
+  let cur_id = 0
+  for i in 0..n_segs {
+    let next_id = find_child(nodes[cur_id], nodes, pattern[i])
+    if next_id < 0 {
+      return router
+    }
+    let cur_id = next_id
+  }
+
+  let target = nodes[cur_id]
+  let kept : List<Subscription> = []
+  let n_subs = target.subscriptions.len()
+  for s in 0..n_subs {
+    let sub = target.subscriptions[s]
+    if sub.sub_id != sub_id {
+      let kept = list_push(kept, sub)
+    }
+  }
+  let updated_target = TrieNode {
+    id: target.id,
+    segment: target.segment,
+    children: target.children,
+    subscriptions: kept,
+  }
+  let nodes = list_set(nodes, cur_id, updated_target)
+
+  return TopicRouter {
+    nodes: nodes,
+    retained: router.retained,
+    inflight: router.inflight,
+    next_msg_id: router.next_msg_id,
+  }
+}
+
+// ── Wildcard Matching & Priority Deduplication ─────────────────────────────
+
+fn collect_matches_iterative(nodes: List<TrieNode>, topic_segs: List<String>, pub_qos: QoS) : List<DeliveryMatch> {
+  let n_segs = topic_segs.len()
+  let stack_node : List<Int> = [0]
+  let stack_depth : List<Int> = [0]
+  let raw : List<DeliveryMatch> = []
+
+  while stack_node.len() > 0 {
+    let top_idx = stack_node.len() - 1
+    let node_id = stack_node[top_idx]
+    let depth = stack_depth[top_idx]
+    let stack_node = list_slice(stack_node, 0, top_idx)
+    let stack_depth = list_slice(stack_depth, 0, top_idx)
+
+    let node = nodes[node_id]
+
+    let hash_child = find_child(node, nodes, "#")
+    if hash_child >= 0 {
+      let hnode = nodes[hash_child]
+      let hs_len = hnode.subscriptions.len()
+      for k in 0..hs_len {
+        let sub = hnode.subscriptions[k]
+        let raw = list_push(raw, DeliveryMatch {
+          sub_id: sub.sub_id,
+          pattern: sub.pattern,
+          effective_qos: min_qos_int(pub_qos, sub.qos),
+          priority: sub.priority,
+        })
+      }
+    }
+
+    if depth == n_segs {
+      let ns_len = node.subscriptions.len()
+      for k in 0..ns_len {
+        let sub = node.subscriptions[k]
+        let raw = list_push(raw, DeliveryMatch {
+          sub_id: sub.sub_id,
+          pattern: sub.pattern,
+          effective_qos: min_qos_int(pub_qos, sub.qos),
+          priority: sub.priority,
+        })
+      }
+    } else {
+      let seg = topic_segs[depth]
+      let exact_child = find_child(node, nodes, seg)
+      if exact_child >= 0 {
+        let stack_node = list_push(stack_node, exact_child)
+        let stack_depth = list_push(stack_depth, depth + 1)
+      }
+      let plus_child = find_child(node, nodes, "+")
+      if plus_child >= 0 {
+        let stack_node = list_push(stack_node, plus_child)
+        let stack_depth = list_push(stack_depth, depth + 1)
+      }
+      let star_child = find_child(node, nodes, "*")
+      if star_child >= 0 {
+        let stack_node = list_push(stack_node, star_child)
+        let stack_depth = list_push(stack_depth, depth + 1)
+      }
+    }
+  }
+  return raw
+}
+
+fn deduplicate_and_sort_matches(raw: List<DeliveryMatch>) : List<DeliveryMatch> {
+  let best : List<DeliveryMatch> = []
+  let n = raw.len()
+  for i in 0..n {
+    let m = raw[i]
+    let found_idx = -1
+    let b_len = best.len()
+    for j in 0..b_len {
+      if found_idx < 0 && best[j].sub_id == m.sub_id {
+        let found_idx = j
+      }
+    }
+    if found_idx < 0 {
+      let best = list_push(best, m)
+    } else {
+      let prev = best[found_idx]
+      if m.priority > prev.priority {
+        let best = list_set(best, found_idx, m)
+      } else {
+        if m.priority == prev.priority && m.effective_qos > prev.effective_qos {
+          let best = list_set(best, found_idx, m)
+        }
+      }
+    }
+  }
+
+  let count = best.len()
+  for a in 0..count {
+    let b = a + 1
+    while b < count {
+      if best[b].priority > best[a].priority {
+        let tmp = best[a]
+        let best = list_set(best, a, best[b])
+        let best = list_set(best, b, tmp)
+      }
+      let b = b + 1
+    }
+  }
+  return best
+}
+
+pub fn match_topic(router: TopicRouter, topic: List<String>, pub_qos: QoS) : List<DeliveryMatch> {
+  let raw = collect_matches_iterative(router.nodes, topic, pub_qos)
+  return deduplicate_and_sort_matches(raw)
+}
+
+// ── Retained Messages & QoS State Strands ──────────────────────────────────
+
+fn same_topic(a: List<String>, b: List<String>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  let n = a.len()
+  for i in 0..n {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+fn update_retained(retained: List<RetainedMessage>, topic: List<String>, payload: String, qos: QoS, ts_ms: Int) : List<RetainedMessage> {
+  let next : List<RetainedMessage> = []
+  let n = retained.len()
+  for i in 0..n {
+    let rm = retained[i]
+    if !same_topic(rm.topic, topic) {
+      let next = list_push(next, rm)
+    }
+  }
+  if payload.len() > 0 {
+    let next = list_push(next, RetainedMessage {
+      topic: topic,
+      payload: payload,
+      qos: qos,
+      timestamp_ms: ts_ms,
+    })
+  }
+  return next
+}
+
+pub fn match_retained_for_pattern(router: TopicRouter, pattern: List<String>) : List<RetainedMessage> {
+  if !validate_pattern(pattern) {
+    return []
+  }
+  let p_len = pattern.len()
+  let out : List<RetainedMessage> = []
+  let n = router.retained.len()
+  for i in 0..n {
+    let rm = router.retained[i]
+    let t_segs = rm.topic
+    let t_len = t_segs.len()
+    let matched = true
+    let done = false
+    for k in 0..p_len {
+      if !done && matched {
+        let pseg = pattern[k]
+        if pseg == "#" {
+          let done = true
+        } else {
+          if k >= t_len {
+            let matched = false
+          } else {
+            if pseg != "+" && pseg != "*" && pseg != t_segs[k] {
+              let matched = false
+            }
+          }
+        }
+      }
+    }
+    if matched && !done && t_len != p_len {
+      let matched = false
+    }
+    if matched {
+      let out = list_push(out, rm)
+    }
+  }
+  return out
+}
+
+pub fn publish(router: TopicRouter, topic: List<String>, payload: String, pub_qos: QoS, retain: Bool, ts_ms: Int) : (TopicRouter, List<DeliveryMatch>) {
+  let matches = match_topic(router, topic, pub_qos)
+  let next_retained = router.retained
+  if retain {
+    let next_retained = update_retained(next_retained, topic, payload, pub_qos, ts_ms)
+  }
+
+  let next_inflight = router.inflight
+  let next_id = router.next_msg_id
+  let m_len = matches.len()
+  for i in 0..m_len {
+    let m = matches[i]
+    if m.effective_qos > 0 {
+      let init_phase = if m.effective_qos == 2 {
+        QoSPhase::PubRecPending
+      } else {
+        QoSPhase::PubAckPending
+      }
+      let next_inflight = list_push(next_inflight, QoSDeliveryStrand {
+        msg_id: next_id,
+        sub_id: m.sub_id,
+        topic: topic,
+        qos_level: m.effective_qos,
+        phase: init_phase,
+        retries: 0,
+      })
+      let next_id = next_id + 1
+    }
+  }
+
+  let next_router = TopicRouter {
+    nodes: router.nodes,
+    retained: next_retained,
+    inflight: next_inflight,
+    next_msg_id: next_id,
+  }
+  return (next_router, matches)
+}
+
+pub fn advance_qos_strand(router: TopicRouter, msg_id: Int) : TopicRouter {
+  let next_inflight = router.inflight
+  let n = next_inflight.len()
+  for i in 0..n {
+    let st = next_inflight[i]
+    if st.msg_id == msg_id {
+      let next_phase = match st.phase {
+        QoSPhase::Idle => QoSPhase::PublishSent,
+        QoSPhase::PublishSent => if st.qos_level == 2 { QoSPhase::PubRecPending } else { QoSPhase::PubAckPending },
+        QoSPhase::PubAckPending => QoSPhase::PubCompDone,
+        QoSPhase::PubRecPending => QoSPhase::PubRelPending,
+        QoSPhase::PubRelPending => QoSPhase::PubCompDone,
+        QoSPhase::PubCompDone => QoSPhase::PubCompDone,
+      }
+      let next_inflight = list_set(next_inflight, i, QoSDeliveryStrand {
+        msg_id: st.msg_id,
+        sub_id: st.sub_id,
+        topic: st.topic,
+        qos_level: st.qos_level,
+        phase: next_phase,
+        retries: st.retries,
+      })
+    }
+  }
+
+  return TopicRouter {
+    nodes: router.nodes,
+    retained: router.retained,
+    inflight: next_inflight,
+    next_msg_id: router.next_msg_id,
+  }
+}

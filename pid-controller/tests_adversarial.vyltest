@@ -1,0 +1,45 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/pid-controller`.
+
+use src::lib
+
+test pruned_control_constraint_violations {
+  // Actuator saturation violation (> 0) -> pruned
+  record_control_tick(5, 1, 0, 1)
+  assert ControlSteps(1) == 0
+
+  // Bumpless transfer invalid (flag != 1) -> pruned
+  record_control_tick(5, 0, 0, 0)
+  assert ControlSteps(2) == 0
+
+  // Negative control steps -> pruned
+  record_control_tick(-3, 0, 0, 1)
+  assert ControlSteps(3) == 0
+}
+
+test adversarial_invalid_controller_configs {
+  let bad_dt = PidConfig {
+    kp: 1.0,
+    ki: 0.5,
+    kd: 0.1,
+    dt: 0.0,
+    deriv_alpha: 0.5,
+    out_min: -1.0,
+    out_max: 1.0,
+    aw_kb: 0.2,
+  }
+  let st = initial_pid_state(0.0)
+  assert step_pid_controller(bad_dt, st, 1.0, 0.0).is_none()
+
+  let bad_bounds = PidConfig {
+    kp: 1.0,
+    ki: 0.5,
+    kd: 0.1,
+    dt: 0.1,
+    deriv_alpha: 0.5,
+    out_min: 5.0,
+    out_max: 1.0,
+    aw_kb: 0.2,
+  }
+  assert step_pid_controller(bad_bounds, st, 1.0, 0.0).is_none()
+  assert solve_riccati_1d(1.0, 0.1, 1.0, 0.0, 10).is_none()
+}

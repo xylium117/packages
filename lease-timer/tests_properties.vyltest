@@ -1,0 +1,103 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/lease-timer`.
+
+use std::hash
+use src::lib
+
+test property_acquire_fencing_and_skew_margin {
+  let e0 = lease_engine_new(2, 3)
+  let r1 = lease_acquire(e0, "lock-a", "node-1", 10)
+  assert r1.is_ok()
+  let p1 = match r1 {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e0, LeaseRecord { resource: "", holder: "", fencing_token: 0, issued_at: 0, ttl: 0, grace_window: 0, skew_margin: 0, revoked: true, renewals: 0 }),
+  }
+  let e1 = p1[0]
+  let rec1 = p1[1]
+
+  assert rec1.fencing_token == 1
+  assert lease_effective_expiry(rec1) == 8
+  assert lease_grace_end(rec1) == 13
+  assert lease_validate_fencing(e1, "lock-a", 1)
+  assert lease_remaining_safe_ticks(rec1, 0) == 8
+  assert lease_invariants_hold(e1)
+
+  // Advance to tick 8 -> enters GracePeriod (skew margin reached), fencing no longer Active
+  let e8 = match lease_advance_tick(e1, 8) { Result::Ok(x) => x, Result::Err(_) => e1 }
+  assert !lease_validate_fencing(e8, "lock-a", 1)
+
+  // Renewal succeeds during GracePeriod!
+  let r_ren = lease_renew(e8, "lock-a", "node-1", 1, 10)
+  assert r_ren.is_ok()
+  let p_ren = match r_ren {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e8, rec1),
+  }
+  let e_ren = p_ren[0]
+  let rec_ren = p_ren[1]
+  assert rec_ren.renewals == 1
+  assert rec_ren.issued_at == 8
+  assert lease_validate_fencing(e_ren, "lock-a", 1)
+}
+
+test property_auto_expiry_and_monotonic_tokens {
+  let e0 = lease_engine_new(1, 2)
+  let p1 = match lease_acquire(e0, "res-1", "n1", 5) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e0, LeaseRecord { resource: "", holder: "", fencing_token: 0, issued_at: 0, ttl: 0, grace_window: 0, skew_margin: 0, revoked: true, renewals: 0 }),
+  }
+  let e1 = p1[0]
+  let t1 = p1[1].fencing_token
+
+  // Advance past ttl (5) + grace (2) = 7 -> auto-expired
+  let e2 = match lease_advance_tick(e1, 7) { Result::Ok(x) => x, Result::Err(_) => e1 }
+  assert e2.total_expired == 1
+  assert lease_active_count(e2) == 0
+
+  // New holder acquires with strictly greater fencing token
+  let p2 = match lease_acquire(e2, "res-1", "n2", 6) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e2, p1[1]),
+  }
+  let e3 = p2[0]
+  let t2 = p2[1].fencing_token
+  assert t2 > t1
+  assert !lease_validate_fencing(e3, "res-1", t1)
+  assert lease_validate_fencing(e3, "res-1", t2)
+}
+
+fn run_seeded_lease_sim(seed: Int, steps: Int) : LeaseEngine {
+  let rng = rng_from_seed(seed)
+  let eng = lease_engine_new(1, 2)
+  for i in 0..steps {
+    let s1 = rng_next_range(rng, 1, 4)
+    let rng = s1[0]
+    let holder = if s1[1] == 1 { "h1" } else { if s1[1] == 2 { "h2" } else { "h3" } }
+    let res = lease_acquire(eng, "shared-res", holder, 4)
+    let eng = match res {
+      Result::Ok(p) => p[0],
+      Result::Err(_) => eng,
+    }
+    let eng = match lease_advance_tick(eng, 2) {
+      Result::Ok(x) => x,
+      Result::Err(_) => eng,
+    }
+  }
+  return eng
+}
+
+test property_seeded_replay_invariants {
+  let eng = run_seeded_lease_sim(2026, 20)
+  assert eng.now_tick == 40
+  assert eng.next_token >= 1
+  assert lease_invariants_hold(eng)
+}
+
+test witness_reversible_strand_branches {
+  configure_margins(1, 3)
+  acquire_lease(2, 2)
+  expire_leases(1)
+  assert LeaseTick(3) == 2
+  assert ActiveLeases(3) == 1
+  assert FencingToken(3) == 2
+  assert ExpiredCount(3) == 1
+}

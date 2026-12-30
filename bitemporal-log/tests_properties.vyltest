@@ -1,0 +1,107 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/bitemporal-log`.
+
+use std::hash
+use src::lib
+
+test property_bitemporal_as_of_and_retroactive_correction {
+  let b0 = bilog_new()
+  // Insert salary=100 valid [10, 50) at tx=1
+  let b1 = match bilog_insert(b0, "alice", 100, 10, 50, 1) {
+    Option::Some(v) => v,
+    Option::None => b0,
+  }
+  // Retroactively correct [20, 40) to 120 at tx=2
+  let b2 = match bilog_correct_retroactive(b1, "alice", 120, 20, 40, 2) {
+    Option::Some(v) => v,
+    Option::None => b1,
+  }
+  // Retract [35, 45) at tx=3
+  let b3 = match bilog_retract(b2, "alice", 35, 45, 3) {
+    Option::Some(v) => v,
+    Option::None => b2,
+  }
+
+  assert bilog_invariants_hold(b3)
+
+  // As known at tx=1: [10, 50) is 100
+  assert match bilog_as_of(b3, "alice", 25, 1) { Option::Some(v) => v == 100, Option::None => false }
+  assert match bilog_as_of(b3, "alice", 42, 1) { Option::Some(v) => v == 100, Option::None => false }
+
+  // As known at tx=2: [10,20)->100, [20,40)->120, [40,50)->100
+  assert match bilog_as_of(b3, "alice", 15, 2) { Option::Some(v) => v == 100, Option::None => false }
+  assert match bilog_as_of(b3, "alice", 25, 2) { Option::Some(v) => v == 120, Option::None => false }
+  assert match bilog_as_of(b3, "alice", 45, 2) { Option::Some(v) => v == 100, Option::None => false }
+
+  // As known at tx=3: [35, 45) is retracted
+  assert bilog_as_of(b3, "alice", 38, 3).is_none()
+  assert bilog_as_of(b3, "alice", 42, 3).is_none()
+  assert match bilog_as_of(b3, "alice", 30, 3) { Option::Some(v) => v == 120, Option::None => false }
+  assert match bilog_as_of(b3, "alice", 46, 3) { Option::Some(v) => v == 100, Option::None => false }
+}
+
+test property_as_between_audit_diff_and_join {
+  let left = bilog_new()
+  let left = match bilog_insert(left, "emp_a", 500, 1, 100, 1) { Option::Some(v) => v, Option::None => left }
+  let left = match bilog_insert(left, "emp_b", 700, 10, 80, 2) { Option::Some(v) => v, Option::None => left }
+  let left = match bilog_correct_retroactive(left, "emp_a", 550, 20, 60, 3) { Option::Some(v) => v, Option::None => left }
+
+  let slices = bilog_as_between(left, "emp_a", 15, 70, 3)
+  assert slices.len() == 3
+  assert slices[0].valid_from == 15 && slices[0].valid_to == 20 && slices[0].val == 500
+  assert slices[1].valid_from == 20 && slices[1].valid_to == 60 && slices[1].val == 550
+  assert slices[2].valid_from == 60 && slices[2].valid_to == 70 && slices[2].val == 500
+
+  let diffs = bilog_audit_diff(left, 1, 3, 25)
+  assert diffs.len() == 2
+  assert diffs[0].key == "emp_a"
+  assert diffs[1].key == "emp_b"
+
+  let right = bilog_new()
+  let right = match bilog_insert(right, "emp_a", 10, 1, 100, 1) { Option::Some(v) => v, Option::None => right }
+  let right = match bilog_insert(right, "emp_c", 30, 1, 100, 2) { Option::Some(v) => v, Option::None => right }
+
+  let joined = bilog_point_in_time_join(left, right, 25, 3)
+  assert joined.len() == 1
+  assert joined[0].key == "emp_a" && joined[0].left_val == 550 && joined[0].right_val == 10
+}
+
+fn build_seeded_bilog(seed: Int, steps: Int) : BiLog {
+  let rng = rng_from_seed(seed)
+  let b = bilog_new()
+  for tx in 1..steps {
+    let ks = rng_next_range(rng, 0, 3)
+    let rng = ks[0]
+    let key = if ks[1] == 0 { "k0" } else { if ks[1] == 1 { "k1" } else { "k2" } }
+    let vs = rng_next_range(rng, 1, 50)
+    let rng = vs[0]
+    let ls = rng_next_range(rng, 1, 20)
+    let rng = ls[0]
+    let v_from = vs[1]
+    let v_to = v_from + ls[1]
+    let val_step = rng_next_range(rng, 100, 999)
+    let rng = val_step[0]
+    let b = match bilog_correct_retroactive(b, key, val_step[1], v_from, v_to, tx) {
+      Option::Some(next) => next,
+      Option::None => b,
+    }
+  }
+  return b
+}
+
+test property_seeded_bitemporal_invariants_and_digest {
+  let b1 = build_seeded_bilog(4242, 16)
+  let b2 = build_seeded_bilog(4242, 16)
+  assert bilog_invariants_hold(b1)
+  assert bilog_digest(b1, 15) == bilog_digest(b2, 15)
+  assert bilog_digest(b1, 5) == bilog_digest(b2, 5)
+}
+
+test witness_reversible_bitemporal_branches {
+  record_fact(2, 2)
+  retroactive_correct(2, 0)
+  retract_fact(1)
+  assert TxClock(3) == 3
+  assert ActiveFactCount(3) == 1
+  assert TotalFactCount(3) == 4
+  assert CorrectionCount(3) == 1
+}

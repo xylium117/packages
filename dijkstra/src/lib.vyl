@@ -1,0 +1,628 @@
+use std::graph
+use std::collections
+
+state DijkstraRuns(t) : Int = 0
+state Relaxations(t) : Int = 0
+state PathsFound(t) : Int = 0
+
+constraint NonNegativeRuns {
+  forall t: DijkstraRuns(t) >= 0
+}
+
+constraint NonNegativeRelaxations {
+  forall t: Relaxations(t) >= 0
+}
+
+constraint NonNegativePathsFound {
+  forall t: PathsFound(t) >= 0
+}
+
+branch record_dijkstra_run(found_count: Int, relax_count: Int) {
+  commit ~> DijkstraRuns(t + 1) = DijkstraRuns(t) + 1
+  commit ~> PathsFound(t + 1) = PathsFound(t) + found_count
+  commit ~> Relaxations(t + 1) = Relaxations(t) + relax_count
+  revert ~> DijkstraRuns(t + 1) = DijkstraRuns(t)
+  revert ~> PathsFound(t + 1) = PathsFound(t)
+  revert ~> Relaxations(t + 1) = Relaxations(t)
+}
+
+pub struct WeightedEdge {
+  to: Int,
+  weight: Int,
+}
+
+pub struct WeightedGraph {
+  n: Int,
+  adj: List<List<WeightedEdge>>,
+}
+
+pub struct PathResult {
+  found: Bool,
+  cost: Int,
+  path: List<Int>,
+}
+
+pub struct MultiSourceResult {
+  dist: List<Int>,
+  parent: List<Int>,
+  nearest_source: List<Int>,
+}
+
+struct HeapItem {
+  dist: Int,
+  node: Int,
+}
+
+fn inf_val() : Int {
+  return 1000000000000
+}
+
+fn make_int_list(n: Int, val: Int) : List<Int> {
+  let res : List<Int> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+fn make_bool_list(n: Int, val: Bool) : List<Bool> {
+  let res : List<Bool> = []
+  for _i in 0..n {
+    let res = list_push(res, val)
+  }
+  return res
+}
+
+pub fn wg_new(n: Int) : WeightedGraph {
+  let adj : List<List<WeightedEdge>> = []
+  for _i in 0..n {
+    let row : List<WeightedEdge> = []
+    let adj = list_push(adj, row)
+  }
+  return WeightedGraph { n: n, adj: adj }
+}
+
+pub fn wg_add_edge(g: WeightedGraph, u: Int, v: Int, weight: Int) : WeightedGraph {
+  if u < 0 || u >= g.n || v < 0 || v >= g.n || weight < 0 {
+    return g
+  }
+  let e = WeightedEdge { to: v, weight: weight }
+  let row = list_push(g.adj[u], e)
+  let next_adj = list_set(g.adj, u, row)
+  return WeightedGraph { n: g.n, adj: next_adj }
+}
+
+pub fn graph_add_undirected_edge(g: WeightedGraph, u: Int, v: Int, weight: Int) : WeightedGraph {
+  let g1 = wg_add_edge(g, u, v, weight)
+  return wg_add_edge(g1, v, u, weight)
+}
+
+fn heap_less(a: HeapItem, b: HeapItem) : Bool {
+  if a.dist != b.dist {
+    return a.dist < b.dist
+  }
+  return a.node < b.node
+}
+
+fn heap_push(heap: List<HeapItem>, item: HeapItem) : List<HeapItem> {
+  let h = list_push(heap, item)
+  let idx = h.len() - 1
+  let done = false
+  while idx > 0 && !done {
+    let p = (idx - 1) / 2
+    if heap_less(h[idx], h[p]) {
+      let tmp = h[p]
+      let h = list_set(h, p, h[idx])
+      let h = list_set(h, idx, tmp)
+      let idx = p
+    } else {
+      let done = true
+    }
+  }
+  return h
+}
+
+fn heap_pop(heap: List<HeapItem>) : (HeapItem, List<HeapItem>) {
+  let top = heap[0]
+  let n = heap.len()
+  if n == 1 {
+    return (top, [])
+  }
+  let h = list_set(heap, 0, heap[n - 1])
+  let h = list_slice(h, 0, n - 1)
+  let sz = h.len()
+  let idx = 0
+  let done = false
+  while !done {
+    let left = 2 * idx + 1
+    let right = 2 * idx + 2
+    let smallest = idx
+    if left < sz {
+      if heap_less(h[left], h[smallest]) {
+        let smallest = left
+      }
+    }
+    if right < sz {
+      if heap_less(h[right], h[smallest]) {
+        let smallest = right
+      }
+    }
+    if smallest != idx {
+      let tmp = h[idx]
+      let h = list_set(h, idx, h[smallest])
+      let h = list_set(h, smallest, tmp)
+      let idx = smallest
+    } else {
+      let done = true
+    }
+  }
+  return (top, h)
+}
+
+fn reverse_int_list(v: List<Int>) : List<Int> {
+  let out : List<Int> = []
+  let i = v.len() - 1
+  while i >= 0 {
+    let out = list_push(out, v[i])
+    let i = i - 1
+  }
+  return out
+}
+
+pub fn reconstruct_path(parent: List<Int>, src: Int, dst: Int) : List<Int> {
+  let rev : List<Int> = []
+  let cur = dst
+  let done = false
+  while cur != -1 && !done {
+    let rev = list_push(rev, cur)
+    if cur == src {
+      let done = true
+    } else {
+      let cur = parent[cur]
+    }
+  }
+  if rev.len() == 0 {
+    return []
+  }
+  if rev[rev.len() - 1] != src {
+    return []
+  }
+  return reverse_int_list(rev)
+}
+
+fn should_relax(new_dist: Int, old_dist: Int, new_parent: Int, old_parent: Int) : Bool {
+  if new_dist < old_dist {
+    return true
+  }
+  if new_dist == old_dist {
+    if old_parent == -1 {
+      return true
+    }
+    return new_parent < old_parent
+  }
+  return false
+}
+
+pub fn dijkstra_sssp(g: WeightedGraph, src: Int, dst: Int) : PathResult {
+  let inf = inf_val()
+  if src < 0 || src >= g.n || dst < 0 || dst >= g.n {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  let dist = list_set(make_int_list(g.n, inf), src, 0)
+  let parent = make_int_list(g.n, -1)
+  let heap = heap_push([], HeapItem { dist: 0, node: src })
+  let reached = false
+
+  while heap.len() > 0 && !reached {
+    let popped = heap_pop(heap)
+    let cur = popped[0]
+    let heap = popped[1]
+    let u = cur.node
+    if cur.dist <= dist[u] {
+      if u == dst {
+        let reached = true
+      } else {
+        let edges = g.adj[u]
+        for i in 0..edges.len() {
+          let e = edges[i]
+          if e.weight >= 0 {
+            let nd = dist[u] + e.weight
+            if should_relax(nd, dist[e.to], u, parent[e.to]) {
+              let dist = list_set(dist, e.to, nd)
+              let parent = list_set(parent, e.to, u)
+              let heap = heap_push(heap, HeapItem { dist: nd, node: e.to })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if dist[dst] >= inf {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  let p = reconstruct_path(parent, src, dst)
+  return PathResult { found: true, cost: dist[dst], path: p }
+}
+
+fn build_reverse_graph(g: WeightedGraph) : WeightedGraph {
+  let rev = wg_new(g.n)
+  for u in 0..g.n {
+    let edges = g.adj[u]
+    for i in 0..edges.len() {
+      let e = edges[i]
+      let rev = wg_add_edge(rev, e.to, u, e.weight)
+    }
+  }
+  return rev
+}
+
+pub fn bidirectional_dijkstra(g: WeightedGraph, src: Int, dst: Int) : PathResult {
+  let inf = inf_val()
+  if src < 0 || src >= g.n || dst < 0 || dst >= g.n {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  if src == dst {
+    return PathResult { found: true, cost: 0, path: [src] }
+  }
+
+  let rev_g = build_reverse_graph(g)
+  let dist_f = list_set(make_int_list(g.n, inf), src, 0)
+  let dist_b = list_set(make_int_list(g.n, inf), dst, 0)
+  let par_f = make_int_list(g.n, -1)
+  let par_b = make_int_list(g.n, -1)
+  let heap_f = heap_push([], HeapItem { dist: 0, node: src })
+  let heap_b = heap_push([], HeapItem { dist: 0, node: dst })
+  let best_mu = inf
+  let meet_node = -1
+  let done = false
+
+  while heap_f.len() > 0 && heap_b.len() > 0 && !done {
+    let top_f = heap_f[0].dist
+    let top_b = heap_b[0].dist
+    if top_f + top_b > best_mu {
+      let done = true
+    } else {
+      if top_f <= top_b {
+        let popped = heap_pop(heap_f)
+        let cur = popped[0]
+        let heap_f = popped[1]
+        let u = cur.node
+        if cur.dist <= dist_f[u] {
+          let edges = g.adj[u]
+          for i in 0..edges.len() {
+            let e = edges[i]
+            if e.weight >= 0 {
+              let nd = dist_f[u] + e.weight
+              if should_relax(nd, dist_f[e.to], u, par_f[e.to]) {
+                let dist_f = list_set(dist_f, e.to, nd)
+                let par_f = list_set(par_f, e.to, u)
+                let heap_f = heap_push(heap_f, HeapItem { dist: nd, node: e.to })
+                if dist_b[e.to] < inf {
+                  let cand = nd + dist_b[e.to]
+                  if cand < best_mu || (cand == best_mu && (meet_node == -1 || e.to < meet_node)) {
+                    let best_mu = cand
+                    let meet_node = e.to
+                  }
+                }
+              }
+            }
+          }
+          if dist_b[u] < inf {
+            let cand_u = dist_f[u] + dist_b[u]
+            if cand_u < best_mu || (cand_u == best_mu && (meet_node == -1 || u < meet_node)) {
+              let best_mu = cand_u
+              let meet_node = u
+            }
+          }
+        }
+      } else {
+        let popped = heap_pop(heap_b)
+        let cur = popped[0]
+        let heap_b = popped[1]
+        let u = cur.node
+        if cur.dist <= dist_b[u] {
+          let edges = rev_g.adj[u]
+          for i in 0..edges.len() {
+            let e = edges[i]
+            if e.weight >= 0 {
+              let nd = dist_b[u] + e.weight
+              if should_relax(nd, dist_b[e.to], u, par_b[e.to]) {
+                let dist_b = list_set(dist_b, e.to, nd)
+                let par_b = list_set(par_b, e.to, u)
+                let heap_b = heap_push(heap_b, HeapItem { dist: nd, node: e.to })
+                if dist_f[e.to] < inf {
+                  let cand = dist_f[e.to] + nd
+                  if cand < best_mu || (cand == best_mu && (meet_node == -1 || e.to < meet_node)) {
+                    let best_mu = cand
+                    let meet_node = e.to
+                  }
+                }
+              }
+            }
+          }
+          if dist_f[u] < inf {
+            let cand_u = dist_f[u] + dist_b[u]
+            if cand_u < best_mu || (cand_u == best_mu && (meet_node == -1 || u < meet_node)) {
+              let best_mu = cand_u
+              let meet_node = u
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if best_mu >= inf || meet_node == -1 {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  let full_path = reconstruct_path(par_f, src, meet_node)
+  let cur = par_b[meet_node]
+  let walk_done = false
+  while cur != -1 && !walk_done {
+    let full_path = list_push(full_path, cur)
+    if cur == dst {
+      let walk_done = true
+    } else {
+      let cur = par_b[cur]
+    }
+  }
+  return PathResult { found: true, cost: best_mu, path: full_path }
+}
+
+pub fn multi_source_dijkstra(g: WeightedGraph, sources: List<Int>) : MultiSourceResult {
+  let inf = inf_val()
+  let dist = make_int_list(g.n, inf)
+  let parent = make_int_list(g.n, -1)
+  let nearest_source = make_int_list(g.n, -1)
+  let heap : List<HeapItem> = []
+
+  for i in 0..sources.len() {
+    let s = sources[i]
+    if s >= 0 && s < g.n {
+      if dist[s] > 0 {
+        let dist = list_set(dist, s, 0)
+        let nearest_source = list_set(nearest_source, s, s)
+        let heap = heap_push(heap, HeapItem { dist: 0, node: s })
+      }
+    }
+  }
+
+  while heap.len() > 0 {
+    let popped = heap_pop(heap)
+    let cur = popped[0]
+    let heap = popped[1]
+    let u = cur.node
+    if cur.dist <= dist[u] {
+      let edges = g.adj[u]
+      for i in 0..edges.len() {
+        let e = edges[i]
+        if e.weight >= 0 {
+          let nd = dist[u] + e.weight
+          let v = e.to
+          let better = false
+          if nd < dist[v] {
+            let better = true
+          } else {
+            if nd == dist[v] {
+              if nearest_source[u] < nearest_source[v] {
+                let better = true
+              } else {
+                if nearest_source[u] == nearest_source[v] && u < parent[v] {
+                  let better = true
+                }
+              }
+            }
+          }
+          if better {
+            let dist = list_set(dist, v, nd)
+            let parent = list_set(parent, v, u)
+            let nearest_source = list_set(nearest_source, v, nearest_source[u])
+            let heap = heap_push(heap, HeapItem { dist: nd, node: v })
+          }
+        }
+      }
+    }
+  }
+
+  return MultiSourceResult { dist: dist, parent: parent, nearest_source: nearest_source }
+}
+
+fn paths_equal(a: List<Int>, b: List<Int>) : Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+fn path_lex_less(a: List<Int>, b: List<Int>) : Bool {
+  let m = min(a.len(), b.len())
+  for i in 0..m {
+    if a[i] != b[i] {
+      return a[i] < b[i]
+    }
+  }
+  return a.len() < b.len()
+}
+
+fn path_result_less(a: PathResult, b: PathResult) : Bool {
+  if a.cost != b.cost {
+    return a.cost < b.cost
+  }
+  return path_lex_less(a.path, b.path)
+}
+
+fn is_edge_blocked(u: Int, v: Int, bf: List<Int>, bt: List<Int>) : Bool {
+  for j in 0..bf.len() {
+    if bf[j] == u && bt[j] == v {
+      return true
+    }
+  }
+  return false
+}
+
+fn dijkstra_masked(
+g: WeightedGraph,
+src: Int,
+dst: Int,
+blocked_nodes: List<Bool>,
+blocked_from: List<Int>,
+blocked_to: List<Int>
+) : PathResult {
+  let inf = inf_val()
+  if blocked_nodes[src] || blocked_nodes[dst] {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  let dist = list_set(make_int_list(g.n, inf), src, 0)
+  let parent = make_int_list(g.n, -1)
+  let heap = heap_push([], HeapItem { dist: 0, node: src })
+  let reached = false
+
+  while heap.len() > 0 && !reached {
+    let popped = heap_pop(heap)
+    let cur = popped[0]
+    let heap = popped[1]
+    let u = cur.node
+    if cur.dist <= dist[u] {
+      if u == dst {
+        let reached = true
+      } else {
+        let edges = g.adj[u]
+        for i in 0..edges.len() {
+          let e = edges[i]
+          if !blocked_nodes[e.to] && !is_edge_blocked(u, e.to, blocked_from, blocked_to) {
+            let nd = dist[u] + e.weight
+            if should_relax(nd, dist[e.to], u, parent[e.to]) {
+              let dist = list_set(dist, e.to, nd)
+              let parent = list_set(parent, e.to, u)
+              let heap = heap_push(heap, HeapItem { dist: nd, node: e.to })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if dist[dst] >= inf {
+    return PathResult { found: false, cost: inf, path: [] }
+  }
+  let p = reconstruct_path(parent, src, dst)
+  return PathResult { found: true, cost: dist[dst], path: p }
+}
+
+fn edge_cost(g: WeightedGraph, u: Int, v: Int) : Int {
+  let edges = g.adj[u]
+  let best = inf_val()
+  for i in 0..edges.len() {
+    let e = edges[i]
+    if e.to == v && e.weight < best {
+      let best = e.weight
+    }
+  }
+  return best
+}
+
+fn contains_path(pool: List<PathResult>, target: List<Int>) : Bool {
+  for i in 0..pool.len() {
+    if paths_equal(pool[i].path, target) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn yens_k_shortest_paths(g: WeightedGraph, src: Int, dst: Int, k: Int) : List<PathResult> {
+  if k <= 0 || src < 0 || src >= g.n || dst < 0 || dst >= g.n {
+    return []
+  }
+  let first = dijkstra_sssp(g, src, dst)
+  if !first.found {
+    return []
+  }
+  let found_paths : List<PathResult> = [first]
+  let candidates : List<PathResult> = []
+  let exhausted = false
+
+  for kth in 1..k {
+    if !exhausted {
+      let prev = found_paths[kth - 1].path
+      let prev_len = prev.len()
+      if prev_len < 2 {
+        let exhausted = true
+      } else {
+        for spur_idx in 0..(prev_len - 1) {
+          let spur_node = prev[spur_idx]
+          let root_path : List<Int> = []
+          let root_cost = 0
+          for r in 0..(spur_idx + 1) {
+            let root_path = list_push(root_path, prev[r])
+            if r > 0 {
+              let root_cost = root_cost + edge_cost(g, prev[r - 1], prev[r])
+            }
+          }
+
+          let blocked_nodes = make_bool_list(g.n, false)
+          for r in 0..spur_idx {
+            let blocked_nodes = list_set(blocked_nodes, root_path[r], true)
+          }
+
+          let blocked_from : List<Int> = []
+          let blocked_to : List<Int> = []
+          for p_idx in 0..found_paths.len() {
+            let p = found_paths[p_idx].path
+            if p.len() > spur_idx + 1 {
+              let same_root = true
+              for r in 0..(spur_idx + 1) {
+                if p[r] != root_path[r] {
+                  let same_root = false
+                }
+              }
+              if same_root {
+                let blocked_from = list_push(blocked_from, p[spur_idx])
+                let blocked_to = list_push(blocked_to, p[spur_idx + 1])
+              }
+            }
+          }
+
+          let spur_res = dijkstra_masked(g, spur_node, dst, blocked_nodes, blocked_from, blocked_to)
+          if spur_res.found {
+            let total_path : List<Int> = []
+            for r in 0..spur_idx {
+              let total_path = list_push(total_path, root_path[r])
+            }
+            for s in 0..spur_res.path.len() {
+              let total_path = list_push(total_path, spur_res.path[s])
+            }
+            let cand = PathResult { found: true, cost: root_cost + spur_res.cost, path: total_path }
+            if !contains_path(candidates, cand.path) && !contains_path(found_paths, cand.path) {
+              let candidates = list_push(candidates, cand)
+            }
+          }
+        }
+
+        if candidates.len() == 0 {
+          let exhausted = true
+        } else {
+          let best_idx = 0
+          for c_idx in 1..candidates.len() {
+            if path_result_less(candidates[c_idx], candidates[best_idx]) {
+              let best_idx = c_idx
+            }
+          }
+          let chosen = candidates[best_idx]
+          let last_c = candidates.len() - 1
+          let candidates = list_set(candidates, best_idx, candidates[last_c])
+          let candidates = list_slice(candidates, 0, last_c)
+          let found_paths = list_push(found_paths, chosen)
+        }
+      }
+    }
+  }
+
+  return found_paths
+}

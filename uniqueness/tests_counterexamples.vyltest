@@ -1,0 +1,79 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/uniqueness`.
+
+use std::collections
+use std::hash
+use src::lib
+
+branch adversarial_double_spend() {
+  commit ~> DoubleSpendCount(t + 1) = 1
+  revert ~> DoubleSpendCount(t + 1) = 0
+}
+
+branch adversarial_nonce_replay() {
+  commit ~> ReplayedNonceCount(t + 1) = 1
+  commit ~> OutOfWindowNonceCount(t + 1) = 1
+  revert ~> ReplayedNonceCount(t + 1) = 0
+  revert ~> OutOfWindowNonceCount(t + 1) = 0
+}
+
+branch adversarial_partition_dup() {
+  commit ~> CrossPartitionDupCount(t + 1) = 1
+  commit ~> NamespaceCollisionCount(t + 1) = 1
+  revert ~> CrossPartitionDupCount(t + 1) = 0
+  revert ~> NamespaceCollisionCount(t + 1) = 0
+}
+
+test pruned_adversarial_uniqueness_branches {
+  adversarial_double_spend()
+  assert DoubleSpendCount(1) == 0
+
+  adversarial_nonce_replay()
+  assert ReplayedNonceCount(2) == 0
+  assert OutOfWindowNonceCount(2) == 0
+
+  adversarial_partition_dup()
+  assert CrossPartitionDupCount(3) == 0
+  assert NamespaceCollisionCount(3) == 0
+}
+
+test counterexamples_idempotency_payload_mismatch {
+  let k = derive_idempotency_key("payments", "acct-1", "charge", "req-9")
+  let store0 : Map<String, IdempotencyRecord> = map_empty()
+  let r1 = process_idempotent_request(store0, k, blake3_str("amount=100"), "tx-1")
+  let r2 = process_idempotent_request(r1.next_store, k, blake3_str("amount=999"), "tx-2")
+  let conflict = match r2.status {
+    IdempotencyStatus::ConflictPayloadMismatch => true,
+    _ => false,
+  }
+  assert conflict
+}
+
+test counterexamples_nonce_replay_and_out_of_window {
+  let w0 = nonce_window_new(50, 5)
+  let r_low = check_and_record_nonce(w0, 49)
+  assert !r_low.accepted
+  let r_high = check_and_record_nonce(w0, 56)
+  assert !r_high.accepted
+
+  let r_ok = check_and_record_nonce(w0, 52)
+  assert r_ok.accepted
+  let r_replay = check_and_record_nonce(r_ok.next_window, 52)
+  assert !r_replay.accepted
+}
+
+test counterexamples_double_spend_partition_and_namespace {
+  let s0 = strset_new()
+  let s1 = spend_nullifier(s0, "nf-001")
+  assert s1.accepted
+  let s2 = spend_nullifier(s1.next_spent, "nf-001")
+  assert !s2.accepted
+  let s_empty = spend_nullifier(s0, "")
+  assert !s_empty.accepted
+
+  let p0 = strset_insert(strset_new(), "shared-key")
+  let p1 = strset_insert(strset_new(), "shared-key")
+  assert !check_partition_uniqueness([p0, p1])
+
+  assert !namespaces_disjoint("prod", "prod")
+  assert !namespaces_disjoint("", "prod")
+}

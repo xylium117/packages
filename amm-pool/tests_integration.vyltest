@@ -1,0 +1,30 @@
+use src::lib
+
+test amm_constant_product_k_non_decreasing_and_lp_fees {
+  let pool = amm_new("CP-1", CurveType::ConstantProduct, 100000, 100000, 1, 30)
+  let k_before = pool.reserve_x * pool.reserve_y
+  let pool = amm_mint_tick_position(pool, "P1", "LP1", -5000, 5000, 1000)
+  let pool = amm_swap_x_for_y(pool, 10000, 8000)
+  let k_after = pool.reserve_x * pool.reserve_y
+
+  assert k_after >= k_before
+  assert pool.positions[0].fee_owed_x > 0
+}
+
+test amm_stableswap_low_slippage_near_peg {
+  let pool = amm_new("USDC-USDT", CurveType::StableSwap, 1000000, 1000000, 100, 4)
+  let pool = amm_swap_x_for_y(pool, 10000, 9900)
+  let out = 1000000 - pool.reserve_y
+  assert out > 9950
+}
+
+test amm_add_and_remove_liquidity_proportional_shares {
+  let pool = amm_new("LP-TEST", CurveType::ConstantProduct, 100000, 100000, 1, 30)
+  let pool = amm_add_liquidity(pool, "LP_USER", 50000, 50000)
+  assert pool.reserve_x == 150000
+  assert pool.total_lp_shares == 150000
+
+  let pool = amm_remove_liquidity(pool, "LP_USER", 25000)
+  assert pool.reserve_x == 125000
+  assert pool.total_lp_shares == 125000
+}

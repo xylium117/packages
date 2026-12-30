@@ -1,0 +1,417 @@
+/// `@veyll/consistent-hash` — Consistent hashing rings & rebalance planner (Strand).
+///
+/// Implements:
+/// - Virtual-node consistent hashing ring with 256-bit BLAKE3 tokens and O(log V) lookup
+/// - Rack-aware replica placement preferring distinct failure domains (`rack`)
+/// - Weighted Rendezvous (HRW) hashing
+/// - Maglev lookup table construction and O(1) lookup
+/// - Jump Consistent Hashing (Lamping & Veach, O(ln N))
+/// - Minimal-movement rebalance plan calculation
+/// - Reversible `~>` strand state transitions
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state NodeCount(t) : Int = 0
+state VnodeCount(t) : Int = 0
+state ReplicationFactor(t) : Int = 1
+state MovedKeys(t) : Int = 0
+
+constraint NonNegativeNodes {
+  forall t: NodeCount(t) >= 0
+}
+
+constraint NonNegativeVnodes {
+  forall t: VnodeCount(t) >= 0
+}
+
+constraint PositiveReplication {
+  forall t: ReplicationFactor(t) >= 1
+}
+
+constraint NonNegativeMoved {
+  forall t: MovedKeys(t) >= 0
+}
+
+branch add_ring_node(vnodes: Int) {
+  commit ~> NodeCount(t + 1) = NodeCount(t) + 1
+  commit ~> VnodeCount(t + 1) = VnodeCount(t) + vnodes
+  revert ~> NodeCount(t + 1) = NodeCount(t)
+  revert ~> VnodeCount(t + 1) = VnodeCount(t)
+}
+
+branch remove_ring_node(vnodes: Int, moved: Int) {
+  commit ~> NodeCount(t + 1) = NodeCount(t) - 1
+  commit ~> VnodeCount(t + 1) = VnodeCount(t) - vnodes
+  commit ~> MovedKeys(t + 1) = MovedKeys(t) + moved
+  revert ~> NodeCount(t + 1) = NodeCount(t)
+  revert ~> VnodeCount(t + 1) = VnodeCount(t)
+  revert ~> MovedKeys(t + 1) = MovedKeys(t)
+}
+
+branch set_replication_factor(rf: Int) {
+  commit ~> ReplicationFactor(t + 1) = rf
+  revert ~> ReplicationFactor(t + 1) = ReplicationFactor(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub struct HashNode {
+  id: String,
+  rack: String,
+  weight: Int,
+  vnodes: Int,
+}
+
+pub struct VnodePoint {
+  token: String,
+  node_id: String,
+  rack: String,
+}
+
+pub struct HashRing {
+  nodes: List<HashNode>,
+  ring: List<VnodePoint>,
+}
+
+pub struct RebalanceMove {
+  key: String,
+  from_node: String,
+  to_node: String,
+}
+
+// ── Virtual-Node Ring Construction & Binary Search ─────────────────────────
+
+/// Construct an empty `HashRing`.
+pub fn chash_new() : HashRing {
+  return HashRing { nodes: [], ring: [] }
+}
+
+fn insert_vnode_sorted(ring: List<VnodePoint>, pt: VnodePoint) : List<VnodePoint> {
+  let lo = 0
+  let hi = ring.len()
+  while lo < hi {
+    let mid = lo + ((hi - lo) / 2)
+    if ring[mid].token < pt.token {
+      let lo = mid + 1
+    } else {
+      let hi = mid
+    }
+  }
+  let left = list_slice(ring, 0, lo)
+  let right = list_slice(ring, lo, ring.len())
+  return list_concat(list_push(left, pt), right)
+}
+
+/// Add or replace `node` in `r`, inserting `max(1, node.vnodes) * max(1, node.weight)` virtual nodes.
+pub fn ring_add_node(r: HashRing, node: HashNode) : HashRing {
+  let cleaned_nodes : List<HashNode> = []
+  let n_len = r.nodes.len()
+  for i in 0..n_len {
+    if r.nodes[i].id != node.id {
+      let cleaned_nodes = list_push(cleaned_nodes, r.nodes[i])
+    }
+  }
+  let next_nodes = list_push(cleaned_nodes, node)
+
+  let next_ring : List<VnodePoint> = []
+  let r_len = r.ring.len()
+  for i in 0..r_len {
+    if r.ring[i].node_id != node.id {
+      let next_ring = list_push(next_ring, r.ring[i])
+    }
+  }
+  let total_v = max(1, node.vnodes) * max(1, node.weight)
+  for v in 0..total_v {
+    let tok = blake3_str(node.id + "#" + hash_state(v))
+    let pt = VnodePoint { token: tok, node_id: node.id, rack: node.rack }
+    let next_ring = insert_vnode_sorted(next_ring, pt)
+  }
+  return HashRing { nodes: next_nodes, ring: next_ring }
+}
+
+/// Remove `node_id` and all its virtual nodes from `r`.
+pub fn ring_remove_node(r: HashRing, node_id: String) : HashRing {
+  let next_nodes : List<HashNode> = []
+  for i in 0..r.nodes.len() {
+    if r.nodes[i].id != node_id {
+      let next_nodes = list_push(next_nodes, r.nodes[i])
+    }
+  }
+  let next_ring : List<VnodePoint> = []
+  for i in 0..r.ring.len() {
+    if r.ring[i].node_id != node_id {
+      let next_ring = list_push(next_ring, r.ring[i])
+    }
+  }
+  return HashRing { nodes: next_nodes, ring: next_ring }
+}
+
+fn ring_start_idx(ring: List<VnodePoint>, key_token: String) : Int {
+  let n = ring.len()
+  if n == 0 {
+    return 0
+  }
+  let lo = 0
+  let hi = n
+  while lo < hi {
+    let mid = lo + ((hi - lo) / 2)
+    if ring[mid].token < key_token {
+      let lo = mid + 1
+    } else {
+      let hi = mid
+    }
+  }
+  if lo >= n {
+    return 0
+  } else {
+    return lo
+  }
+}
+
+/// O(log V) primary owner lookup for `key` on `r`.
+pub fn ring_lookup(r: HashRing, key: String) : Option<String> {
+  if r.ring.len() == 0 {
+    return Option::None
+  }
+  let tok = blake3_str(key)
+  let idx = ring_start_idx(r.ring, tok)
+  return Option::Some(r.ring[idx].node_id)
+}
+
+fn str_in_list(xs: List<String>, target: String) : Bool {
+  let found = false
+  for i in 0..xs.len() {
+    if xs[i] == target {
+      let found = true
+    }
+  }
+  return found
+}
+
+/// Rack-aware replica selection: returns up to `rf` distinct `node_id`s,
+/// prioritizing distinct `rack`s first and falling back to distinct nodes if fewer than `rf` racks exist.
+pub fn ring_lookup_rack_aware(r: HashRing, key: String, rf: Int) : List<String> {
+  let target_rf = max(1, rf)
+  let n = r.ring.len()
+  if n == 0 {
+    return []
+  }
+  let tok = blake3_str(key)
+  let start = ring_start_idx(r.ring, tok)
+  let chosen_nodes : List<String> = []
+  let chosen_racks : List<String> = []
+
+  // Pass 1: distinct racks + distinct nodes
+  for off in 0..n {
+    if chosen_nodes.len() < target_rf {
+      let idx = (start + off) % n
+      let pt = r.ring[idx]
+      if !str_in_list(chosen_nodes, pt.node_id) && !str_in_list(chosen_racks, pt.rack) {
+        let chosen_nodes = list_push(chosen_nodes, pt.node_id)
+        let chosen_racks = list_push(chosen_racks, pt.rack)
+      }
+    }
+  }
+
+  // Pass 2: fill remaining replicas from distinct nodes on already-used racks if needed
+  for off in 0..n {
+    if chosen_nodes.len() < target_rf {
+      let idx = (start + off) % n
+      let pt = r.ring[idx]
+      if !str_in_list(chosen_nodes, pt.node_id) {
+        let chosen_nodes = list_push(chosen_nodes, pt.node_id)
+      }
+    }
+  }
+  return chosen_nodes
+}
+
+// ── Rendezvous (HRW) Hashing ───────────────────────────────────────────────
+
+fn hrw_node_score(node: HashNode, key: String) : String {
+  let w = max(1, node.weight)
+  let best = blake3_str(node.id + ":" + key)
+  for k in 1..w {
+    let cand = blake3_str(node.id + ":" + hash_state(k) + ":" + key)
+    if cand > best {
+      let best = cand
+    }
+  }
+  return best
+}
+
+/// Weighted Rendezvous (Highest Random Weight) lookup for `key`.
+pub fn hrw_lookup(nodes: List<HashNode>, key: String) : Option<String> {
+  let n = nodes.len()
+  if n == 0 {
+    return Option::None
+  }
+  let best_id = nodes[0].id
+  let best_score = hrw_node_score(nodes[0], key)
+  for i in 1..n {
+    let s = hrw_node_score(nodes[i], key)
+    if s > best_score {
+      let best_score = s
+      let best_id = nodes[i].id
+    }
+  }
+  return Option::Some(best_id)
+}
+
+// ── Maglev Consistent Hashing ──────────────────────────────────────────────
+
+struct MaglevSlot {
+  score: String,
+  slot: Int,
+}
+
+fn maglev_node_perm(node_id: String, table_size: Int) : List<Int> {
+  let slots : List<MaglevSlot> = []
+  for j in 0..table_size {
+    let sc = blake3_str(node_id + "#maglev#" + hash_state(j))
+    let item = MaglevSlot { score: sc, slot: j }
+    // Insertion sort by score for deterministic permutation
+    let lo = 0
+    let hi = slots.len()
+    while lo < hi {
+      let mid = lo + ((hi - lo) / 2)
+      if slots[mid].score < item.score {
+        let lo = mid + 1
+      } else {
+        let hi = mid
+      }
+    }
+    let left = list_slice(slots, 0, lo)
+    let right = list_slice(slots, lo, slots.len())
+    let slots = list_concat(list_push(left, item), right)
+  }
+  let perm : List<Int> = []
+  for j in 0..table_size {
+    let perm = list_push(perm, slots[j].slot)
+  }
+  return perm
+}
+
+/// Build a Maglev lookup table of `table_size` slots across `nodes`.
+pub fn maglev_build_table(nodes: List<HashNode>, table_size: Int) : List<String> {
+  let m = max(1, table_size)
+  let n = nodes.len()
+  if n == 0 {
+    return []
+  }
+  let perms : List<List<Int>> = []
+  let cursors : List<Int> = []
+  for i in 0..n {
+    let perms = list_push(perms, maglev_node_perm(nodes[i].id, m))
+    let cursors = list_push(cursors, 0)
+  }
+  let table : List<String> = []
+  for j in 0..m {
+    let table = list_push(table, "")
+  }
+  let filled = 0
+  while filled < m {
+    for i in 0..n {
+      if filled < m {
+        let c = cursors[i]
+        let found = false
+        while c < m && !found {
+          let cand = perms[i][c]
+          if table[cand] == "" {
+            let table = list_set(table, cand, nodes[i].id)
+            let filled = filled + 1
+            let found = true
+          }
+          let c = c + 1
+        }
+        let cursors = list_set(cursors, i, c)
+      }
+    }
+  }
+  return table
+}
+
+/// O(1) Maglev lookup for `key` in a prebuilt `table`.
+pub fn maglev_lookup(table: List<String>, key: String) : Option<String> {
+  let m = table.len()
+  if m == 0 {
+    return Option::None
+  }
+  let h = blake3_str(key)
+  let bounds = [
+  "0x1", "0x2", "0x3", "0x4", "0x5", "0x6", "0x7", "0x8",
+  "0x9", "0xa", "0xb", "0xc", "0xd", "0xe", "0xf"
+  ]
+  let nibble = 15
+  let found = false
+  for i in 0..15 {
+    if !found {
+      if h < bounds[i] {
+        let nibble = i
+        let found = true
+      }
+    }
+  }
+  let idx = (nibble * 131 + key.len()) % m
+  return Option::Some(table[idx])
+}
+
+// ── Jump Consistent Hashing (Lamping & Veach) ──────────────────────────────
+
+/// O(ln N) Jump Consistent Hash mapping `key_hash` into `[0, max(1, num_buckets))`.
+pub fn jump_consistent_hash(key_hash: Int, num_buckets: Int) : Int {
+  let nb = max(1, num_buckets)
+  let rng = rng_from_seed(key_hash)
+  let b = -1
+  let j = 0
+  while j < nb {
+    let b = j
+    let step = rng_next_range(rng, 1, 1000000)
+    let rng = step[0]
+    let r = step[1]
+    let j = ((b + 1) * 1000000) / r
+  }
+  return b
+}
+
+// ── Minimal-Movement Rebalance Plan ────────────────────────────────────────
+
+/// Compute the minimal set of key movements when transitioning from `old_ring` to `new_ring`.
+pub fn ring_rebalance_plan(
+old_ring: HashRing,
+new_ring: HashRing,
+keys: List<String>,
+) : List<RebalanceMove> {
+  let moves : List<RebalanceMove> = []
+  for i in 0..keys.len() {
+    let k = keys[i]
+    let o1 = ring_lookup(old_ring, k)
+    let o2 = ring_lookup(new_ring, k)
+    if o1.is_some() && o2.is_some() {
+      let n1 = match o1 { Option::Some(v) => v, Option::None => "" }
+      let n2 = match o2 { Option::Some(v) => v, Option::None => "" }
+      if n1 != n2 {
+        let moves = list_push(moves, RebalanceMove {
+          key: k,
+          from_node: n1,
+          to_node: n2,
+        })
+      }
+    }
+  }
+  return moves
+}
+
+/// Verify structural invariants of `HashRing`: sorted virtual-node tokens.
+pub fn ring_invariants_hold(r: HashRing) : Bool {
+  let n = r.ring.len()
+  for i in 1..n {
+    if r.ring[i].token < r.ring[i - 1].token {
+      return false
+    }
+  }
+  return true
+}

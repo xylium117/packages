@@ -1,0 +1,84 @@
+use std::collections
+use src::lib
+
+test reject_copyleft_license_in_runtime_dependency {
+    let doc = new_sbom_document("sbom-gpl", "CycloneDX", "1.5", "pkg:veyll/svc@1.0.0")
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/svc@1.0.0",
+        name: "svc",
+        version: "1.0.0",
+        license_id: "MIT",
+        checksum_sha256: "sha256:111",
+        provenance_verified: true,
+        slsa_level: 3,
+    })
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/gpl-lib@1.0.0",
+        name: "gpl-lib",
+        version: "1.0.0",
+        license_id: "GPL-3.0",
+        checksum_sha256: "sha256:222",
+        provenance_verified: true,
+        slsa_level: 3,
+    })
+    let doc = add_dependency_edge(doc, "pkg:veyll/svc@1.0.0", "pkg:veyll/gpl-lib@1.0.0", "runtime")
+
+    let report = verify_sbom(doc, default_license_policy(2))
+    assert !report.passed
+    assert report.error_code == "LICENSE_VIOLATION"
+    assert report.license_violations == 1
+}
+
+test reject_reachable_affected_vex_advisory_and_unjustified_not_affected {
+    let doc = new_sbom_document("sbom-vex", "CycloneDX", "1.5", "pkg:veyll/api@1.0.0")
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/api@1.0.0",
+        name: "api",
+        version: "1.0.0",
+        license_id: "Apache-2.0",
+        checksum_sha256: "sha256:111",
+        provenance_verified: true,
+        slsa_level: 2,
+    })
+    let doc = add_vex_advisory(doc, VexAdvisory {
+        cve_id: "CVE-2026-4444",
+        affected_purl: "pkg:veyll/api@1.0.0",
+        status: "not_affected",
+        justification: "",
+        severity: "critical",
+    })
+
+    let report = verify_sbom(doc, default_license_policy(2))
+    assert !report.passed
+    assert report.error_code == "REACHABLE_VULNERABILITY"
+}
+
+test detect_dependency_cycle_and_low_slsa_provenance {
+    let doc = new_sbom_document("sbom-cyc", "SPDX", "2.3", "pkg:veyll/a@1.0.0")
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/a@1.0.0",
+        name: "a",
+        version: "1.0.0",
+        license_id: "MIT",
+        checksum_sha256: "sha256:111",
+        provenance_verified: true,
+        slsa_level: 3,
+    })
+    let doc = add_component(doc, SbomComponent {
+        purl: "pkg:veyll/b@1.0.0",
+        name: "b",
+        version: "1.0.0",
+        license_id: "MIT",
+        checksum_sha256: "",
+        provenance_verified: false,
+        slsa_level: 1,
+    })
+    let doc = add_dependency_edge(doc, "pkg:veyll/a@1.0.0", "pkg:veyll/b@1.0.0", "runtime")
+    let doc = add_dependency_edge(doc, "pkg:veyll/b@1.0.0", "pkg:veyll/a@1.0.0", "runtime")
+
+    let report = verify_sbom(doc, default_license_policy(2))
+    assert !report.passed
+    assert report.has_cycle
+    assert report.error_code == "DEPENDENCY_CYCLE_DETECTED"
+    assert report.provenance_failures == 1
+}

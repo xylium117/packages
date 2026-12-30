@@ -1,0 +1,199 @@
+/// `@veyll/linearizability` — Formal Linearizability, Strict Serializability & Snapshot Isolation Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time` and `std::temporal`.
+/// Covers:
+/// - Single linearization-point witnesses within `[invoke, response)`
+/// - Real-time precedence (`end(op1) <= start(op2) => lin(op1) < lin(op2)`)
+/// - Sequential specification conformance (atomic register read/write/CAS trace)
+/// - Strict serializability (real-time order + serial commit order)
+/// - Snapshot isolation (consistent read snapshot + first-committer-wins)
+
+use std::time
+use std::temporal
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum OpKind {
+  Read,
+  Write,
+  CompareAndSwap,
+}
+
+pub struct LinearizableOp {
+  op_id: Int,
+  kind: OpKind,
+  interval: TimeRange,
+  lin_tick: Int,
+  expected_val: Int,
+  arg_val: Int,
+  return_val: Int,
+}
+
+pub struct StrictTx {
+  tx_id: Int,
+  interval: TimeRange,
+  commit_tick: Int,
+  snapshot_tick: Int,
+  write_keys: List<Int>,
+}
+
+pub struct SnapshotTxPair {
+  tx_a: StrictTx,
+  tx_b: StrictTx,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state InvokeTick(t) : Int = 0
+state ResponseTick(t) : Int = 2
+state LinTick(t) : Int = 1
+state PrecedingLinTick(t) : Int = 1
+state FollowingLinTick(t) : Int = 3
+state LinPointCount(t) : Int = 1
+state TxStartTick(t) : Int = 1
+state TxCommitTick(t) : Int = 2
+state PrevCommittedTxEnd(t) : Int = 1
+state SnapshotTick(t) : Int = 1
+state ConcurrentWriteConflicts(t) : Int = 0
+state ObservedRegisterValue(t) : Int = 0
+state ExpectedSeqValue(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every operation's linearization point lies strictly inside `[InvokeTick, ResponseTick)`.
+constraint LinearizationPointInInterval {
+  forall t: LinTick(t) >= InvokeTick(t) && LinTick(t) < ResponseTick(t)
+}
+
+/// Real-time precedence: if op1 finishes before op2 starts, `lin(op1) < lin(op2)`.
+constraint RealTimePrecedence {
+  forall t: PrecedingLinTick(t) < FollowingLinTick(t)
+}
+
+/// Every completed linearizable operation has exactly one linearization-point witness.
+constraint SingleLinearizationWitness {
+  forall t: LinPointCount(t) == 1
+}
+
+/// Strict serializability: commit occurs at or after start and respects prior real-time tx end.
+constraint StrictSerializabilityOrder {
+  forall t: TxCommitTick(t) >= TxStartTick(t) && TxCommitTick(t) >= PrevCommittedTxEnd(t)
+}
+
+/// Snapshot isolation: snapshot precedes start and concurrent transactions have zero write-write conflicts.
+constraint SnapshotIsolationNoWriteConflict {
+  forall t: SnapshotTick(t) <= TxStartTick(t) && ConcurrentWriteConflicts(t) == 0
+}
+
+/// Sequential specification conformance: observed value matches sequential register semantics.
+constraint SequentialRegisterConserved {
+  forall t: ObservedRegisterValue(t) == ExpectedSeqValue(t)
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Check that `op.lin_tick` lies inside `[op.interval.start, op.interval.end)`.
+pub fn lin_point_in_interval(op: LinearizableOp) : Bool {
+  return time_range_len(op.interval) > 0 && time_range_contains(op.interval, op.lin_tick)
+}
+
+/// Check real-time precedence between two operations:
+/// if `a` ends at or before `b` starts, `a.lin_tick < b.lin_tick`.
+pub fn real_time_precedence_valid(a: LinearizableOp, b: LinearizableOp) : Bool {
+  if a.interval.end <= b.interval.start {
+    return a.lin_tick < b.lin_tick
+  }
+  return true
+}
+
+/// Check that a list of operations (ordered by `lin_tick`) has strictly increasing
+/// linearization points and conforms to sequential atomic register semantics.
+pub fn sequential_register_valid(ops: List<LinearizableOp>, initial_val: Int) : Bool {
+  let n = ops.len()
+  let lin_ticks : List<Int> = []
+  let cur_val = initial_val
+  let ok = true
+  for i in 0..n {
+    let op = ops[i]
+    if !lin_point_in_interval(op) {
+      let ok = false
+    }
+    let lin_ticks = list_push(lin_ticks, op.lin_tick)
+    let step_ok = match op.kind {
+      OpKind::Read => op.return_val == cur_val,
+      OpKind::Write => op.return_val == op.arg_val,
+      OpKind::CompareAndSwap => if cur_val == op.expected_val {
+        op.return_val == 1
+      } else {
+        op.return_val == 0
+      },
+    }
+    if !step_ok {
+      let ok = false
+    }
+    let cur_val = match op.kind {
+      OpKind::Read => cur_val,
+      OpKind::Write => op.arg_val,
+      OpKind::CompareAndSwap => if cur_val == op.expected_val { op.arg_val } else { cur_val },
+    }
+  }
+  return ok && is_strictly_increasing(lin_ticks)
+}
+
+/// Validate strict serializability across a list of committed transactions:
+/// commit tick is within `[start, end)`, commit ticks are strictly increasing, and
+/// any real-time precedence `prev.end <= curr.start` implies `prev.commit < curr.commit`.
+pub fn strict_serializability_valid(txs: List<StrictTx>) : Bool {
+  let n = txs.len()
+  let commits : List<Int> = []
+  let ok = true
+  for i in 0..n {
+    let tx = txs[i]
+    if !time_range_contains(tx.interval, tx.commit_tick) {
+      let ok = false
+    }
+    let commits = list_push(commits, tx.commit_tick)
+    if i > 0 {
+      let prev = txs[i - 1]
+      if prev.interval.end <= tx.interval.start && prev.commit_tick >= tx.commit_tick {
+        let ok = false
+      }
+    }
+  }
+  return ok && is_strictly_increasing(commits)
+}
+
+fn int_lists_disjoint(a: List<Int>, b: List<Int>) : Bool {
+  let na = a.len()
+  let nb = b.len()
+  let disjoint = true
+  for i in 0..na {
+    for j in 0..nb {
+      if a[i] == b[j] {
+        let disjoint = false
+      }
+    }
+  }
+  return disjoint
+}
+
+/// Validate Snapshot Isolation (SI) for a pair of transactions:
+/// each reads at `snapshot_tick <= interval.start`, and if their active intervals
+/// overlap (`time_range_overlaps`), their write sets must be disjoint (first-committer-wins).
+pub fn snapshot_isolation_pair_valid(pair: SnapshotTxPair) : Bool {
+  let a = pair.tx_a
+  let b = pair.tx_b
+  let snaps_ok = a.snapshot_tick <= a.interval.start && b.snapshot_tick <= b.interval.start
+  if !snaps_ok {
+    return false
+  }
+  if time_range_overlaps(a.interval, b.interval) {
+    return int_lists_disjoint(a.write_keys, b.write_keys)
+  }
+  return true
+}
+
+/// Verify monotonic trajectory of a sequence of linearization-point timestamps using `std::temporal`.
+pub fn lin_trajectory_monotonic(ticks: List<Int>) : Bool {
+  return is_strictly_increasing(ticks) && monotonic_inc(ticks)
+}

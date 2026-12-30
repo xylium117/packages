@@ -1,0 +1,291 @@
+/// `@veyll/access-policy` — Formal RBAC, ABAC, and ReBAC Policy Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::collections` and `std::graph`.
+/// Covers:
+/// - Deny-overrides-allow policy resolution
+/// - Least-privilege subset proofs (`granted ⊆ required`)
+/// - Static & Dynamic Separation of Duties (SoD)
+/// - Bounded delegation depth & acyclic delegation chains
+/// - Privilege-escalation prevention across role hierarchies and delegations
+/// - Relationship-based access control (ReBAC) graph reachability
+
+use std::collections
+use std::graph
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum Effect {
+  Allow,
+  Deny,
+}
+
+pub enum Decision {
+  Permit,
+  Deny,
+  NotApplicable,
+}
+
+pub struct PolicyRule {
+  rule_id: String,
+  effect: Effect,
+  subject_role: String,
+  action: String,
+  resource: String,
+  required_clearance: Int,
+  required_env: String,
+}
+
+pub struct AccessContext {
+  subject: String,
+  roles: StringSet,
+  action: String,
+  resource: String,
+  clearance: Int,
+  env: String,
+}
+
+pub struct SodPair {
+  role_a: String,
+  role_b: String,
+}
+
+pub struct RoleEdge {
+  parent_role: String,
+  child_role: String,
+}
+
+pub struct DelegationLink {
+  delegator: String,
+  delegatee: String,
+  delegator_perms: StringSet,
+  delegated_perms: StringSet,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ExplicitDeny(t) : Int = 0
+state AllowDecision(t) : Int = 0
+state GrantedPerms(t) : Int = 2
+state RequiredPerms(t) : Int = 3
+state StaticSodConflict(t) : Int = 0
+state DynamicSodConflict(t) : Int = 0
+state DelegationDepth(t) : Int = 1
+state MaxDelegationDepth(t) : Int = 3
+state EscalatedPerms(t) : Int = 0
+state RoleCycleCount(t) : Int = 0
+state UnverifiedRebacGrant(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// An explicit Deny rule always overrides any Allow rule.
+constraint DenyOverridesAllow {
+  forall t: ExplicitDeny(t) * AllowDecision(t) == 0
+}
+
+/// Granted permissions must never exceed required permissions (least privilege).
+constraint LeastPrivilegeSubset {
+  forall t: GrantedPerms(t) <= RequiredPerms(t)
+}
+
+/// Static Separation of Duties: mutually exclusive roles cannot be co-assigned.
+constraint StaticSodDisjoint {
+  forall t: StaticSodConflict(t) == 0
+}
+
+/// Dynamic Separation of Duties: mutually exclusive roles cannot be co-activated in a session.
+constraint DynamicSodDisjoint {
+  forall t: DynamicSodConflict(t) == 0
+}
+
+/// Delegation chain depth must stay within the configured maximum bound.
+constraint DelegationDepthBounded {
+  forall t: DelegationDepth(t) <= MaxDelegationDepth(t)
+}
+
+/// No subject or delegatee may acquire permissions exceeding their authority.
+constraint NoPrivilegeEscalation {
+  forall t: EscalatedPerms(t) == 0
+}
+
+/// Role inheritance hierarchy must remain strictly acyclic (a DAG).
+constraint RoleGraphAcyclic {
+  forall t: RoleCycleCount(t) == 0
+}
+
+/// ReBAC access grants require a valid relationship path from subject to resource.
+constraint RebacPathRequired {
+  forall t: UnverifiedRebacGrant(t) == 0
+}
+
+// ── Pure Policy & Invariant Evaluators ────────────────────────────────────
+
+/// Return true if `rule` matches the given `AccessContext`.
+pub fn rule_matches(rule: PolicyRule, ctx: AccessContext) : Bool {
+  if !strset_contains(ctx.roles, rule.subject_role) {
+    return false
+  }
+  if rule.action != ctx.action && rule.action != "*" {
+    return false
+  }
+  if rule.resource != ctx.resource && rule.resource != "*" {
+    return false
+  }
+  if ctx.clearance < rule.required_clearance {
+    return false
+  }
+  if rule.required_env != "" && rule.required_env != ctx.env {
+    return false
+  }
+  return true
+}
+
+/// Evaluate a list of rules using strict deny-overrides-allow semantics.
+pub fn evaluate_policy(rules: List<PolicyRule>, ctx: AccessContext) : Decision {
+  let has_allow = false
+  let n = rules.len()
+  for i in 0..n {
+    let r = rules[i]
+    if rule_matches(r, ctx) {
+      let is_deny = match r.effect {
+        Effect::Deny => true,
+        Effect::Allow => false,
+      }
+      if is_deny {
+        return Decision::Deny
+      }
+      let has_allow = true
+    }
+  }
+  if has_allow {
+    return Decision::Permit
+  }
+  return Decision::NotApplicable
+}
+
+/// Return true when `granted` is a subset of `required` (least-privilege proof).
+pub fn check_least_privilege(granted: StringSet, required: StringSet) : Bool {
+  return strset_is_subset(granted, required)
+}
+
+/// Return the set of excess permissions `granted \ required`.
+pub fn excess_privileges(granted: StringSet, required: StringSet) : StringSet {
+  return strset_diff(granted, required)
+}
+
+/// Return true when no mutually exclusive pair in `mutex_pairs` is co-present in `roles`.
+pub fn check_sod_disjoint(roles: StringSet, mutex_pairs: List<SodPair>) : Bool {
+  let n = mutex_pairs.len()
+  for i in 0..n {
+    let p = mutex_pairs[i]
+    if strset_contains(roles, p.role_a) && strset_contains(roles, p.role_b) {
+      return false
+    }
+  }
+  return true
+}
+
+/// Static SoD check over persistently assigned roles.
+pub fn check_static_sod(assigned_roles: StringSet, mutex_pairs: List<SodPair>) : Bool {
+  return check_sod_disjoint(assigned_roles, mutex_pairs)
+}
+
+/// Dynamic SoD check over session-active roles.
+pub fn check_dynamic_sod(active_roles: StringSet, mutex_pairs: List<SodPair>) : Bool {
+  return check_sod_disjoint(active_roles, mutex_pairs)
+}
+
+/// Build a directed role hierarchy `Graph` from `edges` (`parent -> child`).
+pub fn build_role_graph(edges: List<RoleEdge>) : Graph {
+  let g = graph_new()
+  let n = edges.len()
+  for i in 0..n {
+    let e = edges[i]
+    let g = graph_add_edge(g, e.parent_role, e.child_role)
+  }
+  return g
+}
+
+/// Return true if the role hierarchy is a valid DAG (no inheritance cycles).
+pub fn role_hierarchy_acyclic(edges: List<RoleEdge>) : Bool {
+  let g = build_role_graph(edges)
+  return match graph_topo_sort(g) {
+    Result::Ok(_) => true,
+    Result::Err(_) => false,
+  }
+}
+
+/// Compute all effective permissions inherited by `root_role` via BFS reachability.
+pub fn effective_role_permissions(
+g: Graph,
+role_perms: Map<String, StringSet>,
+root_role: String
+) : StringSet {
+  let reachable = graph_bfs_reachable(g, root_role)
+  let acc = match map_lookup(role_perms, root_role) {
+    Option::Some(ps) => ps,
+    Option::None => strset_new(),
+  }
+  let n = reachable.len()
+  for i in 0..n {
+    let r = reachable[i]
+    let ps = match map_lookup(role_perms, r) {
+      Option::Some(s) => s,
+      Option::None => strset_new(),
+    }
+    let acc = strset_union(acc, ps)
+  }
+  return acc
+}
+
+/// Verify a delegation chain: bounded depth, no cycles, and monotonic permission attenuation.
+pub fn check_delegation_chain(chain: List<DelegationLink>, max_depth: Int) : Bool {
+  let n = chain.len()
+  if max_depth < 0 || n > max_depth {
+    return false
+  }
+  let seen = strset_new()
+  for i in 0..n {
+    let link = chain[i]
+    if link.delegator == link.delegatee {
+      return false
+    }
+    if strset_contains(seen, link.delegatee) {
+      return false
+    }
+    // Attenuation: delegated_perms must be a subset of delegator_perms
+    if !strset_is_subset(link.delegated_perms, link.delegator_perms) {
+      return false
+    }
+    // Continuity: if i > 0, delegator must equal previous delegatee and perms <= previous delegated
+    if i > 0 {
+      let prev = chain[i - 1]
+      if link.delegator != prev.delegatee {
+        return false
+      }
+      if !strset_is_subset(link.delegated_perms, prev.delegated_perms) {
+        return false
+      }
+    }
+    let seen = strset_insert(seen, link.delegator)
+  }
+  return true
+}
+
+/// Check for privilege escalation: `effective_perms` must be a subset of `authorized_ceiling`.
+pub fn no_privilege_escalation(effective_perms: StringSet, authorized_ceiling: StringSet) : Bool {
+  return strset_is_subset(effective_perms, authorized_ceiling)
+}
+
+/// ReBAC check: verify a relationship path `subject -> ... -> intermediate -> ... -> resource`.
+pub fn check_rebac_access(
+rel_graph: Graph,
+subject: String,
+resource: String,
+required_rel_node: String
+) : Bool {
+  if required_rel_node == "" {
+    return graph_has_path(rel_graph, subject, resource)
+  }
+  return graph_has_path(rel_graph, subject, required_rel_node)
+  && graph_has_path(rel_graph, required_rel_node, resource)
+}

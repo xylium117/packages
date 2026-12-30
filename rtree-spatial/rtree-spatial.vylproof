@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x2612dfa13e7350e492f31ff18e8473ede4d89b705b73d6e94512789982aec178",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "BBoxInvariantOk",
+  "value": {
+    "Int": 1
+  },
+  "root_hash": "0x4fb755dea82e005b6ec6f68b0f70b5f78211248649b3e27cc8da599c57269c8e",
+  "proof": {
+    "key": "BBoxInvariantOk",
+    "siblings": [
+      [
+        true,
+        0,
+        [
+          70,
+          53,
+          52,
+          249,
+          254,
+          132,
+          5,
+          70,
+          173,
+          84,
+          23,
+          108,
+          89,
+          99,
+          253,
+          29,
+          192,
+          87,
+          189,
+          227,
+          171,
+          9,
+          117,
+          115,
+          252,
+          251,
+          192,
+          166,
+          236,
+          193,
+          37,
+          165
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xd06579b8c114b54b5301a3c5c6c7811d2d416a9a382a4840f4e40ed9f7fd32f8"
+}

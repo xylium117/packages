@@ -1,0 +1,346 @@
+/// `@veyll/margin-engine` — Cross-Asset Portfolio Margin, SPAN Stress Grids, Liquidation Waterfall & ADL.
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state PortfolioEquity(t) : Int = 0
+state InitialMarginReq(t) : Int = 0
+state MaintMarginReq(t) : Int = 0
+state InsuranceFund(t) : Int = 0
+state LiquidatedCount(t) : Int = 0
+state AdlEvents(t) : Int = 0
+
+constraint NonNegativeMarginReqs {
+  forall t: InitialMarginReq(t) >= 0 && MaintMarginReq(t) >= 0
+}
+
+constraint MaintLeqInitial {
+  forall t: MaintMarginReq(t) <= InitialMarginReq(t)
+}
+
+constraint NonNegativeInsurance {
+  forall t: InsuranceFund(t) >= 0
+}
+
+constraint NonNegativeLiqAdl {
+  forall t: LiquidatedCount(t) >= 0 && AdlEvents(t) >= 0
+}
+
+branch margin_update_tx(eq_delta: Int, im_delta: Int, mm_delta: Int) {
+  commit ~> PortfolioEquity(t + 1) = PortfolioEquity(t) + eq_delta
+  commit ~> InitialMarginReq(t + 1) = InitialMarginReq(t) + im_delta
+  commit ~> MaintMarginReq(t + 1) = MaintMarginReq(t) + mm_delta
+  revert ~> PortfolioEquity(t + 1) = PortfolioEquity(t)
+  revert ~> InitialMarginReq(t + 1) = InitialMarginReq(t)
+  revert ~> MaintMarginReq(t + 1) = MaintMarginReq(t)
+}
+
+branch margin_liquidate_tx(eq_delta: Int, im_delta: Int, mm_delta: Int, ins_delta: Int) {
+  commit ~> PortfolioEquity(t + 1) = PortfolioEquity(t) + eq_delta
+  commit ~> InitialMarginReq(t + 1) = InitialMarginReq(t) + im_delta
+  commit ~> MaintMarginReq(t + 1) = MaintMarginReq(t) + mm_delta
+  commit ~> InsuranceFund(t + 1) = InsuranceFund(t) + ins_delta
+  commit ~> LiquidatedCount(t + 1) = LiquidatedCount(t) + 1
+  revert ~> PortfolioEquity(t + 1) = PortfolioEquity(t)
+  revert ~> InitialMarginReq(t + 1) = InitialMarginReq(t)
+  revert ~> MaintMarginReq(t + 1) = MaintMarginReq(t)
+  revert ~> InsuranceFund(t + 1) = InsuranceFund(t)
+  revert ~> LiquidatedCount(t + 1) = LiquidatedCount(t)
+}
+
+branch margin_adl_tx(ins_delta: Int) {
+  commit ~> InsuranceFund(t + 1) = InsuranceFund(t) + ins_delta
+  commit ~> AdlEvents(t + 1) = AdlEvents(t) + 1
+  revert ~> InsuranceFund(t + 1) = InsuranceFund(t)
+  revert ~> AdlEvents(t + 1) = AdlEvents(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum MarginHealth {
+  Healthy,
+  Warning,
+  MarginCall,
+  Liquidable,
+  Bankrupt,
+}
+
+pub struct CollateralAsset {
+  asset: String,
+  amount_cents: Int,
+  haircut_bps: Int,
+}
+
+pub struct DerivativePos {
+  symbol: String,
+  qty: Int,
+  entry_px: Int,
+  mark_px: Int,
+  im_bps: Int,
+  mm_bps: Int,
+  vega_bps: Int,
+}
+
+pub struct SpanScenario {
+  scenario_id: String,
+  price_shock_bps: Int,
+  vol_shock_bps: Int,
+}
+
+pub struct MarginAccount {
+  account_id: String,
+  collaterals: List<CollateralAsset>,
+  positions: List<DerivativePos>,
+  realized_pnl_cents: Int,
+}
+
+pub struct LiqWaterfallResult {
+  account_id: String,
+  deficit_cents: Int,
+  insurance_used: Int,
+  adl_needed: Int,
+  remaining_equity: Int,
+}
+
+pub struct MarginEngine {
+  accounts: List<MarginAccount>,
+  scenarios: List<SpanScenario>,
+  insurance_fund_cents: Int,
+  liquidation_penalty_bps: Int,
+  liq_count: Int,
+  adl_count: Int,
+}
+
+// ── Constructors & Default SPAN Grid ──────────────────────────────────────
+
+pub fn margin_default_span_grid() : List<SpanScenario> {
+  return [
+  SpanScenario { scenario_id: "UP_500_VUP", price_shock_bps: 500, vol_shock_bps: 200 },
+  SpanScenario { scenario_id: "DN_500_VUP", price_shock_bps: -500, vol_shock_bps: 200 },
+  SpanScenario { scenario_id: "UP_1000_VDN", price_shock_bps: 1000, vol_shock_bps: -200 },
+  SpanScenario { scenario_id: "DN_1000_VUP", price_shock_bps: -1000, vol_shock_bps: 300 },
+  SpanScenario { scenario_id: "CRASH_1500", price_shock_bps: -1500, vol_shock_bps: 500 },
+  SpanScenario { scenario_id: "SPIKE_1500", price_shock_bps: 1500, vol_shock_bps: 500 },
+  ]
+}
+
+pub fn margin_engine_new(insurance_fund_cents: Int, liq_penalty_bps: Int) : MarginEngine {
+  return MarginEngine {
+    accounts: [],
+    scenarios: margin_default_span_grid(),
+    insurance_fund_cents: if insurance_fund_cents >= 0 { insurance_fund_cents } else { 0 },
+    liquidation_penalty_bps: if liq_penalty_bps >= 0 { liq_penalty_bps } else { 50 },
+    liq_count: 0,
+    adl_count: 0,
+  }
+}
+
+pub fn margin_upsert_account(engine: MarginEngine, acc: MarginAccount) : MarginEngine {
+  let next_accs : List<MarginAccount> = []
+  let found = false
+  let n = engine.accounts.len()
+  for i in 0..n {
+    if engine.accounts[i].account_id == acc.account_id {
+      let next_accs = push(next_accs, acc)
+      let found = true
+    } else {
+      let next_accs = push(next_accs, engine.accounts[i])
+    }
+  }
+  if !found {
+    let next_accs = push(next_accs, acc)
+  }
+  return MarginEngine {
+    accounts: next_accs,
+    scenarios: engine.scenarios,
+    insurance_fund_cents: engine.insurance_fund_cents,
+    liquidation_penalty_bps: engine.liquidation_penalty_bps,
+    liq_count: engine.liq_count,
+    adl_count: engine.adl_count,
+  }
+}
+
+// ── Collateral, Equity & SPAN Stress Evaluation ───────────────────────────
+
+pub fn margin_haircut_collateral(c: CollateralAsset) : Int {
+  if c.amount_cents <= 0 {
+    return 0
+  }
+  let keep_bps = 10000 - c.haircut_bps
+  if keep_bps <= 0 {
+    return 0
+  }
+  return c.amount_cents * keep_bps / 10000
+}
+
+pub fn margin_account_unrealized_pnl(acc: MarginAccount) : Int {
+  let pnl = 0
+  let n = acc.positions.len()
+  for i in 0..n {
+    let p = acc.positions[i]
+    let pnl = pnl + p.qty * (p.mark_px - p.entry_px)
+  }
+  return pnl
+}
+
+pub fn margin_account_equity(acc: MarginAccount) : Int {
+  let col_val = 0
+  let cn = acc.collaterals.len()
+  for i in 0..cn {
+    let col_val = col_val + margin_haircut_collateral(acc.collaterals[i])
+  }
+  return col_val + acc.realized_pnl_cents + margin_account_unrealized_pnl(acc)
+}
+
+pub fn margin_span_worst_loss(acc: MarginAccount, scenarios: List<SpanScenario>) : Int {
+  let worst_loss = 0
+  let sn = scenarios.len()
+  let pn = acc.positions.len()
+  for s in 0..sn {
+    let sc = scenarios[s]
+    let scen_pnl = 0
+    for i in 0..pn {
+      let p = acc.positions[i]
+      let notional = p.qty * p.mark_px
+      let abs_notional = if notional >= 0 { notional } else { 0 - notional }
+      let price_pnl = notional * sc.price_shock_bps / 10000
+      let vega_pnl = abs_notional * p.vega_bps * sc.vol_shock_bps / 100000000
+      let scen_pnl = scen_pnl + price_pnl + vega_pnl
+    }
+    let loss = 0 - scen_pnl
+    if loss > worst_loss {
+      let worst_loss = loss
+    }
+  }
+  return worst_loss
+}
+
+pub fn margin_initial_req(acc: MarginAccount, scenarios: List<SpanScenario>) : Int {
+  let base_im = 0
+  let pn = acc.positions.len()
+  for i in 0..pn {
+    let p = acc.positions[i]
+    let abs_notional = if p.qty >= 0 { p.qty * p.mark_px } else { (0 - p.qty) * p.mark_px }
+    let base_im = base_im + abs_notional * p.im_bps / 10000
+  }
+  let span_loss = margin_span_worst_loss(acc, scenarios)
+  return if span_loss > base_im { span_loss } else { base_im }
+}
+
+pub fn margin_maint_req(acc: MarginAccount, scenarios: List<SpanScenario>) : Int {
+  let im = margin_initial_req(acc, scenarios)
+  let base_mm = 0
+  let pn = acc.positions.len()
+  for i in 0..pn {
+    let p = acc.positions[i]
+    let abs_notional = if p.qty >= 0 { p.qty * p.mark_px } else { (0 - p.qty) * p.mark_px }
+    let base_mm = base_mm + abs_notional * p.mm_bps / 10000
+  }
+  let capped = if base_mm < im { base_mm } else { im / 2 }
+  return capped
+}
+
+pub fn margin_classify_health(acc: MarginAccount, scenarios: List<SpanScenario>) : MarginHealth {
+  let eq = margin_account_equity(acc)
+  if eq <= 0 {
+    return MarginHealth::Bankrupt
+  }
+  let mm = margin_maint_req(acc, scenarios)
+  if eq < mm {
+    return MarginHealth::Liquidable
+  }
+  let im = margin_initial_req(acc, scenarios)
+  if eq < im {
+    return MarginHealth::MarginCall
+  }
+  if eq < im * 12000 / 10000 {
+    return MarginHealth::Warning
+  }
+  return MarginHealth::Healthy
+}
+
+// ── Liquidation Waterfall & Auto-Deleveraging (ADL) ───────────────────────
+
+pub fn margin_execute_liquidation(engine: MarginEngine, account_id: String) : MarginEngine {
+  let next_accs : List<MarginAccount> = []
+  let next_ins = engine.insurance_fund_cents
+  let liq_inc = 0
+  let adl_inc = 0
+  let n = engine.accounts.len()
+  for i in 0..n {
+    let acc = engine.accounts[i]
+    if acc.account_id == account_id {
+      let health = margin_classify_health(acc, engine.scenarios)
+      let should_liq = match health {
+        MarginHealth::Liquidable => true,
+        MarginHealth::Bankrupt => true,
+        _ => false,
+      }
+      if should_liq {
+        let eq = margin_account_equity(acc)
+        let liq_inc = 1
+        if eq < 0 {
+          let deficit = 0 - eq
+          let ins_cover = if deficit <= next_ins { deficit } else { next_ins }
+          let next_ins = next_ins - ins_cover
+          let uncovered = deficit - ins_cover
+          if uncovered > 0 {
+            let adl_inc = 1
+          }
+          let next_accs = push(next_accs, MarginAccount {
+            account_id: acc.account_id,
+            collaterals: [],
+            positions: [],
+            realized_pnl_cents: 0,
+          })
+        } else {
+          let penalty = eq * engine.liquidation_penalty_bps / 10000
+          let next_ins = next_ins + penalty
+          let next_accs = push(next_accs, MarginAccount {
+            account_id: acc.account_id,
+            collaterals: [CollateralAsset { asset: "USD", amount_cents: eq - penalty, haircut_bps: 0 }],
+            positions: [],
+            realized_pnl_cents: 0,
+          })
+        }
+      } else {
+        let next_accs = push(next_accs, acc)
+      }
+    } else {
+      let next_accs = push(next_accs, acc)
+    }
+  }
+  return MarginEngine {
+    accounts: next_accs,
+    scenarios: engine.scenarios,
+    insurance_fund_cents: next_ins,
+    liquidation_penalty_bps: engine.liquidation_penalty_bps,
+    liq_count: engine.liq_count + liq_inc,
+    adl_count: engine.adl_count + adl_inc,
+  }
+}
+
+pub fn margin_top_adl_candidate(engine: MarginEngine) : Option<String> {
+  let best_id = ""
+  let best_score = -1
+  let n = engine.accounts.len()
+  for i in 0..n {
+    let acc = engine.accounts[i]
+    let upnl = margin_account_unrealized_pnl(acc)
+    if upnl > 0 {
+      let eq = margin_account_equity(acc)
+      if eq > 0 {
+        let score = upnl * 10000 / eq
+        if score > best_score {
+          let best_score = score
+          let best_id = acc.account_id
+        }
+      }
+    }
+  }
+  if best_score < 0 {
+    return Option::None
+  }
+  return Option::Some(best_id)
+}

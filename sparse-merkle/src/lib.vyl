@@ -1,0 +1,580 @@
+/// `@core/sparse-merkle` — 256-Bit Fixed-Depth Sparse Merkle Map (Strand).
+///
+/// Implements:
+/// - 256-bit fixed-depth Sparse Merkle Tree keyed by BLAKE3(`key`)
+/// - Compact default-hash folding (`D[0..256]`)
+/// - O(N * 256) exact sparse root computation over sorted non-empty leaves
+/// - Compact inclusion & non-inclusion proofs (omitting default siblings)
+/// - Multi-proof aggregation and batch verification
+
+use std::collections
+use std::hash
+use std::string
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state SmtTick(t) : Int = 0
+state SmtEntryCount(t) : Int = 0
+state SmtRootValid(t) : Int = 1
+state SmtProofsVerified(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: SmtTick(t) >= 0
+}
+
+constraint NonNegativeEntries {
+  forall t: SmtEntryCount(t) >= 0
+}
+
+constraint RootIntegrity {
+  forall t: SmtRootValid(t) == 1
+}
+
+constraint NonNegativeProofs {
+  forall t: SmtProofsVerified(t) >= 0
+}
+
+branch smt_commit_put(delta_entries: Int) {
+  commit ~> SmtTick(t + 1) = SmtTick(t) + 1
+  commit ~> SmtEntryCount(t + 1) = SmtEntryCount(t) + delta_entries
+  revert ~> SmtTick(t + 1) = SmtTick(t)
+  revert ~> SmtEntryCount(t + 1) = SmtEntryCount(t)
+}
+
+branch smt_commit_delete(delta_entries: Int) {
+  commit ~> SmtTick(t + 1) = SmtTick(t) + 1
+  commit ~> SmtEntryCount(t + 1) = SmtEntryCount(t) - delta_entries
+  revert ~> SmtTick(t + 1) = SmtTick(t)
+  revert ~> SmtEntryCount(t + 1) = SmtEntryCount(t)
+}
+
+branch smt_record_proof_check(count: Int) {
+  commit ~> SmtProofsVerified(t + 1) = SmtProofsVerified(t) + count
+  revert ~> SmtProofsVerified(t + 1) = SmtProofsVerified(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub struct SmtLeaf {
+  key: String,
+  key_hash: String,
+  bits: List<Int>,
+  val: Int,
+  leaf_hash: String,
+}
+
+pub struct SparseMerkleMap {
+  leaves: List<SmtLeaf>,
+  defaults: List<String>,
+  root_hash: String,
+  tick: Int,
+}
+
+pub struct ProofSibling {
+  level: Int,
+  hash: String,
+}
+
+pub struct SmtProof {
+  key: String,
+  key_hash: String,
+  included: Bool,
+  val: Int,
+  siblings: List<ProofSibling>,
+  root_hash: String,
+}
+
+pub struct MultiProofTarget {
+  key: String,
+  key_hash: String,
+  included: Bool,
+  val: Int,
+}
+
+pub struct MultiProofNode {
+  level: Int,
+  prefix: String,
+  hash: String,
+}
+
+pub struct SmtMultiProof {
+  targets: List<MultiProofTarget>,
+  nodes: List<MultiProofNode>,
+  root_hash: String,
+}
+
+struct LevelNode {
+  bits: List<Int>,
+  hash: String,
+}
+
+// ── Bit & Default-Hash Helpers ─────────────────────────────────────────────
+
+fn hex_char_val(ch: String) : Int {
+  if ch == "0" { return 0 }
+  if ch == "1" { return 1 }
+  if ch == "2" { return 2 }
+  if ch == "3" { return 3 }
+  if ch == "4" { return 4 }
+  if ch == "5" { return 5 }
+  if ch == "6" { return 6 }
+  if ch == "7" { return 7 }
+  if ch == "8" { return 8 }
+  if ch == "9" { return 9 }
+  if ch == "a" || ch == "A" { return 10 }
+  if ch == "b" || ch == "B" { return 11 }
+  if ch == "c" || ch == "C" { return 12 }
+  if ch == "d" || ch == "D" { return 13 }
+  if ch == "e" || ch == "E" { return 14 }
+  return 15
+}
+
+/// Extract 256-bit MSB-first bit vector from a `0x`-prefixed 64-hex-char BLAKE3 digest.
+pub fn digest_to_bits(digest: String) : List<Int> {
+  let bits : List<Int> = []
+  let start = if str_starts_with(digest, "0x") { 2 } else { 0 }
+  for i in 0..64 {
+    let ch = str_slice_chars(digest, start + i, start + i + 1)
+    let v = hex_char_val(ch)
+    let b3 = (v / 8) % 2
+    let b2 = (v / 4) % 2
+    let b1 = (v / 2) % 2
+    let b0 = v % 2
+    let bits = list_push(bits, b3)
+    let bits = list_push(bits, b2)
+    let bits = list_push(bits, b1)
+    let bits = list_push(bits, b0)
+  }
+  return bits
+}
+
+/// Compute canonical 256-level default hashes `D[0..256]`.
+pub fn smt_default_hashes() : List<String> {
+  let d0 = blake3_str("SMT_EMPTY_LEAF_V1")
+  let ds : List<String> = [d0]
+  for h in 0..256 {
+    let prev = ds[h]
+    let ds = list_push(ds, hash_pair(prev, prev))
+  }
+  return ds
+}
+
+fn compute_leaf_hash(key_hash: String, val: Int) : String {
+  return hash_state(key_hash + ":" + hash_state(val))
+}
+
+fn prefix_key(bits: List<Int>, len: Int) : String {
+  let out = ""
+  for i in 0..len {
+    if bits[i] == 0 {
+      let out = out + "0"
+    } else {
+      let out = out + "1"
+    }
+  }
+  return out
+}
+
+fn bits_equal_prefix(a: List<Int>, b: List<Int>, len: Int) : Bool {
+  for i in 0..len {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  return true
+}
+
+/// Binary search sorted `leaves` by `key_hash`.
+fn find_leaf_idx(leaves: List<SmtLeaf>, key_hash: String) : (Bool, Int) {
+  let lo = 0
+  let hi = leaves.len()
+  let found = false
+  let found_idx = 0
+  while lo < hi && !found {
+    let mid = lo + ((hi - lo) / 2)
+    let kh = leaves[mid].key_hash
+    if kh == key_hash {
+      let found = true
+      let found_idx = mid
+    } else {
+      if kh < key_hash {
+        let lo = mid + 1
+      } else {
+        let hi = mid
+      }
+    }
+  }
+  if found {
+    return (true, found_idx)
+  } else {
+    return (false, lo)
+  }
+}
+
+fn insert_leaf_at(leaves: List<SmtLeaf>, idx: Int, item: SmtLeaf) : List<SmtLeaf> {
+  let prefix = list_slice(leaves, 0, idx)
+  let suffix = list_slice(leaves, idx, leaves.len())
+  return list_concat(list_push(prefix, item), suffix)
+}
+
+fn remove_leaf_at(leaves: List<SmtLeaf>, idx: Int) : List<SmtLeaf> {
+  let prefix = list_slice(leaves, 0, idx)
+  let suffix = list_slice(leaves, idx + 1, leaves.len())
+  return list_concat(prefix, suffix)
+}
+
+/// Fold sparse sorted `LevelNode`s bottom-up from level 0 to level 256.
+fn fold_sparse_root(leaves: List<SmtLeaf>, defaults: List<String>) : String {
+  if leaves.len() == 0 {
+    return defaults[256]
+  }
+  let level : List<LevelNode> = []
+  let ln = leaves.len()
+  for i in 0..ln {
+    let level = list_push(level, LevelNode {
+      bits: leaves[i].bits,
+      hash: leaves[i].leaf_hash,
+    })
+  }
+  for h in 0..256 {
+    let bit_idx = 255 - h
+    let next_level : List<LevelNode> = []
+    let idx = 0
+    let cur_len = level.len()
+    while idx < cur_len {
+      let cur = level[idx]
+      let bit = cur.bits[bit_idx]
+      if bit == 0 {
+        let has_sibling = false
+        if idx + 1 < cur_len {
+          let nxt = level[idx + 1]
+          if nxt.bits[bit_idx] == 1 {
+            if bits_equal_prefix(cur.bits, nxt.bits, bit_idx) {
+              let has_sibling = true
+            }
+          }
+        }
+        if has_sibling {
+          let nxt = level[idx + 1]
+          let next_level = list_push(next_level, LevelNode {
+            bits: cur.bits,
+            hash: hash_pair(cur.hash, nxt.hash),
+          })
+          let idx = idx + 2
+        } else {
+          let next_level = list_push(next_level, LevelNode {
+            bits: cur.bits,
+            hash: hash_pair(cur.hash, defaults[h]),
+          })
+          let idx = idx + 1
+        }
+      } else {
+        let next_level = list_push(next_level, LevelNode {
+          bits: cur.bits,
+          hash: hash_pair(defaults[h], cur.hash),
+        })
+        let idx = idx + 1
+      }
+    }
+    let level = next_level
+  }
+  return level[0].hash
+}
+
+// ── Public API ─────────────────────────────────────────────────────────────
+
+/// Construct an empty 256-bit `SparseMerkleMap`.
+pub fn smt_new() : SparseMerkleMap {
+  let defaults = smt_default_hashes()
+  return SparseMerkleMap {
+    leaves: [],
+    defaults: defaults,
+    root_hash: defaults[256],
+    tick: 0,
+  }
+}
+
+/// Insert or update `key -> val`, returning a new `SparseMerkleMap`.
+pub fn smt_put(m: SparseMerkleMap, key: String, val: Int) : SparseMerkleMap {
+  let kh = blake3_str(key)
+  let bits = digest_to_bits(kh)
+  let lh = compute_leaf_hash(kh, val)
+  let leaf = SmtLeaf {
+    key: key,
+    key_hash: kh,
+    bits: bits,
+    val: val,
+    leaf_hash: lh,
+  }
+  let res = find_leaf_idx(m.leaves, kh)
+  let next_leaves = if res[0] {
+    list_set(m.leaves, res[1], leaf)
+  } else {
+    insert_leaf_at(m.leaves, res[1], leaf)
+  }
+  let next_root = fold_sparse_root(next_leaves, m.defaults)
+  return SparseMerkleMap {
+    leaves: next_leaves,
+    defaults: m.defaults,
+    root_hash: next_root,
+    tick: m.tick + 1,
+  }
+}
+
+/// Delete `key` from `m`, returning a new `SparseMerkleMap`.
+pub fn smt_delete(m: SparseMerkleMap, key: String) : SparseMerkleMap {
+  let kh = blake3_str(key)
+  let res = find_leaf_idx(m.leaves, kh)
+  if !res[0] {
+    return m
+  }
+  let next_leaves = remove_leaf_at(m.leaves, res[1])
+  let next_root = fold_sparse_root(next_leaves, m.defaults)
+  return SparseMerkleMap {
+    leaves: next_leaves,
+    defaults: m.defaults,
+    root_hash: next_root,
+    tick: m.tick + 1,
+  }
+}
+
+/// Look up `key` in `m`.
+pub fn smt_get(m: SparseMerkleMap, key: String) : Option<Int> {
+  let kh = blake3_str(key)
+  let res = find_leaf_idx(m.leaves, kh)
+  if !res[0] {
+    return Option::None
+  }
+  return Option::Some(m.leaves[res[1]].val)
+}
+
+/// Return the number of non-empty leaves in `m`.
+pub fn smt_len(m: SparseMerkleMap) : Int {
+  return m.leaves.len()
+}
+
+/// Generate a compact inclusion or non-inclusion proof for `key`.
+pub fn smt_prove(m: SparseMerkleMap, key: String) : SmtProof {
+  let kh = blake3_str(key)
+  let target_bits = digest_to_bits(kh)
+  let res = find_leaf_idx(m.leaves, kh)
+  let included = res[0]
+  let val = if included { m.leaves[res[1]].val } else { 0 }
+
+  let siblings : List<ProofSibling> = []
+  let level : List<LevelNode> = []
+  let ln = m.leaves.len()
+  for i in 0..ln {
+    let level = list_push(level, LevelNode {
+      bits: m.leaves[i].bits,
+      hash: m.leaves[i].leaf_hash,
+    })
+  }
+
+  for h in 0..256 {
+    let bit_idx = 255 - h
+    let sib_bit = 1 - target_bits[bit_idx]
+    // Find if a node in `level` matches target prefix up to bit_idx and has sib_bit at bit_idx
+    let found_sib = false
+    let sib_hash = m.defaults[h]
+    let cur_len = level.len()
+    for j in 0..cur_len {
+      if !found_sib {
+        let cand = level[j]
+        if cand.bits[bit_idx] == sib_bit {
+          if bits_equal_prefix(cand.bits, target_bits, bit_idx) {
+            let found_sib = true
+            let sib_hash = cand.hash
+          }
+        }
+      }
+    }
+    if found_sib {
+      let siblings = list_push(siblings, ProofSibling {
+        level: h,
+        hash: sib_hash,
+      })
+    }
+
+    // Advance level to h + 1
+    let next_level : List<LevelNode> = []
+    let idx = 0
+    while idx < cur_len {
+      let cur = level[idx]
+      let bit = cur.bits[bit_idx]
+      if bit == 0 {
+        let has_sibling = false
+        if idx + 1 < cur_len {
+          let nxt = level[idx + 1]
+          if nxt.bits[bit_idx] == 1 {
+            if bits_equal_prefix(cur.bits, nxt.bits, bit_idx) {
+              let has_sibling = true
+            }
+          }
+        }
+        if has_sibling {
+          let nxt = level[idx + 1]
+          let next_level = list_push(next_level, LevelNode {
+            bits: cur.bits,
+            hash: hash_pair(cur.hash, nxt.hash),
+          })
+          let idx = idx + 2
+        } else {
+          let next_level = list_push(next_level, LevelNode {
+            bits: cur.bits,
+            hash: hash_pair(cur.hash, m.defaults[h]),
+          })
+          let idx = idx + 1
+        }
+      } else {
+        let next_level = list_push(next_level, LevelNode {
+          bits: cur.bits,
+          hash: hash_pair(m.defaults[h], cur.hash),
+        })
+        let idx = idx + 1
+      }
+    }
+    let level = next_level
+  }
+
+  return SmtProof {
+    key: key,
+    key_hash: kh,
+    included: included,
+    val: val,
+    siblings: siblings,
+    root_hash: m.root_hash,
+  }
+}
+
+/// Verify an inclusion or non-inclusion `SmtProof` against `expected_root`.
+pub fn smt_verify_proof(proof: SmtProof, expected_root: String) : Bool {
+  if proof.root_hash != expected_root {
+    return false
+  }
+  let defaults = smt_default_hashes()
+  let bits = digest_to_bits(proof.key_hash)
+  let cur_hash = if proof.included {
+    compute_leaf_hash(proof.key_hash, proof.val)
+  } else {
+    defaults[0]
+  }
+  let sib_idx = 0
+  let sn = proof.siblings.len()
+  for h in 0..256 {
+    let sib_hash = defaults[h]
+    if sib_idx < sn {
+      if proof.siblings[sib_idx].level == h {
+        let sib_hash = proof.siblings[sib_idx].hash
+        let sib_idx = sib_idx + 1
+      }
+    }
+    let bit_idx = 255 - h
+    if bits[bit_idx] == 0 {
+      let cur_hash = hash_pair(cur_hash, sib_hash)
+    } else {
+      let cur_hash = hash_pair(sib_hash, cur_hash)
+    }
+  }
+  return cur_hash == expected_root
+}
+
+/// Build an aggregated `SmtMultiProof` over multiple `keys`, deduplicating shared sibling nodes.
+pub fn smt_build_multiproof(m: SparseMerkleMap, keys: List<String>) : SmtMultiProof {
+  let targets : List<MultiProofTarget> = []
+  let node_map : Map<String, MultiProofNode> = map_empty()
+  let kn = keys.len()
+  for i in 0..kn {
+    let k = keys[i]
+    let p = smt_prove(m, k)
+    let targets = list_push(targets, MultiProofTarget {
+      key: k,
+      key_hash: p.key_hash,
+      included: p.included,
+      val: p.val,
+    })
+    let bits = digest_to_bits(p.key_hash)
+    let sn = p.siblings.len()
+    for j in 0..sn {
+      let sib = p.siblings[j]
+      let bit_idx = 255 - sib.level
+      let sib_bit = 1 - bits[bit_idx]
+      let pfx = prefix_key(bits, bit_idx) + if sib_bit == 0 { "0" } else { "1" }
+      let map_key = hash_state(sib.level) + ":" + pfx
+      let node_map = map_insert(node_map, map_key, MultiProofNode {
+        level: sib.level,
+        prefix: pfx,
+        hash: sib.hash,
+      })
+    }
+  }
+  return SmtMultiProof {
+    targets: targets,
+    nodes: map_values(node_map),
+    root_hash: m.root_hash,
+  }
+}
+
+/// Verify all targets in an aggregated `SmtMultiProof` against `expected_root`.
+pub fn smt_verify_multiproof(mp: SmtMultiProof, expected_root: String) : Bool {
+  if mp.root_hash != expected_root {
+    return false
+  }
+  let defaults = smt_default_hashes()
+  let node_lookup : Map<String, String> = map_empty()
+  let nn = mp.nodes.len()
+  for i in 0..nn {
+    let nd = mp.nodes[i]
+    let map_key = hash_state(nd.level) + ":" + nd.prefix
+    let node_lookup = map_insert(node_lookup, map_key, nd.hash)
+  }
+
+  let tn = mp.targets.len()
+  for i in 0..tn {
+    let t = mp.targets[i]
+    let bits = digest_to_bits(t.key_hash)
+    let cur_hash = if t.included {
+      compute_leaf_hash(t.key_hash, t.val)
+    } else {
+      defaults[0]
+    }
+    for h in 0..256 {
+      let bit_idx = 255 - h
+      let sib_bit = 1 - bits[bit_idx]
+      let pfx = prefix_key(bits, bit_idx) + if sib_bit == 0 { "0" } else { "1" }
+      let map_key = hash_state(h) + ":" + pfx
+      let sib_hash = match map_lookup(node_lookup, map_key) {
+        Option::Some(v) => v,
+        Option::None => defaults[h],
+      }
+      if bits[bit_idx] == 0 {
+        let cur_hash = hash_pair(cur_hash, sib_hash)
+      } else {
+        let cur_hash = hash_pair(sib_hash, cur_hash)
+      }
+    }
+    if cur_hash != expected_root {
+      return false
+    }
+  }
+  return true
+}
+
+/// Verify structural invariants of `SparseMerkleMap` (sorted unique `key_hash` and valid root).
+pub fn smt_invariants_hold(m: SparseMerkleMap) : Bool {
+  if m.tick < 0 || m.defaults.len() != 257 {
+    return false
+  }
+  let n = m.leaves.len()
+  for i in 0..n {
+    if i > 0 {
+      if m.leaves[i].key_hash <= m.leaves[i - 1].key_hash {
+        return false
+      }
+    }
+    if m.leaves[i].bits.len() != 256 {
+      return false
+    }
+  }
+  return fold_sparse_root(m.leaves, m.defaults) == m.root_hash
+}

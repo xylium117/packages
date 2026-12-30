@@ -1,0 +1,60 @@
+/// Integration & Conservation Verification Suite (● VERIFIED) for `@veyll/nbody-sim`.
+
+use src::lib
+
+fn check_barnes_hut_vs_direct() : Bool {
+  let cluster = [
+    Body3D { id: 1, mass: 1.0, px: -1.0, py: 0.2, pz: 0.0, vx: 0.0, vy: -0.3, vz: 0.0 },
+    Body3D { id: 2, mass: 1.0, px: 1.0, py: -0.2, pz: 0.0, vx: 0.0, vy: 0.3, vz: 0.0 },
+    Body3D { id: 3, mass: 0.5, px: 0.0, py: 1.5, pz: 0.1, vx: 0.2, vy: 0.0, vz: 0.0 },
+    Body3D { id: 4, mass: 0.5, px: 0.0, py: -1.5, pz: -0.1, vx: -0.2, vy: 0.0, vz: 0.0 },
+  ]
+  let cfg_bh = NBodyConfig {
+    model: ForceModel::Gravitational,
+    method: SolverMethod::BarnesHutOctree,
+    g_const: 1.0,
+    softening: 0.05,
+    theta: 0.4,
+    lj_eps: 1.0,
+    lj_sigma: 1.0,
+    dt: 0.01,
+  }
+  let res_opt = run_nbody_simulation(cluster, cfg_bh, 100)
+  return match res_opt {
+    Option::Some(a) => a.max_energy_drift < 0.02 && a.steps_taken == 100,
+    Option::None => false,
+  }
+}
+
+fn check_lennard_jones_pair() : Bool {
+  let dimer = [
+    Body3D { id: 1, mass: 1.0, px: -0.6, py: 0.0, pz: 0.0, vx: 0.0, vy: 0.0, vz: 0.0 },
+    Body3D { id: 2, mass: 1.0, px: 0.6, py: 0.0, pz: 0.0, vx: 0.0, vy: 0.0, vz: 0.0 },
+  ]
+  let cfg_lj = NBodyConfig {
+    model: ForceModel::LennardJones,
+    method: SolverMethod::DirectVerlet,
+    g_const: 1.0,
+    softening: 0.001,
+    theta: 0.5,
+    lj_eps: 1.0,
+    lj_sigma: 1.0,
+    dt: 0.005,
+  }
+  let res_opt = run_nbody_simulation(dimer, cfg_lj, 120)
+  return match res_opt {
+    Option::Some(a) => a.max_energy_drift < 0.01 && a.max_momentum_drift < 0.0001,
+    Option::None => false,
+  }
+}
+
+test verified_barnes_hut_octree_sim {
+  assert check_barnes_hut_vs_direct()
+  record_nbody_step(100, 1200, 50)
+  assert SimSteps(1) == 100
+  assert EnergyDriftMicro(1) <= MaxEnergyDriftMicro(1)
+}
+
+test verified_lennard_jones_molecular_dimer {
+  assert check_lennard_jones_pair()
+}

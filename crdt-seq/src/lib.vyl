@@ -1,0 +1,1176 @@
+/// `@veyll/crdt-seq` — Collaborative Sequence & Rich-Text CRDTs (Strand).
+///
+/// Implements:
+/// - `RgaDoc` (Replicated Growable Array)
+/// - `YataDoc` (YATA sequence CRDT with originLeft/originRight conflict resolution)
+/// - `LseqDoc` (LSEQ variable-depth path allocation CRDT)
+/// - `FugueDoc` (Fugue maximal non-interleaving tree-based sequence CRDT)
+/// - `RichRgaDoc` with formatting marks, inverse-op undo/redo, and stable cursor-anchor mapping
+
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state VisibleLen(t) : Int = 0
+state TotalNodes(t) : Int = 0
+state UndoDepth(t) : Int = 0
+state SeqLamport(t) : Int = 1
+
+constraint NonNegativeVisibleLen {
+  forall t: VisibleLen(t) >= 0
+}
+
+constraint NonNegativeSeqNodes {
+  forall t: TotalNodes(t) >= VisibleLen(t)
+}
+
+constraint NonNegativeUndoDepth {
+  forall t: UndoDepth(t) >= 0
+}
+
+constraint PositiveSeqLamport {
+  forall t: SeqLamport(t) >= 1
+}
+
+branch seq_insert_char(count: Int) {
+  commit ~> VisibleLen(t + 1) = VisibleLen(t) + count
+  commit ~> TotalNodes(t + 1) = TotalNodes(t) + count
+  commit ~> UndoDepth(t + 1) = UndoDepth(t) + 1
+  commit ~> SeqLamport(t + 1) = SeqLamport(t) + 1
+  revert ~> VisibleLen(t + 1) = VisibleLen(t)
+  revert ~> TotalNodes(t + 1) = TotalNodes(t)
+  revert ~> UndoDepth(t + 1) = UndoDepth(t)
+  revert ~> SeqLamport(t + 1) = SeqLamport(t)
+}
+
+branch seq_delete_char(count: Int) {
+  commit ~> VisibleLen(t + 1) = VisibleLen(t) - count
+  commit ~> UndoDepth(t + 1) = UndoDepth(t) + 1
+  commit ~> SeqLamport(t + 1) = SeqLamport(t) + 1
+  revert ~> VisibleLen(t + 1) = VisibleLen(t)
+  revert ~> UndoDepth(t + 1) = UndoDepth(t)
+  revert ~> SeqLamport(t + 1) = SeqLamport(t)
+}
+
+// ── RGA (Replicated Growable Array) ────────────────────────────────────────
+
+pub struct RgaId {
+  clock: Int,
+  replica: String,
+}
+
+pub struct RgaNode {
+  id: RgaId,
+  parent: Option<RgaId>,
+  val: String,
+  deleted: Bool,
+}
+
+pub struct RgaDoc {
+  nodes: List<RgaNode>,
+  clock: Int,
+}
+
+fn rga_id_eq(a: RgaId, b: RgaId) : Bool {
+  if a.clock != b.clock {
+    return false
+  }
+  return a.replica == b.replica
+}
+
+fn rga_id_gt(a: RgaId, b: RgaId) : Bool {
+  if a.clock > b.clock {
+    return true
+  }
+  if a.clock < b.clock {
+    return false
+  }
+  return a.replica > b.replica
+}
+
+fn rga_opt_id_eq(a: Option<RgaId>, b: Option<RgaId>) : Bool {
+  return match a {
+    Option::None => match b { Option::None => true, Option::Some(_) => false },
+    Option::Some(x) => match b { Option::None => false, Option::Some(y) => rga_id_eq(x, y) },
+  }
+}
+
+pub fn rga_new() : RgaDoc {
+  return RgaDoc { nodes: [], clock: 0 }
+}
+
+fn rga_find_idx(nodes: List<RgaNode>, id: RgaId) : Int {
+  let n = nodes.len()
+  for i in 0..n {
+    if rga_id_eq(nodes[i].id, id) {
+      return i
+    }
+  }
+  return -1
+}
+
+fn rga_visible_to_node_idx(nodes: List<RgaNode>, vis_idx: Int) : Int {
+  let vis = 0
+  let n = nodes.len()
+  for i in 0..n {
+    if !nodes[i].deleted {
+      if vis == vis_idx {
+        return i
+      }
+      let vis = vis + 1
+    }
+  }
+  return -1
+}
+
+pub fn rga_apply_insert(doc: RgaDoc, node: RgaNode) : RgaDoc {
+  if rga_find_idx(doc.nodes, node.id) >= 0 {
+    return doc
+  }
+  let start_idx = match node.parent {
+    Option::None => 0,
+    Option::Some(pid) => {
+      let p = rga_find_idx(doc.nodes, pid)
+      if p < 0 { doc.nodes.len() } else { p + 1 }
+    },
+  }
+  let pos = start_idx
+  let n = doc.nodes.len()
+  let scanning = true
+  for i in start_idx..n {
+    if scanning {
+      let cur = doc.nodes[i]
+      if rga_opt_id_eq(cur.parent, node.parent) {
+        if rga_id_gt(cur.id, node.id) {
+          let pos = i + 1
+        } else {
+          let scanning = false
+        }
+      } else {
+        // Skip descendants of skipped siblings
+        if rga_id_gt(cur.id, node.id) {
+          let pos = i + 1
+        } else {
+          let scanning = false
+        }
+      }
+    }
+  }
+  let prefix = list_slice(doc.nodes, 0, pos)
+  let suffix = list_slice(doc.nodes, pos, n)
+  let next_nodes = list_concat(list_push(prefix, node), suffix)
+  let next_clock = if node.id.clock > doc.clock { node.id.clock } else { doc.clock }
+  return RgaDoc { nodes: next_nodes, clock: next_clock }
+}
+
+pub fn rga_insert_at(doc: RgaDoc, vis_idx: Int, val: String, replica: String) : (RgaDoc, RgaId) {
+  let parent : Option<RgaId> = if vis_idx <= 0 {
+    Option::None
+  } else {
+    let p_node_idx = rga_visible_to_node_idx(doc.nodes, vis_idx - 1)
+    if p_node_idx >= 0 {
+      Option::Some(doc.nodes[p_node_idx].id)
+    } else {
+      let n = doc.nodes.len()
+      if n > 0 { Option::Some(doc.nodes[n - 1].id) } else { Option::None }
+    }
+  }
+  let next_clk = doc.clock + 1
+  let nid = RgaId { clock: next_clk, replica: replica }
+  let node = RgaNode { id: nid, parent: parent, val: val, deleted: false }
+  return (rga_apply_insert(doc, node), nid)
+}
+
+pub fn rga_delete_at(doc: RgaDoc, vis_idx: Int) : RgaDoc {
+  let idx = rga_visible_to_node_idx(doc.nodes, vis_idx)
+  if idx < 0 {
+    return doc
+  }
+  let old = doc.nodes[idx]
+  let upd = RgaNode { id: old.id, parent: old.parent, val: old.val, deleted: true }
+  return RgaDoc { nodes: list_set(doc.nodes, idx, upd), clock: doc.clock }
+}
+
+pub fn rga_merge(a: RgaDoc, b: RgaDoc) : RgaDoc {
+  let out = a
+  let nb = b.nodes.len()
+  for i in 0..nb {
+    let bn = b.nodes[i]
+    let existing = rga_find_idx(out.nodes, bn.id)
+    if existing < 0 {
+      let out = rga_apply_insert(out, bn)
+    } else {
+      if bn.deleted {
+        let cur = out.nodes[existing]
+        if !cur.deleted {
+          let upd = RgaNode { id: cur.id, parent: cur.parent, val: cur.val, deleted: true }
+          let out = RgaDoc { nodes: list_set(out.nodes, existing, upd), clock: out.clock }
+        }
+      }
+    }
+  }
+  return out
+}
+
+pub fn rga_to_text(doc: RgaDoc) : String {
+  let acc = ""
+  let n = doc.nodes.len()
+  for i in 0..n {
+    if !doc.nodes[i].deleted {
+      let acc = acc + doc.nodes[i].val
+    }
+  }
+  return acc
+}
+
+// ── YATA (Yet Another Transformation Approach) ─────────────────────────────
+
+pub struct YataId {
+  replica: String,
+  seq: Int,
+}
+
+pub struct YataItem {
+  id: YataId,
+  origin_left: Option<YataId>,
+  origin_right: Option<YataId>,
+  val: String,
+  deleted: Bool,
+}
+
+pub struct YataDoc {
+  items: List<YataItem>,
+  seqs: Map<String, Int>,
+}
+
+fn yata_id_eq(a: YataId, b: YataId) : Bool {
+  if a.seq != b.seq {
+    return false
+  }
+  return a.replica == b.replica
+}
+
+fn yata_find_idx(items: List<YataItem>, id: YataId) : Int {
+  let n = items.len()
+  for i in 0..n {
+    if yata_id_eq(items[i].id, id) {
+      return i
+    }
+  }
+  return -1
+}
+
+pub fn yata_new() : YataDoc {
+  return YataDoc { items: [], seqs: map_empty() }
+}
+
+pub fn yata_apply_insert(doc: YataDoc, item: YataItem) : YataDoc {
+  if yata_find_idx(doc.items, item.id) >= 0 {
+    return doc
+  }
+  let n = doc.items.len()
+  let left_idx = match item.origin_left {
+    Option::None => -1,
+    Option::Some(lid) => yata_find_idx(doc.items, lid),
+  }
+  let right_idx = match item.origin_right {
+    Option::None => n,
+    Option::Some(rid) => {
+      let r = yata_find_idx(doc.items, rid)
+      if r < 0 { n } else { r }
+    },
+  }
+  let dest = left_idx + 1
+  let scanning = true
+  for i in (left_idx + 1)..right_idx {
+    if scanning {
+      let o = doc.items[i]
+      let o_left = match o.origin_left {
+        Option::None => -1,
+        Option::Some(olid) => yata_find_idx(doc.items, olid),
+      }
+      let o_right = match o.origin_right {
+        Option::None => n,
+        Option::Some(orid) => {
+          let r = yata_find_idx(doc.items, orid)
+          if r < 0 { n } else { r }
+        },
+      }
+      if o_left < left_idx {
+        let scanning = false
+      } else {
+        if o_left == left_idx {
+          if o.id.replica < item.id.replica {
+            let dest = i + 1
+          } else {
+            if o.id.replica == item.id.replica {
+              if o_right <= right_idx {
+                let dest = i + 1
+              } else {
+                let scanning = false
+              }
+            } else {
+              let scanning = false
+            }
+          }
+        } else {
+          let dest = i + 1
+        }
+      }
+    }
+  }
+  let prefix = list_slice(doc.items, 0, dest)
+  let suffix = list_slice(doc.items, dest, n)
+  let next_items = list_concat(list_push(prefix, item), suffix)
+  let cur_seq = map_get_or_int(doc.seqs, item.id.replica, 0)
+  let next_seq = if item.id.seq > cur_seq { item.id.seq } else { cur_seq }
+  return YataDoc {
+    items: next_items,
+    seqs: map_insert(doc.seqs, item.id.replica, next_seq),
+  }
+}
+
+pub fn yata_insert_at(doc: YataDoc, vis_idx: Int, val: String, replica: String) : YataDoc {
+  let vis_indices : List<Int> = []
+  let n = doc.items.len()
+  for i in 0..n {
+    if !doc.items[i].deleted {
+      let vis_indices = list_push(vis_indices, i)
+    }
+  }
+  let nv = vis_indices.len()
+  let clamped = if vis_idx < 0 { 0 } else { if vis_idx > nv { nv } else { vis_idx } }
+  let ol : Option<YataId> = if clamped > 0 {
+    Option::Some(doc.items[vis_indices[clamped - 1]].id)
+  } else {
+    Option::None
+  }
+  let or : Option<YataId> = if clamped < nv {
+    Option::Some(doc.items[vis_indices[clamped]].id)
+  } else {
+    Option::None
+  }
+  let seq = map_get_or_int(doc.seqs, replica, 0) + 1
+  let item = YataItem {
+    id: YataId { replica: replica, seq: seq },
+    origin_left: ol,
+    origin_right: or,
+    val: val,
+    deleted: false,
+  }
+  return yata_apply_insert(doc, item)
+}
+
+pub fn yata_delete_at(doc: YataDoc, vis_idx: Int) : YataDoc {
+  let vis = 0
+  let n = doc.items.len()
+  for i in 0..n {
+    if !doc.items[i].deleted {
+      if vis == vis_idx {
+        let old = doc.items[i]
+        let upd = YataItem {
+          id: old.id,
+          origin_left: old.origin_left,
+          origin_right: old.origin_right,
+          val: old.val,
+          deleted: true,
+        }
+        return YataDoc { items: list_set(doc.items, i, upd), seqs: doc.seqs }
+      }
+      let vis = vis + 1
+    }
+  }
+  return doc
+}
+
+pub fn yata_merge(a: YataDoc, b: YataDoc) : YataDoc {
+  let out = a
+  let nb = b.items.len()
+  for i in 0..nb {
+    let bi = b.items[i]
+    let idx = yata_find_idx(out.items, bi.id)
+    if idx < 0 {
+      let out = yata_apply_insert(out, bi)
+    } else {
+      if bi.deleted {
+        let cur = out.items[idx]
+        if !cur.deleted {
+          let upd = YataItem {
+            id: cur.id,
+            origin_left: cur.origin_left,
+            origin_right: cur.origin_right,
+            val: cur.val,
+            deleted: true,
+          }
+          let out = YataDoc { items: list_set(out.items, idx, upd), seqs: out.seqs }
+        }
+      }
+    }
+  }
+  return out
+}
+
+pub fn yata_to_text(doc: YataDoc) : String {
+  let acc = ""
+  let n = doc.items.len()
+  for i in 0..n {
+    if !doc.items[i].deleted {
+      let acc = acc + doc.items[i].val
+    }
+  }
+  return acc
+}
+
+// ── LSEQ (Adaptive Variable-Depth Path Allocation CRDT) ────────────────────
+
+pub struct LseqElem {
+  path: List<Int>,
+  replica: String,
+  seq: Int,
+  val: String,
+  deleted: Bool,
+}
+
+pub struct LseqDoc {
+  elems: List<LseqElem>,
+  seqs: Map<String, Int>,
+}
+
+fn lseq_cmp(a: LseqElem, b: LseqElem) : Int {
+  let na = a.path.len()
+  let nb = b.path.len()
+  let m = if na < nb { na } else { nb }
+  for i in 0..m {
+    if a.path[i] < b.path[i] {
+      return -1
+    }
+    if a.path[i] > b.path[i] {
+      return 1
+    }
+  }
+  if na < nb {
+    return -1
+  }
+  if na > nb {
+    return 1
+  }
+  if a.replica < b.replica {
+    return -1
+  }
+  if a.replica > b.replica {
+    return 1
+  }
+  if a.seq < b.seq {
+    return -1
+  }
+  if a.seq > b.seq {
+    return 1
+  }
+  return 0
+}
+
+fn lseq_alloc_path(p: List<Int>, q: List<Int>) : List<Int> {
+  let out : List<Int> = []
+  let depth = 0
+  let base = 32
+  for step in 0..12 {
+    let pd = if depth < p.len() { p[depth] } else { 0 }
+    let qd = if depth < q.len() { q[depth] } else { base }
+    if qd - pd > 1 {
+      // Boundary+ on even depth, Boundary- on odd depth
+      let step_size = min(4, qd - pd - 1)
+      let chosen = if (depth % 2) == 0 {
+        pd + 1
+      } else {
+        qd - step_size
+      }
+      return list_push(out, chosen)
+    }
+    let out = list_push(out, pd)
+    let depth = depth + 1
+    let base = base * 2
+  }
+  return list_push(out, 1)
+}
+
+pub fn lseq_new() : LseqDoc {
+  return LseqDoc { elems: [], seqs: map_empty() }
+}
+
+pub fn lseq_insert_elem(doc: LseqDoc, elem: LseqElem) : LseqDoc {
+  let n = doc.elems.len()
+  let pos = n
+  let found_dup = false
+  let done = false
+  for i in 0..n {
+    if !done {
+      let c = lseq_cmp(elem, doc.elems[i])
+      if c == 0 {
+        let found_dup = true
+        let done = true
+      } else {
+        if c < 0 {
+          let pos = i
+          let done = true
+        }
+      }
+    }
+  }
+  if found_dup {
+    return doc
+  }
+  let prefix = list_slice(doc.elems, 0, pos)
+  let suffix = list_slice(doc.elems, pos, n)
+  let next_elems = list_concat(list_push(prefix, elem), suffix)
+  let cur_seq = map_get_or_int(doc.seqs, elem.replica, 0)
+  let next_seq = if elem.seq > cur_seq { elem.seq } else { cur_seq }
+  return LseqDoc {
+    elems: next_elems,
+    seqs: map_insert(doc.seqs, elem.replica, next_seq),
+  }
+}
+
+pub fn lseq_insert_at(doc: LseqDoc, vis_idx: Int, val: String, replica: String) : LseqDoc {
+  let vis_indices : List<Int> = []
+  let n = doc.elems.len()
+  for i in 0..n {
+    if !doc.elems[i].deleted {
+      let vis_indices = list_push(vis_indices, i)
+    }
+  }
+  let nv = vis_indices.len()
+  let clamped = if vis_idx < 0 { 0 } else { if vis_idx > nv { nv } else { vis_idx } }
+  let left_p = if clamped > 0 { doc.elems[vis_indices[clamped - 1]].path } else { [0] }
+  let right_p = if clamped < nv { doc.elems[vis_indices[clamped]].path } else { [32] }
+  let new_path = lseq_alloc_path(left_p, right_p)
+  let seq = map_get_or_int(doc.seqs, replica, 0) + 1
+  let elem = LseqElem { path: new_path, replica: replica, seq: seq, val: val, deleted: false }
+  return lseq_insert_elem(doc, elem)
+}
+
+pub fn lseq_delete_at(doc: LseqDoc, vis_idx: Int) : LseqDoc {
+  let vis = 0
+  let n = doc.elems.len()
+  for i in 0..n {
+    if !doc.elems[i].deleted {
+      if vis == vis_idx {
+        let old = doc.elems[i]
+        let upd = LseqElem { path: old.path, replica: old.replica, seq: old.seq, val: old.val, deleted: true }
+        return LseqDoc { elems: list_set(doc.elems, i, upd), seqs: doc.seqs }
+      }
+      let vis = vis + 1
+    }
+  }
+  return doc
+}
+
+pub fn lseq_merge(a: LseqDoc, b: LseqDoc) : LseqDoc {
+  let out = a
+  let nb = b.elems.len()
+  for i in 0..nb {
+    let be = b.elems[i]
+    let out = lseq_insert_elem(out, be)
+    if be.deleted {
+      let n = out.elems.len()
+      for j in 0..n {
+        if lseq_cmp(out.elems[j], be) == 0 {
+          if !out.elems[j].deleted {
+            let cur = out.elems[j]
+            let upd = LseqElem { path: cur.path, replica: cur.replica, seq: cur.seq, val: cur.val, deleted: true }
+            let out = LseqDoc { elems: list_set(out.elems, j, upd), seqs: out.seqs }
+          }
+        }
+      }
+    }
+  }
+  return out
+}
+
+pub fn lseq_to_text(doc: LseqDoc) : String {
+  let acc = ""
+  let n = doc.elems.len()
+  for i in 0..n {
+    if !doc.elems[i].deleted {
+      let acc = acc + doc.elems[i].val
+    }
+  }
+  return acc
+}
+
+// ── Fugue (Maximal Non-Interleaving Tree-Based Sequence CRDT) ──────────────
+
+pub enum FugueSide {
+  Left,
+  Right,
+}
+
+pub struct FugueId {
+  replica: String,
+  seq: Int,
+}
+
+pub struct FugueNode {
+  id: FugueId,
+  parent: Option<FugueId>,
+  side: FugueSide,
+  val: String,
+  deleted: Bool,
+}
+
+pub struct FugueDoc {
+  nodes: List<FugueNode>,
+  seqs: Map<String, Int>,
+}
+
+fn fugue_id_eq(a: FugueId, b: FugueId) : Bool {
+  if a.seq != b.seq {
+    return false
+  }
+  return a.replica == b.replica
+}
+
+fn fugue_opt_id_eq(a: Option<FugueId>, b: Option<FugueId>) : Bool {
+  return match a {
+    Option::None => match b { Option::None => true, Option::Some(_) => false },
+    Option::Some(x) => match b { Option::None => false, Option::Some(y) => fugue_id_eq(x, y) },
+  }
+}
+
+fn fugue_id_lt(a: FugueId, b: FugueId) : Bool {
+  if a.replica < b.replica {
+    return true
+  }
+  if a.replica > b.replica {
+    return false
+  }
+  return a.seq < b.seq
+}
+
+pub fn fugue_new() : FugueDoc {
+  return FugueDoc { nodes: [], seqs: map_empty() }
+}
+
+fn fugue_has_node(nodes: List<FugueNode>, id: FugueId) : Bool {
+  let n = nodes.len()
+  for i in 0..n {
+    if fugue_id_eq(nodes[i].id, id) {
+      return true
+    }
+  }
+  return false
+}
+
+fn fugue_has_right_child(nodes: List<FugueNode>, pid: FugueId) : Bool {
+  let n = nodes.len()
+  for i in 0..n {
+    let nd = nodes[i]
+    let is_rc = match nd.parent {
+      Option::Some(p) => if fugue_id_eq(p, pid) {
+        match nd.side { FugueSide::Right => true, FugueSide::Left => false }
+      } else {
+        false
+      },
+      Option::None => false,
+    }
+    if is_rc {
+      return true
+    }
+  }
+  return false
+}
+
+fn fugue_sort_nodes_by_id(xs: List<FugueNode>) : List<FugueNode> {
+  let out = xs
+  let n = out.len()
+  for i in 0..n {
+    for j in (i + 1)..n {
+      if fugue_id_lt(out[j].id, out[i].id) {
+        let tmp = out[i]
+        let out = list_set(out, i, out[j])
+        let out = list_set(out, j, tmp)
+      }
+    }
+  }
+  return out
+}
+
+fn fugue_inorder_rec(nodes: List<FugueNode>, parent_opt: Option<FugueId>, depth_rem: Int) : List<FugueNode> {
+  if depth_rem <= 0 {
+    return []
+  }
+  let left_kids : List<FugueNode> = []
+  let right_kids : List<FugueNode> = []
+  let n = nodes.len()
+  for i in 0..n {
+    let nd = nodes[i]
+    if fugue_opt_id_eq(nd.parent, parent_opt) {
+      match nd.side {
+        FugueSide::Left => { let left_kids = list_push(left_kids, nd) },
+        FugueSide::Right => { let right_kids = list_push(right_kids, nd) },
+      }
+    }
+  }
+  let left_sorted = fugue_sort_nodes_by_id(left_kids)
+  let right_sorted = fugue_sort_nodes_by_id(right_kids)
+  let out : List<FugueNode> = []
+  let nl = left_sorted.len()
+  for i in 0..nl {
+    let ch = left_sorted[i]
+    let sub = fugue_inorder_rec(nodes, Option::Some(ch.id), depth_rem - 1)
+    let out = list_concat(out, sub)
+  }
+  // Self is emitted by caller; for root (None), emit right_sorted
+  let nr = right_sorted.len()
+  for i in 0..nr {
+    let ch = right_sorted[i]
+    let sub_left = fugue_inorder_left_only(nodes, ch.id, depth_rem - 1)
+    let out = list_concat(out, sub_left)
+    let out = list_push(out, ch)
+    let sub_right = fugue_inorder_right_only(nodes, ch.id, depth_rem - 1)
+    let out = list_concat(out, sub_right)
+  }
+  return out
+}
+
+fn fugue_inorder_left_only(nodes: List<FugueNode>, pid: FugueId, depth_rem: Int) : List<FugueNode> {
+  if depth_rem <= 0 {
+    return []
+  }
+  let left_kids : List<FugueNode> = []
+  let n = nodes.len()
+  for i in 0..n {
+    let nd = nodes[i]
+    if fugue_opt_id_eq(nd.parent, Option::Some(pid)) {
+      let is_l = match nd.side { FugueSide::Left => true, FugueSide::Right => false }
+      if is_l {
+        let left_kids = list_push(left_kids, nd)
+      }
+    }
+  }
+  let sorted = fugue_sort_nodes_by_id(left_kids)
+  let out : List<FugueNode> = []
+  let nl = sorted.len()
+  for i in 0..nl {
+    let ch = sorted[i]
+    let out = list_concat(out, fugue_inorder_left_only(nodes, ch.id, depth_rem - 1))
+    let out = list_push(out, ch)
+    let out = list_concat(out, fugue_inorder_right_only(nodes, ch.id, depth_rem - 1))
+  }
+  return out
+}
+
+fn fugue_inorder_right_only(nodes: List<FugueNode>, pid: FugueId, depth_rem: Int) : List<FugueNode> {
+  if depth_rem <= 0 {
+    return []
+  }
+  let right_kids : List<FugueNode> = []
+  let n = nodes.len()
+  for i in 0..n {
+    let nd = nodes[i]
+    if fugue_opt_id_eq(nd.parent, Option::Some(pid)) {
+      let is_r = match nd.side { FugueSide::Right => true, FugueSide::Left => false }
+      if is_r {
+        let right_kids = list_push(right_kids, nd)
+      }
+    }
+  }
+  let sorted = fugue_sort_nodes_by_id(right_kids)
+  let out : List<FugueNode> = []
+  let nr = sorted.len()
+  for i in 0..nr {
+    let ch = sorted[i]
+    let out = list_concat(out, fugue_inorder_left_only(nodes, ch.id, depth_rem - 1))
+    let out = list_push(out, ch)
+    let out = list_concat(out, fugue_inorder_right_only(nodes, ch.id, depth_rem - 1))
+  }
+  return out
+}
+
+fn fugue_linearize(doc: FugueDoc) : List<FugueNode> {
+  return fugue_inorder_rec(doc.nodes, Option::None, 64)
+}
+
+pub fn fugue_insert_at(doc: FugueDoc, vis_idx: Int, val: String, replica: String) : FugueDoc {
+  let lin = fugue_linearize(doc)
+  let vis_nodes : List<FugueNode> = []
+  let n = lin.len()
+  for i in 0..n {
+    if !lin[i].deleted {
+      let vis_nodes = list_push(vis_nodes, lin[i])
+    }
+  }
+  let nv = vis_nodes.len()
+  let clamped = if vis_idx < 0 { 0 } else { if vis_idx > nv { nv } else { vis_idx } }
+  let seq = map_get_or_int(doc.seqs, replica, 0) + 1
+  let nid = FugueId { replica: replica, seq: seq }
+
+  let parent_and_side : (Option<FugueId>, FugueSide) = if clamped == 0 {
+    if nv == 0 {
+      (Option::None, FugueSide::Right)
+    } else {
+      (Option::Some(vis_nodes[0].id), FugueSide::Left)
+    }
+  } else {
+    let left_id = vis_nodes[clamped - 1].id
+    if !fugue_has_right_child(doc.nodes, left_id) {
+      (Option::Some(left_id), FugueSide::Right)
+    } else {
+      if clamped < nv {
+        (Option::Some(vis_nodes[clamped].id), FugueSide::Left)
+      } else {
+        (Option::Some(left_id), FugueSide::Right)
+      }
+    }
+  }
+
+  let node = FugueNode {
+    id: nid,
+    parent: parent_and_side[0],
+    side: parent_and_side[1],
+    val: val,
+    deleted: false,
+  }
+  return FugueDoc {
+    nodes: list_push(doc.nodes, node),
+    seqs: map_insert(doc.seqs, replica, seq),
+  }
+}
+
+pub fn fugue_delete_at(doc: FugueDoc, vis_idx: Int) : FugueDoc {
+  let lin = fugue_linearize(doc)
+  let vis = 0
+  let target : Option<FugueId> = Option::None
+  let n = lin.len()
+  for i in 0..n {
+    if !lin[i].deleted {
+      if vis == vis_idx {
+        let target = Option::Some(lin[i].id)
+      }
+      let vis = vis + 1
+    }
+  }
+  return match target {
+    Option::None => doc,
+    Option::Some(tid) => {
+      let next_nodes = doc.nodes
+      let m = next_nodes.len()
+      for j in 0..m {
+        if fugue_id_eq(next_nodes[j].id, tid) {
+          let old = next_nodes[j]
+          let upd = FugueNode {
+            id: old.id,
+            parent: old.parent,
+            side: old.side,
+            val: old.val,
+            deleted: true,
+          }
+          let next_nodes = list_set(next_nodes, j, upd)
+        }
+      }
+      FugueDoc { nodes: next_nodes, seqs: doc.seqs }
+    },
+  }
+}
+
+pub fn fugue_merge(a: FugueDoc, b: FugueDoc) : FugueDoc {
+  let out_nodes = a.nodes
+  let out_seqs = a.seqs
+  let nb = b.nodes.len()
+  for i in 0..nb {
+    let bn = b.nodes[i]
+    if !fugue_has_node(out_nodes, bn.id) {
+      let out_nodes = list_push(out_nodes, bn)
+    } else {
+      if bn.deleted {
+        let m = out_nodes.len()
+        for j in 0..m {
+          if fugue_id_eq(out_nodes[j].id, bn.id) {
+            if !out_nodes[j].deleted {
+              let old = out_nodes[j]
+              let upd = FugueNode {
+                id: old.id,
+                parent: old.parent,
+                side: old.side,
+                val: old.val,
+                deleted: true,
+              }
+              let out_nodes = list_set(out_nodes, j, upd)
+            }
+          }
+        }
+      }
+    }
+    let cur_s = map_get_or_int(out_seqs, bn.id.replica, 0)
+    if bn.id.seq > cur_s {
+      let out_seqs = map_insert(out_seqs, bn.id.replica, bn.id.seq)
+    }
+  }
+  return FugueDoc { nodes: out_nodes, seqs: out_seqs }
+}
+
+pub fn fugue_to_text(doc: FugueDoc) : String {
+  let lin = fugue_linearize(doc)
+  let acc = ""
+  let n = lin.len()
+  for i in 0..n {
+    if !lin[i].deleted {
+      let acc = acc + lin[i].val
+    }
+  }
+  return acc
+}
+
+// ── Rich-Text Formatting Marks, Undo/Redo & Cursor Mapping (on RGA) ────────
+
+pub struct FormatMark {
+  mark_id: String,
+  kind: String,
+  start_id: RgaId,
+  end_id: RgaId,
+  active: Bool,
+  ts: Int,
+}
+
+pub enum EditOp {
+  InsertOp(RgaId),
+  DeleteOp(RgaId),
+  AddMarkOp(String),
+  RemoveMarkOp(String),
+}
+
+pub struct CursorAnchor {
+  target_id: Option<RgaId>,
+  bias_right: Bool,
+}
+
+pub struct RichRgaDoc {
+  rga: RgaDoc,
+  marks: List<FormatMark>,
+  undo_stack: List<EditOp>,
+  redo_stack: List<EditOp>,
+}
+
+pub fn rich_new() : RichRgaDoc {
+  return RichRgaDoc {
+    rga: rga_new(),
+    marks: [],
+    undo_stack: [],
+    redo_stack: [],
+  }
+}
+
+pub fn rich_insert_at(doc: RichRgaDoc, vis_idx: Int, val: String, replica: String) : RichRgaDoc {
+  let res = rga_insert_at(doc.rga, vis_idx, val, replica)
+  return RichRgaDoc {
+    rga: res[0],
+    marks: doc.marks,
+    undo_stack: list_push(doc.undo_stack, EditOp::InsertOp(res[1])),
+    redo_stack: [],
+  }
+}
+
+pub fn rich_delete_at(doc: RichRgaDoc, vis_idx: Int) : RichRgaDoc {
+  let nidx = rga_visible_to_node_idx(doc.rga.nodes, vis_idx)
+  if nidx < 0 {
+    return doc
+  }
+  let nid = doc.rga.nodes[nidx].id
+  return RichRgaDoc {
+    rga: rga_delete_at(doc.rga, vis_idx),
+    marks: doc.marks,
+    undo_stack: list_push(doc.undo_stack, EditOp::DeleteOp(nid)),
+    redo_stack: [],
+  }
+}
+
+pub fn rich_add_mark(
+doc: RichRgaDoc,
+mark_id: String,
+kind: String,
+start_vis: Int,
+end_vis: Int,
+ts: Int
+) : RichRgaDoc {
+  let s_idx = rga_visible_to_node_idx(doc.rga.nodes, start_vis)
+  let e_idx = rga_visible_to_node_idx(doc.rga.nodes, end_vis)
+  if s_idx < 0 || e_idx < 0 {
+    return doc
+  }
+  let mark = FormatMark {
+    mark_id: mark_id,
+    kind: kind,
+    start_id: doc.rga.nodes[s_idx].id,
+    end_id: doc.rga.nodes[e_idx].id,
+    active: true,
+    ts: ts,
+  }
+  return RichRgaDoc {
+    rga: doc.rga,
+    marks: list_push(doc.marks, mark),
+    undo_stack: list_push(doc.undo_stack, EditOp::AddMarkOp(mark_id)),
+    redo_stack: [],
+  }
+}
+
+pub fn rich_active_marks_at(doc: RichRgaDoc, vis_idx: Int) : List<String> {
+  let nidx = rga_visible_to_node_idx(doc.rga.nodes, vis_idx)
+  if nidx < 0 {
+    return []
+  }
+  let out : List<String> = []
+  let nm = doc.marks.len()
+  for i in 0..nm {
+    let mk = doc.marks[i]
+    if mk.active {
+      let s_pos = rga_find_idx(doc.rga.nodes, mk.start_id)
+      let e_pos = rga_find_idx(doc.rga.nodes, mk.end_id)
+      if s_pos >= 0 && e_pos >= 0 {
+        if nidx >= s_pos && nidx <= e_pos {
+          let out = list_push(out, mk.kind)
+        }
+      }
+    }
+  }
+  return out
+}
+
+fn set_node_deleted(rga: RgaDoc, id: RgaId, del: Bool) : RgaDoc {
+  let idx = rga_find_idx(rga.nodes, id)
+  if idx < 0 {
+    return rga
+  }
+  let old = rga.nodes[idx]
+  let upd = RgaNode { id: old.id, parent: old.parent, val: old.val, deleted: del }
+  return RgaDoc { nodes: list_set(rga.nodes, idx, upd), clock: rga.clock }
+}
+
+fn set_mark_active(marks: List<FormatMark>, mark_id: String, active: Bool) : List<FormatMark> {
+  let out = marks
+  let n = out.len()
+  for i in 0..n {
+    if out[i].mark_id == mark_id {
+      let old = out[i]
+      let upd = FormatMark {
+        mark_id: old.mark_id,
+        kind: old.kind,
+        start_id: old.start_id,
+        end_id: old.end_id,
+        active: active,
+        ts: old.ts,
+      }
+      let out = list_set(out, i, upd)
+    }
+  }
+  return out
+}
+
+pub fn rich_undo(doc: RichRgaDoc) : RichRgaDoc {
+  let popped = list_pop(doc.undo_stack)
+  return match popped {
+    Option::None => doc,
+    Option::Some(op) => {
+      let rest_undo = list_drop_last(doc.undo_stack)
+      let next_redo = list_push(doc.redo_stack, op)
+      match op {
+        EditOp::InsertOp(id) => RichRgaDoc {
+          rga: set_node_deleted(doc.rga, id, true),
+          marks: doc.marks,
+          undo_stack: rest_undo,
+          redo_stack: next_redo,
+        },
+        EditOp::DeleteOp(id) => RichRgaDoc {
+          rga: set_node_deleted(doc.rga, id, false),
+          marks: doc.marks,
+          undo_stack: rest_undo,
+          redo_stack: next_redo,
+        },
+        EditOp::AddMarkOp(mid) => RichRgaDoc {
+          rga: doc.rga,
+          marks: set_mark_active(doc.marks, mid, false),
+          undo_stack: rest_undo,
+          redo_stack: next_redo,
+        },
+        EditOp::RemoveMarkOp(mid) => RichRgaDoc {
+          rga: doc.rga,
+          marks: set_mark_active(doc.marks, mid, true),
+          undo_stack: rest_undo,
+          redo_stack: next_redo,
+        },
+      }
+    },
+  }
+}
+
+pub fn rich_redo(doc: RichRgaDoc) : RichRgaDoc {
+  let popped = list_pop(doc.redo_stack)
+  return match popped {
+    Option::None => doc,
+    Option::Some(op) => {
+      let rest_redo = list_drop_last(doc.redo_stack)
+      let next_undo = list_push(doc.undo_stack, op)
+      match op {
+        EditOp::InsertOp(id) => RichRgaDoc {
+          rga: set_node_deleted(doc.rga, id, false),
+          marks: doc.marks,
+          undo_stack: next_undo,
+          redo_stack: rest_redo,
+        },
+        EditOp::DeleteOp(id) => RichRgaDoc {
+          rga: set_node_deleted(doc.rga, id, true),
+          marks: doc.marks,
+          undo_stack: next_undo,
+          redo_stack: rest_redo,
+        },
+        EditOp::AddMarkOp(mid) => RichRgaDoc {
+          rga: doc.rga,
+          marks: set_mark_active(doc.marks, mid, true),
+          undo_stack: next_undo,
+          redo_stack: rest_redo,
+        },
+        EditOp::RemoveMarkOp(mid) => RichRgaDoc {
+          rga: doc.rga,
+          marks: set_mark_active(doc.marks, mid, false),
+          undo_stack: next_undo,
+          redo_stack: rest_redo,
+        },
+      }
+    },
+  }
+}
+
+/// Capture a stable CRDT cursor anchor at visible index `vis_idx`.
+pub fn rga_anchor_at(doc: RgaDoc, vis_idx: Int, bias_right: Bool) : CursorAnchor {
+  let nidx = rga_visible_to_node_idx(doc.nodes, vis_idx)
+  if nidx < 0 {
+    return CursorAnchor { target_id: Option::None, bias_right: bias_right }
+  }
+  return CursorAnchor { target_id: Option::Some(doc.nodes[nidx].id), bias_right: bias_right }
+}
+
+/// Resolve a `CursorAnchor` back to its current visible character offset after remote edits.
+pub fn rga_resolve_cursor(doc: RgaDoc, anchor: CursorAnchor) : Int {
+  let vis_total = 0
+  let n = doc.nodes.len()
+  for i in 0..n {
+    if !doc.nodes[i].deleted {
+      let vis_total = vis_total + 1
+    }
+  }
+  return match anchor.target_id {
+    Option::None => vis_total,
+    Option::Some(tid) => {
+      let idx = rga_find_idx(doc.nodes, tid)
+      if idx < 0 {
+        vis_total
+      } else {
+        let vis_before = 0
+        for i in 0..idx {
+          if !doc.nodes[i].deleted {
+            let vis_before = vis_before + 1
+          }
+        }
+        vis_before
+      }
+    },
+  }
+}

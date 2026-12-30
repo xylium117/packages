@@ -1,0 +1,99 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/escrow-laws`.
+
+use std::temporal
+use std::graph
+use std::collections
+use src::lib
+
+branch release_milestone_with_quorum(amt: Int, approvals: Int) {
+  commit ~> EscrowLocked(t + 1) = EscrowLocked(t) - amt
+  commit ~> EscrowReleased(t + 1) = EscrowReleased(t) + amt
+  commit ~> ReleaseApprovals(t + 1) = approvals
+  commit ~> CompletedMilestones(t + 1) = CompletedMilestones(t) + 1
+  revert ~> EscrowLocked(t + 1) = EscrowLocked(t)
+  revert ~> EscrowReleased(t + 1) = EscrowReleased(t)
+  revert ~> ReleaseApprovals(t + 1) = ReleaseApprovals(t)
+  revert ~> CompletedMilestones(t + 1) = CompletedMilestones(t)
+}
+
+test witness_temporal_milestone_release {
+  release_milestone_with_quorum(4000, 3)
+  assert EscrowLocked(1) == 6000
+  assert EscrowReleased(1) == 4000
+  assert EscrowLocked(1) + EscrowReleased(1) + EscrowRefunded(1) == EscrowDeposited(1)
+  assert CompletedMilestones(1) == 1
+}
+
+test witness_quorum_and_contract_conservation {
+  let c = EscrowContract {
+    contract_id: 1,
+    deposited_cents: 100000,
+    locked_cents: 60000,
+    released_cents: 40000,
+    refunded_cents: 0,
+    required_quorum: 2,
+    total_parties: 3,
+    expiry_tick: 100,
+    status: EscrowState::PartiallyReleased,
+  }
+  assert escrow_contract_conserved(c)
+  assert partial_release_conserved(100000, 0, 40000, 60000, 40000)
+
+  let votes = [
+    QuorumVote { voter_id: 1, role: PartyRole::Buyer, approved: true },
+    QuorumVote { voter_id: 2, role: PartyRole::Seller, approved: true },
+    QuorumVote { voter_id: 3, role: PartyRole::Arbiter, approved: false },
+  ]
+  assert quorum_satisfied(votes, 2, 3)
+}
+
+test witness_milestone_dag_and_readiness {
+  let m1 = Milestone { id: "design", amount_cents: 30000, completed: true }
+  let m2 = Milestone { id: "build", amount_cents: 50000, completed: false }
+  let m3 = Milestone { id: "audit", amount_cents: 20000, completed: false }
+  let g0 = graph_new()
+  let g1 = graph_add_edge(g0, "design", "build")
+  let g2 = graph_add_edge(g1, "build", "audit")
+  assert milestone_dag_valid([m1, m2, m3], g2, 100000)
+
+  let done = strset_insert(strset_new(), "design")
+  assert milestone_ready_to_release("build", done, g2)
+  assert !milestone_ready_to_release("audit", done, g2)
+}
+
+test witness_dispute_refund_arbitration_and_trajectory {
+  let d = DisputeRecord {
+    dispute_id: 7,
+    is_active: true,
+    freeze_start_tick: 20,
+    freeze_end_tick: 50,
+    disputed_cents: 60000,
+  }
+  assert dispute_freeze_active_at(d, 35)
+  assert !dispute_freeze_active_at(d, 55)
+
+  let c_exp = EscrowContract {
+    contract_id: 2,
+    deposited_cents: 50000,
+    locked_cents: 50000,
+    released_cents: 0,
+    refunded_cents: 0,
+    required_quorum: 2,
+    total_parties: 2,
+    expiry_tick: 100,
+    status: EscrowState::Funded,
+  }
+  assert auto_refund_eligible(c_exp, 100, false)
+  assert !auto_refund_eligible(c_exp, 99, false)
+  assert !auto_refund_eligible(c_exp, 100, true)
+
+  let arb = ArbitrationDecision {
+    ruling: ArbitrationRuling::SplitAward,
+    award_buyer_cents: 25000,
+    award_seller_cents: 35000,
+    arbiter_approvals: 2,
+    required_arbiter_quorum: 2,
+  }
+  assert arbitration_ruling_valid(arb, 60000)
+  assert escrow_trajectory_valid([10000, 6000, 0], [0, 4000, 10000], 10000)
+}

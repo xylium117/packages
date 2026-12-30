@@ -1,0 +1,38 @@
+/// Integration & Replay Verification Suite for `@veyll/anomaly-guard`.
+
+use src::lib
+
+fn check_ewma_cusum_mad_and_dedup() : Bool {
+  let cfg = GuardConfig {
+    window_size: 10,
+    alpha: 0.25,
+    ewma_threshold: 4.0,
+    cusum_k: 0.5,
+    cusum_h: 6.0,
+    mad_z_threshold: 3.0,
+    seasonal_period: 4,
+    seasonal_threshold: 4.0,
+    cooldown_ms: 1000,
+  }
+  let s0 = guard_new(cfg)
+  let s1 = ingest_sample(s0, 10.0, 100)
+  let s2 = ingest_sample(s1, 10.5, 200)
+  let s3 = ingest_sample(s2, 9.8, 300)
+  let s4 = ingest_sample(s3, 10.2, 400)
+  let s5 = ingest_sample(s4, 10.1, 500)
+  let s6 = ingest_sample(s5, 9.9, 600)
+  let s7 = ingest_sample(s6, 10.3, 700)
+  let alerts_before = len(s7.alerts)
+  let s8 = ingest_sample(s7, 25.0, 800)
+  let alerts_after_spike = len(s8.alerts)
+  let s9 = ingest_sample(s8, 26.0, 900)
+
+  return alerts_before == 0 &&
+    alerts_after_spike >= 2 &&
+    s9.suppressed_count >= 1 &&
+    len(s9.ring) == 9
+}
+
+test integration_multi_detector_and_cooldown_dedup {
+  assert check_ewma_cusum_mad_and_dedup()
+}

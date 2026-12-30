@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/rate-limits"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Token-bucket, leaky-bucket, GCRA, sliding-window log/counter, multi-tenant burst sharing, and cooldown invariants across arbitrary tick resolutions."
+license = "MIT OR Apache-2.0"
+keywords = ["rate-limit", "token-bucket", "leaky-bucket", "gcra", "sliding-window", "multi-tenant"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+TokenBucketBounded = "forall t: BucketTokens(t) >= 0 && BucketTokens(t) <= BucketCapacity(t)"
+LeakyBucketBounded = "forall t: QueueLevel(t) >= 0 && QueueLevel(t) <= QueueCapacity(t)"
+GcraTatValid = "forall t: GcraTat(t) >= 0"
+SlidingWindowCap = "forall t: WindowRequests(t) <= WindowLimit(t)"
+TenantShareConserved = "forall t: SharedPoolUsed(t) <= SharedPoolCap(t)"
+TenantFloorGuaranteed = "forall t: TenantReserved(t) >= TenantMinQuota(t)"
+CooldownRespected = "forall t: CooldownViolation(t) == 0"
+RefillRateNonNegative = "forall t: RefillPerTick(t) >= 0"
+AcceptedCostNonNegative = "forall t: RequestCost(t) >= 0"
+BurstCeilingEnforced = "forall t: BurstUsed(t) <= BurstMax(t)"

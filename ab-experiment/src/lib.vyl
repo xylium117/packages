@@ -1,0 +1,494 @@
+/// `@veyll/ab-experiment` — Deterministic Experimentation Platform (Weave).
+///
+/// Implements:
+/// - Deterministic BLAKE3 unit-bucketing (`assign_variant`)
+/// - Sample Ratio Mismatch (SRM) Pearson chi-squared detector with 1-DOF p-value
+/// - CUPED (Controlled-experiment Using Pre-Experiment Data) variance reduction
+/// - Wald Sequential Probability Ratio Test (SPRT) for continuous monitoring
+/// - Bonferroni & Benjamini-Hochberg (BH) FDR multiple-testing corrections
+/// - Two-sample normal-approximation statistical power & sample size calculator
+
+use std::collections
+use std::hash
+use std::math
+use std::stats
+use std::string
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state TotalAssignments(t) : Int = 0
+state SrmMismatchDetected(t) : Int = 0
+state FdrAlphaBps(t) : Int = 500
+state MinArmCount(t) : Int = 100
+state RequiredArmCount(t) : Int = 10
+
+constraint NonNegativeAssignments {
+  forall t: TotalAssignments(t) >= 0
+}
+
+constraint SrmHealthy {
+  forall t: SrmMismatchDetected(t) == 0
+}
+
+constraint FdrLevelValid {
+  forall t: FdrAlphaBps(t) >= 1 && FdrAlphaBps(t) <= 5000
+}
+
+constraint MinGroupSampleSizeMet {
+  forall t: MinArmCount(t) >= RequiredArmCount(t)
+}
+
+branch record_experiment_eval(n_assign: Int, srm_flag: Int, alpha_bps: Int, min_arm: Int) {
+  commit ~> TotalAssignments(t + 1) = TotalAssignments(t) + n_assign
+  commit ~> SrmMismatchDetected(t + 1) = srm_flag
+  commit ~> FdrAlphaBps(t + 1) = alpha_bps
+  commit ~> MinArmCount(t + 1) = min_arm
+  revert ~> TotalAssignments(t + 1) = TotalAssignments(t)
+  revert ~> SrmMismatchDetected(t + 1) = SrmMismatchDetected(t)
+  revert ~> FdrAlphaBps(t + 1) = FdrAlphaBps(t)
+  revert ~> MinArmCount(t + 1) = MinArmCount(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum VariantArm {
+  Control,
+  Treatment,
+}
+
+pub enum SprtDecision {
+  RejectNull,
+  AcceptNull,
+  ContinueSampling,
+}
+
+pub struct SrmReport {
+  obs_control: Int,
+  obs_treatment: Int,
+  exp_control: Float,
+  exp_treatment: Float,
+  chi2_stat: Float,
+  p_value: Float,
+  is_srm: Bool,
+}
+
+pub struct CupedResult {
+  theta: Float,
+  raw_diff: Float,
+  cuped_diff: Float,
+  raw_se: Float,
+  cuped_se: Float,
+  variance_reduction_ratio: Float,
+  t_stat: Float,
+  p_value: Float,
+}
+
+pub struct SprtResult {
+  llr: Float,
+  upper_bound: Float,
+  lower_bound: Float,
+  decision: SprtDecision,
+}
+
+pub struct FdrResult {
+  rejected: List<Bool>,
+  adjusted_p: List<Float>,
+  num_rejected: Int,
+}
+
+// ── Math & Normal Distribution Helpers ────────────────────────────────────
+
+fn fmin(a: Float, b: Float) : Float {
+  if a < b { return a }
+  return b
+}
+
+fn fmax(a: Float, b: Float) : Float {
+  if a > b { return a }
+  return b
+}
+
+/// Complementary error function erfc(x) for x >= 0 (Abramowitz & Stegun 7.1.26).
+pub fn erfc_approx(x: Float) : Float {
+  let ax = abs(x)
+  let t = 1.0 / (1.0 + 0.3275911 * ax)
+  let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+  let res = poly * exp(-ax * ax)
+  if x >= 0.0 {
+    return res
+  }
+  return 2.0 - res
+}
+
+/// Two-sided normal p-value for z-statistic.
+pub fn two_sided_normal_p(z: Float) : Float {
+  return fmin(1.0, fmax(0.0, erfc_approx(abs(z) / 1.4142135623730951)))
+}
+
+/// Approximate inverse standard normal CDF (Beasley-Springer-Moro style rational approx).
+pub fn norm_ppf(p: Float) : Float {
+  let cp = fmin(0.9999999, fmax(0.0000001, p))
+  if cp == 0.5 {
+    return 0.0
+  }
+  let q = if cp < 0.5 { cp } else { 1.0 - cp }
+  let t = sqrt_f(-2.0 * ln(q))
+  let c0 = 2.515517
+  let c1 = 0.802853
+  let c2 = 0.010328
+  let d1 = 1.432788
+  let d2 = 0.189269
+  let d3 = 0.001308
+  let num = c0 + t * (c1 + t * c2)
+  let den = 1.0 + t * (d1 + t * (d2 + t * d3))
+  let z = t - num / den
+  if cp < 0.5 {
+    return -z
+  }
+  return z
+}
+
+// ── 1. Deterministic Hash Bucketing ───────────────────────────────────────
+
+fn hex_char_val(c: String) : Int {
+  if c == "0" { return 0 }
+  if c == "1" { return 1 }
+  if c == "2" { return 2 }
+  if c == "3" { return 3 }
+  if c == "4" { return 4 }
+  if c == "5" { return 5 }
+  if c == "6" { return 6 }
+  if c == "7" { return 7 }
+  if c == "8" { return 8 }
+  if c == "9" { return 9 }
+  if c == "a" || c == "A" { return 10 }
+  if c == "b" || c == "B" { return 11 }
+  if c == "c" || c == "C" { return 12 }
+  if c == "d" || c == "D" { return 13 }
+  if c == "e" || c == "E" { return 14 }
+  if c == "f" || c == "F" { return 15 }
+  return 0
+}
+
+pub fn bucket_bps(experiment_id: String, unit_id: String, salt: String) : Int {
+  let digest = blake3_str(experiment_id + ":" + salt + ":" + unit_id)
+  let acc = 0
+  for i in 0..8 {
+    let ch = str_slice_chars(digest, i, i + 1)
+    let acc = (acc * 16 + hex_char_val(ch)) % 100000000
+  }
+  return acc % 10000
+}
+
+pub fn assign_variant(experiment_id: String, unit_id: String, salt: String, treatment_bps: Int) : VariantArm {
+  let b = bucket_bps(experiment_id, unit_id, salt)
+  if b < treatment_bps {
+    return VariantArm::Treatment
+  }
+  return VariantArm::Control
+}
+
+// ── 2. Sample Ratio Mismatch (SRM) Detector ───────────────────────────────
+
+pub fn detect_srm(obs_control: Int, obs_treatment: Int, expected_treat_ratio: Float, p_threshold: Float) : Option<SrmReport> {
+  if obs_control < 0 || obs_treatment < 0 || expected_treat_ratio <= 0.0 || expected_treat_ratio >= 1.0 || p_threshold <= 0.0 {
+    return Option::None
+  }
+  let total = obs_control + obs_treatment
+  if total <= 0 {
+    return Option::None
+  }
+  let tf = int_to_float(total)
+  let exp_t = tf * expected_treat_ratio
+  let exp_c = tf * (1.0 - expected_treat_ratio)
+  let dc = int_to_float(obs_control) - exp_c
+  let dt = int_to_float(obs_treatment) - exp_t
+  let chi2 = (dc * dc) / exp_c + (dt * dt) / exp_t
+  // For chi^2(df=1), p-value = erfc(sqrt(chi2 / 2))
+  let p_val = fmin(1.0, fmax(0.0, erfc_approx(sqrt_f(chi2 * 0.5))))
+  let is_srm = p_val < p_threshold
+  return Option::Some(SrmReport {
+    obs_control: obs_control,
+    obs_treatment: obs_treatment,
+    exp_control: exp_c,
+    exp_treatment: exp_t,
+    chi2_stat: chi2,
+    p_value: p_val,
+    is_srm: is_srm,
+  })
+}
+
+// ── 3. CUPED Variance Reduction ───────────────────────────────────────────
+
+fn ab_mean_float(xs: List<Float>) : Float {
+  let n = xs.len()
+  if n == 0 { return 0.0 }
+  let s = 0.0
+  for i in 0..n {
+    let s = s + xs[i]
+  }
+  return s / int_to_float(n)
+}
+
+fn var_float(xs: List<Float>, m: Float) : Float {
+  let n = xs.len()
+  if n <= 1 { return 0.0 }
+  let sq = 0.0
+  for i in 0..n {
+    let d = xs[i] - m
+    let sq = sq + d * d
+  }
+  return sq / int_to_float(n - 1)
+}
+
+pub fn compute_cuped(
+y_ctrl: List<Float>,
+x_ctrl: List<Float>,
+y_treat: List<Float>,
+x_treat: List<Float>
+) : Option<CupedResult> {
+  let nc = y_ctrl.len()
+  let nt = y_treat.len()
+  if nc < 2 || nt < 2 || x_ctrl.len() != nc || x_treat.len() != nt {
+    return Option::None
+  }
+  let yc_m = ab_mean_float(y_ctrl)
+  let yt_m = ab_mean_float(y_treat)
+  let xc_m = ab_mean_float(x_ctrl)
+  let xt_m = ab_mean_float(x_treat)
+
+  let n_all = nc + nt
+  let x_all_m = (xc_m * int_to_float(nc) + xt_m * int_to_float(nt)) / int_to_float(n_all)
+  let y_all_m = (yc_m * int_to_float(nc) + yt_m * int_to_float(nt)) / int_to_float(n_all)
+
+  let cov_xy = 0.0
+  let var_x = 0.0
+  for i in 0..nc {
+    let dx = x_ctrl[i] - x_all_m
+    let dy = y_ctrl[i] - y_all_m
+    let cov_xy = cov_xy + dx * dy
+    let var_x = var_x + dx * dx
+  }
+  for i in 0..nt {
+    let dx = x_treat[i] - x_all_m
+    let dy = y_treat[i] - y_all_m
+    let cov_xy = cov_xy + dx * dy
+    let var_x = var_x + dx * dx
+  }
+
+  let theta = if var_x > 0.000000000001 { cov_xy / var_x } else { 0.0 }
+
+  let yc_adj : List<Float> = []
+  let yt_adj : List<Float> = []
+  for i in 0..nc {
+    let yc_adj = list_push(yc_adj, y_ctrl[i] - theta * (x_ctrl[i] - x_all_m))
+  }
+  for i in 0..nt {
+    let yt_adj = list_push(yt_adj, y_treat[i] - theta * (x_treat[i] - x_all_m))
+  }
+
+  let raw_vc = var_float(y_ctrl, yc_m)
+  let raw_vt = var_float(y_treat, yt_m)
+  let raw_se = sqrt_f(raw_vc / int_to_float(nc) + raw_vt / int_to_float(nt))
+
+  let adj_cm = ab_mean_float(yc_adj)
+  let adj_tm = ab_mean_float(yt_adj)
+  let adj_vc = var_float(yc_adj, adj_cm)
+  let adj_vt = var_float(yt_adj, adj_tm)
+  let cuped_se = sqrt_f(adj_vc / int_to_float(nc) + adj_vt / int_to_float(nt))
+
+  let raw_diff = yt_m - yc_m
+  let cuped_diff = adj_tm - adj_cm
+  let t_stat = if cuped_se > 0.000000000001 { cuped_diff / cuped_se } else { 0.0 }
+  let p_val = two_sided_normal_p(t_stat)
+  let vr = if cuped_se > 0.000000000001 { (raw_se * raw_se) / (cuped_se * cuped_se) } else { 1.0 }
+
+  return Option::Some(CupedResult {
+    theta: theta,
+    raw_diff: raw_diff,
+    cuped_diff: cuped_diff,
+    raw_se: raw_se,
+    cuped_se: cuped_se,
+    variance_reduction_ratio: vr,
+    t_stat: t_stat,
+    p_value: p_val,
+  })
+}
+
+// ── 4. Sequential Probability Ratio Test (SPRT) ───────────────────────────
+
+pub fn sprt_evaluate(
+ctrl_mean: Float,
+treat_mean: Float,
+pooled_var: Float,
+n_ctrl: Int,
+n_treat: Int,
+delta_mde: Float,
+alpha: Float,
+beta: Float
+) : Option<SprtResult> {
+  if pooled_var <= 0.0 || n_ctrl <= 0 || n_treat <= 0 || delta_mde == 0.0 || alpha <= 0.0 || alpha >= 1.0 || beta <= 0.0 || beta >= 1.0 {
+    return Option::None
+  }
+  let n_eff = (int_to_float(n_ctrl) * int_to_float(n_treat)) / int_to_float(n_ctrl + n_treat)
+  let diff = treat_mean - ctrl_mean
+  // Normal LLR for H1: mu_t - mu_c = delta_mde vs H0: mu_t - mu_c = 0
+  let llr = (n_eff / pooled_var) * (diff * delta_mde - 0.5 * delta_mde * delta_mde)
+  let upper = ln((1.0 - beta) / alpha)
+  let lower = ln(beta / (1.0 - alpha))
+
+  let dec = if llr >= upper {
+    SprtDecision::RejectNull
+  } else {
+    if llr <= lower {
+      SprtDecision::AcceptNull
+    } else {
+      SprtDecision::ContinueSampling
+    }
+  }
+  return Option::Some(SprtResult {
+    llr: llr,
+    upper_bound: upper,
+    lower_bound: lower,
+    decision: dec,
+  })
+}
+
+// ── 5. Bonferroni & Benjamini-Hochberg FDR ────────────────────────────────
+
+pub fn bonferroni_adjust(p_values: List<Float>, alpha: Float) : Option<FdrResult> {
+  let m = p_values.len()
+  if m <= 0 || alpha <= 0.0 || alpha >= 1.0 {
+    return Option::None
+  }
+  let mf = int_to_float(m)
+  let rej : List<Bool> = []
+  let adj : List<Float> = []
+  let cnt = 0
+  for i in 0..m {
+    let p_adj = fmin(1.0, p_values[i] * mf)
+    let is_r = p_adj <= alpha
+    let rej = list_push(rej, is_r)
+    let adj = list_push(adj, p_adj)
+    if is_r {
+      let cnt = cnt + 1
+    }
+  }
+  return Option::Some(FdrResult {
+    rejected: rej,
+    adjusted_p: adj,
+    num_rejected: cnt,
+  })
+}
+
+pub fn benjamini_hochberg_fdr(p_values: List<Float>, q_fdr: Float) : Option<FdrResult> {
+  let m = p_values.len()
+  if m <= 0 || q_fdr <= 0.0 || q_fdr >= 1.0 {
+    return Option::None
+  }
+  // Sort indices by p-value ascending (selection sort)
+  let idxs : List<Int> = []
+  for i in 0..m {
+    let idxs = list_push(idxs, i)
+  }
+  for i in 0..m {
+    let best = i
+    for j in (i + 1)..m {
+      if p_values[idxs[j]] < p_values[idxs[best]] {
+        let best = j
+      }
+    }
+    if best != i {
+      let tmp = idxs[i]
+      let next_idxs : List<Int> = []
+      for k in 0..m {
+        if k == i {
+          let next_idxs = list_push(next_idxs, idxs[best])
+        } else {
+          if k == best {
+            let next_idxs = list_push(next_idxs, tmp)
+          } else {
+            let next_idxs = list_push(next_idxs, idxs[k])
+          }
+        }
+      }
+      let idxs = next_idxs
+    }
+  }
+
+  let mf = int_to_float(m)
+  let raw_q : List<Float> = []
+  for rank in 0..m {
+    let orig = idxs[rank]
+    let q_val = fmin(1.0, p_values[orig] * mf / int_to_float(rank + 1))
+    let raw_q = list_push(raw_q, q_val)
+  }
+  // Enforce step-up monotonicity from largest to smallest
+  let mono_q : List<Float> = []
+  for _i in 0..m {
+    let mono_q = list_push(mono_q, 1.0)
+  }
+  let cur_min = 1.0
+  for r in 0..m {
+    let idx_rev = m - 1 - r
+    let cur_min = fmin(cur_min, raw_q[idx_rev])
+    let next_m : List<Float> = []
+    for k in 0..m {
+      if k == idx_rev {
+        let next_m = list_push(next_m, cur_min)
+      } else {
+        let next_m = list_push(next_m, mono_q[k])
+      }
+    }
+    let mono_q = next_m
+  }
+
+  // Scatter back to original order
+  let adj_out : List<Float> = []
+  let rej_out : List<Bool> = []
+  for _i in 0..m {
+    let adj_out = list_push(adj_out, 1.0)
+    let rej_out = list_push(rej_out, false)
+  }
+  let num_rej = 0
+  for rank in 0..m {
+    let orig = idxs[rank]
+    let qv = mono_q[rank]
+    let is_r = qv <= q_fdr
+    if is_r {
+      let num_rej = num_rej + 1
+    }
+    let next_a : List<Float> = []
+    let next_r : List<Bool> = []
+    for k in 0..m {
+      if k == orig {
+        let next_a = list_push(next_a, qv)
+        let next_r = list_push(next_r, is_r)
+      } else {
+        let next_a = list_push(next_a, adj_out[k])
+        let next_r = list_push(next_r, rej_out[k])
+      }
+    }
+    let adj_out = next_a
+    let rej_out = next_r
+  }
+
+  return Option::Some(FdrResult {
+    rejected: rej_out,
+    adjusted_p: adj_out,
+    num_rejected: num_rej,
+  })
+}
+
+// ── 6. Power & Sample Size Calculator ─────────────────────────────────────
+
+pub fn required_sample_size_per_arm(mde: Float, std_dev: Float, alpha: Float, power: Float) : Option<Int> {
+  if mde <= 0.0 || std_dev <= 0.0 || alpha <= 0.0 || alpha >= 1.0 || power <= 0.5 || power >= 1.0 {
+    return Option::None
+  }
+  let z_alpha = norm_ppf(1.0 - alpha * 0.5)
+  let z_beta = norm_ppf(power)
+  let ratio = (z_alpha + z_beta) * std_dev / mde
+  let n_float = 2.0 * ratio * ratio
+  return Option::Some(float_to_int(n_float) + 1)
+}

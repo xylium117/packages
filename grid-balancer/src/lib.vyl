@@ -1,0 +1,344 @@
+/// `@veyll/grid-balancer` — Power-Grid Load Flow, AGC Storage Dispatch & N-1 Contingency Suite (Weave).
+///
+/// Implements:
+/// - DC Load Flow solver (B-bus susceptance matrix + Gaussian elimination)
+/// - Line thermal limit & overload auditing
+/// - Battery Energy Storage System (BESS) AGC dispatch with efficiency and SoC bounds
+/// - Droop-based grid frequency regulation
+/// - N-1 transmission line contingency audit
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state DispatchTicks(t) : Int = 0
+state PowerMismatchMw(t) : Int = 0
+state MaxMismatchMw(t) : Int = 1
+state ThermalOverloads(t) : Int = 0
+state FrequencyDevMHz(t) : Int = 0
+state MaxFreqDevMHz(t) : Int = 200
+
+constraint NonNegativeDispatchTicks {
+  forall t: DispatchTicks(t) >= 0
+}
+
+constraint PowerBalanceConserved {
+  forall t: PowerMismatchMw(t) <= MaxMismatchMw(t)
+}
+
+constraint ZeroThermalOverloads {
+  forall t: ThermalOverloads(t) == 0
+}
+
+constraint FrequencyWithinEnvelope {
+  forall t: FrequencyDevMHz(t) <= MaxFreqDevMHz(t)
+}
+
+branch record_grid_dispatch(ticks_delta: Int, mismatch_mw: Int, overloads: Int, freq_dev_mhz: Int) {
+  commit ~> DispatchTicks(t + 1) = DispatchTicks(t) + ticks_delta
+  commit ~> PowerMismatchMw(t + 1) = mismatch_mw
+  commit ~> ThermalOverloads(t + 1) = overloads
+  commit ~> FrequencyDevMHz(t + 1) = freq_dev_mhz
+  revert ~> DispatchTicks(t + 1) = DispatchTicks(t)
+  revert ~> PowerMismatchMw(t + 1) = PowerMismatchMw(t)
+  revert ~> ThermalOverloads(t + 1) = ThermalOverloads(t)
+  revert ~> FrequencyDevMHz(t + 1) = FrequencyDevMHz(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum BusKind {
+  Slack,
+  PVGenerator,
+  PQLoad,
+}
+
+pub struct GridBus {
+  id: Int,
+  kind: BusKind,
+  gen_mw: Float,
+  load_mw: Float,
+  v_mag_pu: Float,
+  theta_rad: Float,
+}
+
+pub struct TransmissionLine {
+  from_bus: Int,
+  to_bus: Int,
+  reactance_pu: Float,
+  thermal_limit_mw: Float,
+  in_service: Bool,
+}
+
+pub struct BatteryStorage {
+  bus_id: Int,
+  soc_mwh: Float,
+  capacity_mwh: Float,
+  min_soc_mwh: Float,
+  max_charge_mw: Float,
+  max_discharge_mw: Float,
+  efficiency: Float,
+}
+
+pub struct LoadFlowResult {
+  bus_angles_rad: List<Float>,
+  line_flows_mw: List<Float>,
+  overloaded_lines: List<Int>,
+  total_gen_mw: Float,
+  total_load_mw: Float,
+  freq_hz: Float,
+}
+
+// ── Linear Solver Helper (Gaussian Elimination) ───────────────────────────
+
+fn abs_f(x: Float) : Float {
+  if x < 0.0 { return -x }
+  return x
+}
+
+fn solve_dense_linear(a_in: List<List<Float>>, b_in: List<Float>) : Option<List<Float>> {
+  let n = b_in.len()
+  if n == 0 {
+    return Option::Some([])
+  }
+  let a = a_in
+  let b = b_in
+  for i in 0..n {
+    let pivot_row = i
+    let max_val = abs_f(a[i][i])
+    for r in (i + 1)..n {
+      let v = abs_f(a[r][i])
+      if v > max_val {
+        let max_val = v
+        let pivot_row = r
+      }
+    }
+    if max_val < 0.000000001 {
+      return Option::None
+    }
+    if pivot_row != i {
+      let tmp_row = a[i]
+      let a = list_set(a, i, a[pivot_row])
+      let a = list_set(a, pivot_row, tmp_row)
+      let tmp_b = b[i]
+      let b = list_set(b, i, b[pivot_row])
+      let b = list_set(b, pivot_row, tmp_b)
+    }
+    let diag = a[i][i]
+    for r in (i + 1)..n {
+      let factor = a[r][i] / diag
+      let row_r = a[r]
+      for c in i..n {
+        let row_r = list_set(row_r, c, row_r[c] - factor * a[i][c])
+      }
+      let a = list_set(a, r, row_r)
+      let b = list_set(b, r, b[r] - factor * b[i])
+    }
+  }
+  let x : List<Float> = []
+  for i in 0..n {
+    let x = push(x, 0.0)
+  }
+  let idx = n - 1
+  while idx >= 0 {
+    let sum = b[idx]
+    for c in (idx + 1)..n {
+      let sum = sum - a[idx][c] * x[c]
+    }
+    let x = list_set(x, idx, sum / a[idx][idx])
+    let idx = idx - 1
+  }
+  return Option::Some(x)
+}
+
+// ── DC Load Flow & Frequency Regulation ───────────────────────────────────
+
+pub fn compute_frequency_hz(
+nominal_hz: Float,
+net_imbalance_mw: Float,
+droop_mw_per_hz: Float
+) : Float {
+  if droop_mw_per_hz <= 0.0 {
+    return nominal_hz
+  }
+  return nominal_hz + net_imbalance_mw / droop_mw_per_hz
+}
+
+pub fn solve_dc_load_flow(
+buses: List<GridBus>,
+lines: List<TransmissionLine>,
+base_mva: Float
+) : Option<LoadFlowResult> {
+  let n = buses.len()
+  if n < 2 || base_mva <= 0.0 {
+    return Option::None
+  }
+  let slack_idx = -1
+  let total_gen = 0.0
+  let total_load = 0.0
+  for i in 0..n {
+    let b = buses[i]
+    let total_gen = total_gen + b.gen_mw
+    let total_load = total_load + b.load_mw
+    let is_slack = match b.kind {
+      BusKind::Slack => true,
+      _ => false,
+    }
+    if is_slack && slack_idx < 0 {
+      let slack_idx = i
+    }
+  }
+  if slack_idx < 0 {
+    return Option::None
+  }
+  // Build full B-bus susceptance matrix (n x n)
+  let b_mat : List<List<Float>> = []
+  for i in 0..n {
+    let row : List<Float> = []
+    for j in 0..n {
+      let row = push(row, 0.0)
+    }
+    let b_mat = push(b_mat, row)
+  }
+  for k in 0..lines.len() {
+    let ln = lines[k]
+    if ln.in_service {
+      if ln.from_bus < 0 || ln.from_bus >= n || ln.to_bus < 0 || ln.to_bus >= n || ln.reactance_pu <= 0.0 {
+        return Option::None
+      }
+      let sus = 1.0 / ln.reactance_pu
+      let u = ln.from_bus
+      let v = ln.to_bus
+      let row_u = list_set(b_mat[u], u, b_mat[u][u] + sus)
+      let row_u = list_set(row_u, v, row_u[v] - sus)
+      let b_mat = list_set(b_mat, u, row_u)
+      let row_v = list_set(b_mat[v], v, b_mat[v][v] + sus)
+      let row_v = list_set(row_v, u, row_v[u] - sus)
+      let b_mat = list_set(b_mat, v, row_v)
+    }
+  }
+  // Reduce system by removing slack_idx
+  let non_slack : List<Int> = []
+  for i in 0..n {
+    if i != slack_idx {
+      let non_slack = push(non_slack, i)
+    }
+  }
+  let m = non_slack.len()
+  let a_red : List<List<Float>> = []
+  let p_red : List<Float> = []
+  for r in 0..m {
+    let bi_idx = non_slack[r]
+    let p_inj_pu = (buses[bi_idx].gen_mw - buses[bi_idx].load_mw) / base_mva
+    let p_red = push(p_red, p_inj_pu)
+    let row : List<Float> = []
+    for c in 0..m {
+      let row = push(row, b_mat[bi_idx][non_slack[c]])
+    }
+    let a_red = push(a_red, row)
+  }
+  let theta_red_opt = solve_dense_linear(a_red, p_red)
+  if theta_red_opt.is_none() {
+    return Option::None
+  }
+  let theta_red = match theta_red_opt {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+  let angles : List<Float> = []
+  for i in 0..n {
+    let angles = push(angles, 0.0)
+  }
+  for r in 0..m {
+    let angles = list_set(angles, non_slack[r], theta_red[r])
+  }
+  let flows : List<Float> = []
+  let overloads : List<Int> = []
+  for k in 0..lines.len() {
+    let ln = lines[k]
+    let flow_mw = if ln.in_service {
+      base_mva * (angles[ln.from_bus] - angles[ln.to_bus]) / ln.reactance_pu
+    } else {
+      0.0
+    }
+    let flows = push(flows, flow_mw)
+    if abs_f(flow_mw) > ln.thermal_limit_mw {
+      let overloads = push(overloads, k)
+    }
+  }
+  let freq = compute_frequency_hz(60.0, total_gen - total_load, 250.0)
+  return Option::Some(LoadFlowResult {
+    bus_angles_rad: angles,
+    line_flows_mw: flows,
+    overloaded_lines: overloads,
+    total_gen_mw: total_gen,
+    total_load_mw: total_load,
+    freq_hz: freq,
+  })
+}
+
+// ── Battery Storage AGC Dispatch & N-1 Contingency ────────────────────────
+
+pub fn dispatch_storage_agc(
+storage: BatteryStorage,
+net_imbalance_mw: Float,
+dt_hours: Float
+) : Option<BatteryStorage> {
+  if dt_hours <= 0.0 || storage.efficiency <= 0.0 || storage.efficiency > 1.0 || storage.capacity_mwh <= 0.0 {
+    return Option::None
+  }
+  let next_soc = storage.soc_mwh
+  if net_imbalance_mw < 0.0 {
+    // Deficit -> discharge battery
+    let req_mw = min(-net_imbalance_mw, storage.max_discharge_mw)
+    let avail_mwh = max(0.0, storage.soc_mwh - storage.min_soc_mwh)
+    let used_mwh = min(avail_mwh, (req_mw * dt_hours) / storage.efficiency)
+    let next_soc = storage.soc_mwh - used_mwh
+  } else if net_imbalance_mw > 0.0 {
+    // Surplus -> charge battery
+    let req_mw = min(net_imbalance_mw, storage.max_charge_mw)
+    let headroom_mwh = max(0.0, storage.capacity_mwh - storage.soc_mwh)
+    let stored_mwh = min(headroom_mwh, req_mw * dt_hours * storage.efficiency)
+    let next_soc = storage.soc_mwh + stored_mwh
+  }
+  return Option::Some(BatteryStorage {
+    bus_id: storage.bus_id,
+    soc_mwh: next_soc,
+    capacity_mwh: storage.capacity_mwh,
+    min_soc_mwh: storage.min_soc_mwh,
+    max_charge_mw: storage.max_charge_mw,
+    max_discharge_mw: storage.max_discharge_mw,
+    efficiency: storage.efficiency,
+  })
+}
+
+pub fn run_n1_contingency_audit(
+buses: List<GridBus>,
+lines: List<TransmissionLine>,
+base_mva: Float
+) : Option<List<Int>> {
+  let overload_counts : List<Int> = []
+  for k in 0..lines.len() {
+    let ln = lines[k]
+    if ln.in_service {
+      let tripped = TransmissionLine {
+        from_bus: ln.from_bus,
+        to_bus: ln.to_bus,
+        reactance_pu: ln.reactance_pu,
+        thermal_limit_mw: ln.thermal_limit_mw,
+        in_service: false,
+      }
+      let mod_lines = list_set(lines, k, tripped)
+      let res_opt = solve_dc_load_flow(buses, mod_lines, base_mva)
+      let cnt = match res_opt {
+        Option::Some(r) => r.overloaded_lines.len(),
+        Option::None => -1,
+      }
+      let overload_counts = push(overload_counts, cnt)
+    } else {
+      let overload_counts = push(overload_counts, 0)
+    }
+  }
+  return Option::Some(overload_counts)
+}

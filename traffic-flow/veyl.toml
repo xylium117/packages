@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/traffic-flow"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Microscopic IDM car-following and macroscopic intersection signal-optimization simulator with fairness and queue bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["traffic", "idm", "car-following", "signal-optimization", "backpressure", "fairness"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/backpressure-laws" = { version = "1.0.0", path = "../backpressure-laws" }
+"@veyll/fairness-laws" = { version = "1.0.0", path = "../fairness-laws" }
+
+[constraints]
+TickNonNeg = "forall t: SimTick(t) >= 0"
+VehiclesNonNeg = "forall t: TotalVehicles(t) >= 0"
+QueueBounded = "forall t: MaxQueueLen(t) >= 0 && MaxQueueLen(t) <= QueueCap(t)"
+FairnessBounded = "forall t: FairnessGapBps(t) >= 0 && FairnessGapBps(t) <= MaxFairnessGapBps(t)"
+MinGreenRespected = "forall t: ActiveGreenTicks(t) >= MinGreenTicks(t)"

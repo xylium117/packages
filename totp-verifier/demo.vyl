@@ -1,0 +1,30 @@
+use std::collections
+use src::lib
+
+fn run_demo() : Bool {
+  let policy = TotpPolicy {
+    period_sec: 30,
+    digits: 6,
+    skew_steps: 1,
+    max_attempts: 5,
+    window_sec: 300,
+    lockout_sec: 900,
+  }
+  let acc = new_mfa_account("user-77", "TOTP", 90210, ["BK-1111", "BK-2222"])
+  let now_sec = 1750000020
+  let step = now_sec / policy.period_sec
+  let code = derive_otp_code(90210, step, 6)
+
+  let res = verify_totp(acc, policy, code, now_sec)
+  if !res.verified {
+    return false
+  }
+
+  // Replay same code in same window must fail
+  let replay = verify_totp(res.account, policy, code, now_sec + 5)
+  return !replay.verified
+}
+
+fn main() {
+  assert(run_demo())
+}

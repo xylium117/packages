@@ -1,0 +1,89 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/invoice-rules`.
+
+use std::decimal
+use std::collections
+use src::lib
+
+branch issue_and_pay_invoice(pay: Int, cred: Int) {
+  commit ~> IsIssued(t + 1) = 1
+  commit ~> PaidAmount(t + 1) = PaidAmount(t) + pay
+  commit ~> CreditApplied(t + 1) = CreditApplied(t) + cred
+  revert ~> IsIssued(t + 1) = IsIssued(t)
+  revert ~> PaidAmount(t + 1) = PaidAmount(t)
+  revert ~> CreditApplied(t + 1) = CreditApplied(t)
+}
+
+test witness_temporal_invoice_lifecycle {
+  issue_and_pay_invoice(5000, 1000)
+  assert IsIssued(1) == 1
+  assert PaidAmount(1) + CreditApplied(1) <= InvoiceTotal(1)
+}
+
+test witness_invoice_summation_credits_and_payments {
+  let l1 = LineItem {
+    line_id: 1,
+    quantity: 2,
+    unit_price: decimal_cents(5000),
+    discount: decimal_cents(500),
+    tax_amount: decimal_cents(950),
+    line_total: decimal_cents(10450),
+    currency_code: 840,
+  }
+  let l2 = LineItem {
+    line_id: 2,
+    quantity: 1,
+    unit_price: decimal_cents(2000),
+    discount: decimal_zero(),
+    tax_amount: decimal_cents(200),
+    line_total: decimal_cents(2200),
+    currency_code: 840,
+  }
+  let inv = Invoice {
+    invoice_id: 501,
+    invoice_number: "INV-2026-001",
+    currency_code: 840,
+    status: InvoiceStatus::Issued,
+    subtotal: decimal_cents(12000),
+    discount_total: decimal_cents(500),
+    tax_total: decimal_cents(1150),
+    grand_total: decimal_cents(12650),
+    lines: [l1, l2],
+  }
+  assert invoice_totals_reconciled(inv)
+
+  let cn = CreditNote {
+    credit_note_id: 10,
+    linked_invoice_id: 501,
+    currency_code: 840,
+    amount: decimal_cents(2650),
+  }
+  assert credit_note_valid(cn, inv)
+
+  let pay1 = PaymentAllocation {
+    payment_id: 1,
+    invoice_id: 501,
+    currency_code: 840,
+    amount: decimal_cents(6000),
+  }
+  let pay2 = PaymentAllocation {
+    payment_id: 2,
+    invoice_id: 501,
+    currency_code: 840,
+    amount: decimal_cents(4000),
+  }
+  assert payment_allocations_valid(inv, [pay1, pay2], [cn])
+  assert invoice_numbers_unique(["INV-2026-001", "INV-2026-002"])
+
+  let inv_paid = Invoice {
+    invoice_id: 501,
+    invoice_number: "INV-2026-001",
+    currency_code: 840,
+    status: InvoiceStatus::Paid,
+    subtotal: decimal_cents(12000),
+    discount_total: decimal_cents(500),
+    tax_total: decimal_cents(1150),
+    grand_total: decimal_cents(12650),
+    lines: [l1, l2],
+  }
+  assert issued_invoice_immutable(inv, inv_paid)
+}

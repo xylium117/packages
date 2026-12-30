@@ -1,0 +1,48 @@
+/// Integration & Replay Verification Suite for `@veyll/ca-pki`.
+
+use src::lib
+
+fn unwrap_pki_int(opt: Option<PkiAuthority>, fb: PkiAuthority) : PkiAuthority {
+  return match opt {
+    Option::Some(p) => p,
+    Option::None => fb,
+  }
+}
+
+fn is_revoked_st(st: CertStatus) : Bool {
+  return match st {
+    CertStatus::Revoked => true,
+    CertStatus::Valid => false,
+    CertStatus::Expired => false,
+  }
+}
+
+fn is_expired_st(st: CertStatus) : Bool {
+  return match st {
+    CertStatus::Expired => true,
+    CertStatus::Valid => false,
+    CertStatus::Revoked => false,
+  }
+}
+
+fn check_intermediate_revocation_cascades() : Bool {
+  let p0 = pki_new("Root", "corp.net", 10000, 0)
+  let p1 = unwrap_pki_int(issue_intermediate_ca(p0, "IntCA", "K-INT", "SER-0", 50000, 100), p0)
+  let csr = CsrRequest {
+    common_name: "svc.corp.net",
+    san_domain: "svc.corp.net",
+    public_key: "K-SVC",
+    issuer_serial: "SER-1",
+    requested_ttl_ms: 5000,
+  }
+  let p2 = unwrap_pki_int(submit_csr_and_issue(p1, csr, 200), p1)
+  let p3 = unwrap_pki_int(revoke_cert(p2, "SER-1", "KEY_COMPROMISE", 300), p2)
+
+  let leaf_after_ca_revoke = verify_cert_chain(p3, "SER-2", 400)
+  let leaf_expired = verify_cert_chain(p2, "SER-2", 6000)
+  return is_revoked_st(leaf_after_ca_revoke) && is_expired_st(leaf_expired)
+}
+
+test integration_ca_revocation_and_short_lived_expiry {
+  assert check_intermediate_revocation_cascades()
+}

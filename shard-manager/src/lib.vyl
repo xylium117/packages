@@ -1,0 +1,410 @@
+/// `@veyll/shard-manager` — Live shard splitting, merging & rack-aware placement (Weave).
+///
+/// Implements:
+/// - Contiguous key-range shard splitting and adjacent shard merging
+/// - Hot-key detection and dedicated range isolation
+/// - Rack-aware replica placement (distinct failure domains)
+/// - Load-balanced shard rebalancing across storage nodes
+/// - Reversible `~>` temporal state transitions
+
+use std::collections
+use std::hash
+
+// ── Temporal State & Reversible Transitions ─────────────────────────────────
+
+state ActiveShards(t) : Int = 1
+state PendingMigrations(t) : Int = 0
+state HotKeyIsolations(t) : Int = 0
+state ReplicationFactor(t) : Int = 3
+state RebalanceOps(t) : Int = 0
+
+constraint MinOneShard {
+  forall t: ActiveShards(t) >= 1
+}
+
+constraint NonNegativeMigrations {
+  forall t: PendingMigrations(t) >= 0
+}
+
+constraint NonNegativeHotKeys {
+  forall t: HotKeyIsolations(t) >= 0
+}
+
+constraint MinReplicationFactor {
+  forall t: ReplicationFactor(t) >= 1
+}
+
+constraint NonNegativeRebalances {
+  forall t: RebalanceOps(t) >= 0
+}
+
+branch split_shard_state() {
+  commit ~> ActiveShards(t + 1) = ActiveShards(t) + 1
+  revert ~> ActiveShards(t + 1) = ActiveShards(t)
+}
+
+branch merge_shard_state() {
+  commit ~> ActiveShards(t + 1) = ActiveShards(t) - 1
+  revert ~> ActiveShards(t + 1) = ActiveShards(t)
+}
+
+branch start_migration() {
+  commit ~> PendingMigrations(t + 1) = PendingMigrations(t) + 1
+  revert ~> PendingMigrations(t + 1) = PendingMigrations(t)
+}
+
+branch finish_migration() {
+  commit ~> PendingMigrations(t + 1) = PendingMigrations(t) - 1
+  revert ~> PendingMigrations(t + 1) = PendingMigrations(t)
+}
+
+branch isolate_hot_key() {
+  commit ~> HotKeyIsolations(t + 1) = HotKeyIsolations(t) + 1
+  revert ~> HotKeyIsolations(t + 1) = HotKeyIsolations(t)
+}
+
+branch record_rebalance_op() {
+  commit ~> RebalanceOps(t + 1) = RebalanceOps(t) + 1
+  revert ~> RebalanceOps(t + 1) = RebalanceOps(t)
+}
+
+// ── Domain Types ────────────────────────────────────────────────────────────
+
+pub struct StorageNode {
+  node_id: String,
+  rack_id: String,
+  capacity_gb: Int,
+  used_gb: Int,
+  qps_load: Int,
+}
+
+pub struct ShardRange {
+  shard_id: String,
+  start_key: Int,
+  end_key: Int,
+  qps: Int,
+  size_gb: Int,
+  replicas: List<String>,
+  hot_isolated: Bool,
+}
+
+pub struct RebalanceMove {
+  shard_id: String,
+  from_node: String,
+  to_node: String,
+}
+
+pub struct ShardCluster {
+  replication_factor: Int,
+  hot_qps_threshold: Int,
+  nodes: List<StorageNode>,
+  shards: List<ShardRange>,
+  next_shard_seq: Int,
+}
+
+// ── Core Shard Management Logic ─────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  while cur > 0 {
+    let d = cur % 10
+    let ch = if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else { "9" }
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+pub fn new_shard_cluster(replication_factor: Int, hot_qps_threshold: Int) : ShardCluster {
+  return ShardCluster {
+    replication_factor: replication_factor,
+    hot_qps_threshold: hot_qps_threshold,
+    nodes: [],
+    shards: [],
+    next_shard_seq: 1,
+  }
+}
+
+pub fn add_storage_node(cluster: ShardCluster, node: StorageNode) : ShardCluster {
+  return ShardCluster {
+    replication_factor: cluster.replication_factor,
+    hot_qps_threshold: cluster.hot_qps_threshold,
+    nodes: push(cluster.nodes, node),
+    shards: cluster.shards,
+    next_shard_seq: cluster.next_shard_seq,
+  }
+}
+
+pub fn add_shard(cluster: ShardCluster, shard: ShardRange) : ShardCluster {
+  return ShardCluster {
+    replication_factor: cluster.replication_factor,
+    hot_qps_threshold: cluster.hot_qps_threshold,
+    nodes: cluster.nodes,
+    shards: push(cluster.shards, shard),
+    next_shard_seq: cluster.next_shard_seq + 1,
+  }
+}
+
+pub fn plan_rack_aware_replicas(cluster: ShardCluster, shard_idx: Int) : List<String> {
+  let chosen: List<String> = []
+  let used_racks: Map<String, Bool> = map_new()
+  let n = len(cluster.nodes)
+  if n == 0 {
+    return chosen
+  }
+  let start = shard_idx % n
+  let step = 0
+  while step < n {
+    if len(chosen) < cluster.replication_factor {
+      let idx = (start + step) % n
+      let node = cluster.nodes[idx]
+      let rack_taken = match map_get(used_racks, node.rack_id) {
+        Option::Some(v) => v,
+        Option::None => false,
+      }
+      if !rack_taken {
+        if node.used_gb < node.capacity_gb {
+          let chosen = push(chosen, node.node_id)
+          let used_racks = map_set(used_racks, node.rack_id, true)
+        }
+      }
+    }
+    let step = step + 1
+  }
+  return chosen
+}
+
+pub fn split_shard(cluster: ShardCluster, shard_id: String) : ShardCluster {
+  let new_shards: List<ShardRange> = []
+  let seq = cluster.next_shard_seq
+  let i = 0
+  while i < len(cluster.shards) {
+    let sh = cluster.shards[i]
+    if sh.shard_id == shard_id {
+      if (sh.end_key - sh.start_key) >= 2 {
+        let mid = sh.start_key + ((sh.end_key - sh.start_key) / 2)
+        let left = ShardRange {
+          shard_id: sh.shard_id + "-L" + fmt_int(seq),
+          start_key: sh.start_key,
+          end_key: mid,
+          qps: sh.qps / 2,
+          size_gb: sh.size_gb / 2,
+          replicas: sh.replicas,
+          hot_isolated: sh.hot_isolated,
+        }
+        let right = ShardRange {
+          shard_id: sh.shard_id + "-R" + fmt_int(seq + 1),
+          start_key: mid,
+          end_key: sh.end_key,
+          qps: sh.qps - (sh.qps / 2),
+          size_gb: sh.size_gb - (sh.size_gb / 2),
+          replicas: plan_rack_aware_replicas(cluster, seq + 1),
+          hot_isolated: false,
+        }
+        let new_shards = push(new_shards, left)
+        let new_shards = push(new_shards, right)
+        let seq = seq + 2
+      } else {
+        let new_shards = push(new_shards, sh)
+      }
+    } else {
+      let new_shards = push(new_shards, sh)
+    }
+    let i = i + 1
+  }
+  return ShardCluster {
+    replication_factor: cluster.replication_factor,
+    hot_qps_threshold: cluster.hot_qps_threshold,
+    nodes: cluster.nodes,
+    shards: new_shards,
+    next_shard_seq: seq,
+  }
+}
+
+pub fn merge_adjacent_shards(
+cluster: ShardCluster,
+left_id: String,
+right_id: String
+) : ShardCluster {
+  let left_idx = -1
+  let right_idx = -1
+  let i = 0
+  while i < len(cluster.shards) {
+    let sh = cluster.shards[i]
+    if sh.shard_id == left_id {
+      let left_idx = i
+    }
+    if sh.shard_id == right_id {
+      let right_idx = i
+    }
+    let i = i + 1
+  }
+  if left_idx < 0 || right_idx < 0 {
+    return cluster
+  }
+  let l = cluster.shards[left_idx]
+  let r = cluster.shards[right_idx]
+  if l.end_key != r.start_key {
+    return cluster
+  }
+  let merged = ShardRange {
+    shard_id: l.shard_id + "+" + r.shard_id,
+    start_key: l.start_key,
+    end_key: r.end_key,
+    qps: l.qps + r.qps,
+    size_gb: l.size_gb + r.size_gb,
+    replicas: l.replicas,
+    hot_isolated: false,
+  }
+  let out: List<ShardRange> = []
+  let j = 0
+  while j < len(cluster.shards) {
+    if j == left_idx {
+      let out = push(out, merged)
+    } else {
+      if j != right_idx {
+        let out = push(out, cluster.shards[j])
+      }
+    }
+    let j = j + 1
+  }
+  return ShardCluster {
+    replication_factor: cluster.replication_factor,
+    hot_qps_threshold: cluster.hot_qps_threshold,
+    nodes: cluster.nodes,
+    shards: out,
+    next_shard_seq: cluster.next_shard_seq,
+  }
+}
+
+pub fn detect_hot_shards(cluster: ShardCluster) : List<String> {
+  let hot: List<String> = []
+  let i = 0
+  while i < len(cluster.shards) {
+    let sh = cluster.shards[i]
+    if sh.qps >= cluster.hot_qps_threshold {
+      let hot = push(hot, sh.shard_id)
+    }
+    let i = i + 1
+  }
+  return hot
+}
+
+pub fn mitigate_hot_key(cluster: ShardCluster, hot_key: Int) : ShardCluster {
+  let out: List<ShardRange> = []
+  let seq = cluster.next_shard_seq
+  let i = 0
+  while i < len(cluster.shards) {
+    let sh = cluster.shards[i]
+    if sh.start_key <= hot_key && hot_key < sh.end_key {
+      if (sh.end_key - sh.start_key) > 1 {
+        if sh.start_key < hot_key {
+          let before = ShardRange {
+            shard_id: sh.shard_id + "-pre" + fmt_int(seq),
+            start_key: sh.start_key,
+            end_key: hot_key,
+            qps: sh.qps / 4,
+            size_gb: sh.size_gb / 2,
+            replicas: sh.replicas,
+            hot_isolated: false,
+          }
+          let out = push(out, before)
+          let seq = seq + 1
+        }
+        let iso = ShardRange {
+          shard_id: "hot-" + fmt_int(hot_key),
+          start_key: hot_key,
+          end_key: hot_key + 1,
+          qps: sh.qps / 2,
+          size_gb: 1,
+          replicas: plan_rack_aware_replicas(cluster, seq),
+          hot_isolated: true,
+        }
+        let out = push(out, iso)
+        let seq = seq + 1
+        if (hot_key + 1) < sh.end_key {
+          let after = ShardRange {
+            shard_id: sh.shard_id + "-post" + fmt_int(seq),
+            start_key: hot_key + 1,
+            end_key: sh.end_key,
+            qps: sh.qps / 4,
+            size_gb: sh.size_gb / 2,
+            replicas: sh.replicas,
+            hot_isolated: false,
+          }
+          let out = push(out, after)
+          let seq = seq + 1
+        }
+      } else {
+        let out = push(out, sh)
+      }
+    } else {
+      let out = push(out, sh)
+    }
+    let i = i + 1
+  }
+  return ShardCluster {
+    replication_factor: cluster.replication_factor,
+    hot_qps_threshold: cluster.hot_qps_threshold,
+    nodes: cluster.nodes,
+    shards: out,
+    next_shard_seq: seq,
+  }
+}
+
+pub fn plan_rebalance_moves(cluster: ShardCluster) : List<RebalanceMove> {
+  let moves: List<RebalanceMove> = []
+  if len(cluster.nodes) < 2 {
+    return moves
+  }
+  let max_idx = 0
+  let min_idx = 0
+  let i = 1
+  while i < len(cluster.nodes) {
+    if cluster.nodes[i].qps_load > cluster.nodes[max_idx].qps_load {
+      let max_idx = i
+    }
+    if cluster.nodes[i].qps_load < cluster.nodes[min_idx].qps_load {
+      let min_idx = i
+    }
+    let i = i + 1
+  }
+  let hottest = cluster.nodes[max_idx]
+  let coolest = cluster.nodes[min_idx]
+  if (hottest.qps_load - coolest.qps_load) <= 100 {
+    return moves
+  }
+  let j = 0
+  while j < len(cluster.shards) {
+    let sh = cluster.shards[j]
+    if len(sh.replicas) > 0 {
+      if sh.replicas[0] == hottest.node_id {
+        let moves = push(moves, RebalanceMove {
+          shard_id: sh.shard_id,
+          from_node: hottest.node_id,
+          to_node: coolest.node_id,
+        })
+        return moves
+      }
+    }
+    let j = j + 1
+  }
+  return moves
+}

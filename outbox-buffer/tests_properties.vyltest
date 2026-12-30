@@ -1,0 +1,81 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/outbox-buffer`.
+
+use std::hash
+use src::lib
+
+test property_partition_ordering_and_checkpoint_advance {
+  let ob = outbox_new(3, 5, 40)
+  let a1 = outbox_append(ob, "pA", "msg-1", 0)
+  let ob = a1[0]
+  let a2 = outbox_append(ob, "pA", "msg-2", 0)
+  let ob = a2[0]
+  let a3 = outbox_append(ob, "pB", "msg-3", 0)
+  let ob = a3[0]
+
+  // Drain up to 4: pA can only yield seq=1 (seq=2 blocked behind it), pB yields seq=3
+  let d1 = outbox_drain_batch(ob, 4, 0)
+  let ob = d1[0]
+  let batch1 = d1[1]
+  assert batch1.len() == 2
+  assert batch1[0].seq == 1
+  assert batch1[1].seq == 3
+
+  // Ack seq=3 first: checkpoint stays 0 because seq=1 and seq=2 are not terminal
+  let ak3 = outbox_ack(ob, 3)
+  let ob = ak3[0]
+  assert ak3[1]
+  assert ob.checkpoint_seq == 0
+
+  // Ack seq=1: checkpoint advances to 1, and seq=2 is now unblocked
+  let ak1 = outbox_ack(ob, 1)
+  let ob = ak1[0]
+  assert ob.checkpoint_seq == 1
+
+  let d2 = outbox_drain_batch(ob, 4, 1)
+  let ob = d2[0]
+  assert d2[1].len() == 1
+  assert d2[1][0].seq == 2
+
+  let ak2 = outbox_ack(ob, 2)
+  let ob = ak2[0]
+  assert ob.checkpoint_seq == 3
+  assert outbox_invariants_hold(ob)
+}
+
+fn simulate_seeded_outbox(seed: Int, count: Int) : OutboxBuffer {
+  let rng = rng_from_seed(seed)
+  let ob = outbox_new(3, 2, 16)
+  for i in 0..count {
+    let pstep = rng_next_range(rng, 0, 3)
+    let rng = pstep[0]
+    let pkey = if pstep[1] == 0 { "k0" } else { if pstep[1] == 1 { "k1" } else { "k2" } }
+    let ap = outbox_append(ob, pkey, "payload", i)
+    let ob = ap[0]
+  }
+  let dr = outbox_drain_batch(ob, 3, count)
+  let ob = dr[0]
+  let b = dr[1]
+  for j in 0..b.len() {
+    let ak = outbox_ack(ob, b[j].seq)
+    let ob = ak[0]
+  }
+  return ob
+}
+
+test property_replay_checkpoint_and_seeded_simulation {
+  let ob = simulate_seeded_outbox(2026, 8)
+  assert outbox_invariants_hold(ob)
+  assert ob.acked_count > 0
+  let tail = outbox_replay_from(ob, ob.checkpoint_seq)
+  assert tail.len() == 8 - ob.checkpoint_seq
+}
+
+test witness_reversible_strand_branches {
+  enqueue_outbox(3)
+  ack_outbox(2, 2)
+  dead_letter_outbox(1)
+  assert OutboxPending(3) == 0
+  assert OutboxAcked(2) == 2
+  assert OutboxDeadLetter(3) == 1
+  assert ReplayCheckpoint(2) == 2
+}

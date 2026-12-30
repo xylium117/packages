@@ -1,0 +1,80 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/linearizability`.
+
+use std::time
+use std::temporal
+use src::lib
+
+branch linearize_op_step(inv: Int, lin: Int, resp: Int, val: Int) {
+  commit ~> InvokeTick(t + 1) = inv
+  commit ~> LinTick(t + 1) = lin
+  commit ~> ResponseTick(t + 1) = resp
+  commit ~> PrecedingLinTick(t + 1) = LinTick(t)
+  commit ~> FollowingLinTick(t + 1) = lin
+  commit ~> ObservedRegisterValue(t + 1) = val
+  commit ~> ExpectedSeqValue(t + 1) = val
+  revert ~> InvokeTick(t + 1) = InvokeTick(t)
+  revert ~> LinTick(t + 1) = LinTick(t)
+  revert ~> ResponseTick(t + 1) = ResponseTick(t)
+  revert ~> PrecedingLinTick(t + 1) = PrecedingLinTick(t)
+  revert ~> FollowingLinTick(t + 1) = FollowingLinTick(t)
+  revert ~> ObservedRegisterValue(t + 1) = ObservedRegisterValue(t)
+  revert ~> ExpectedSeqValue(t + 1) = ExpectedSeqValue(t)
+}
+
+test witness_temporal_linearization {
+  linearize_op_step(2, 3, 5, 42)
+  assert LinTick(1) == 3
+  assert ObservedRegisterValue(1) == 42
+}
+
+test witness_sequential_register_and_precedence {
+  let op1 = LinearizableOp {
+    op_id: 1,
+    kind: OpKind::Write,
+    interval: time_range_new(0, 4),
+    lin_tick: 2,
+    expected_val: 0,
+    arg_val: 10,
+    return_val: 10,
+  }
+  let op2 = LinearizableOp {
+    op_id: 2,
+    kind: OpKind::CompareAndSwap,
+    interval: time_range_new(4, 8),
+    lin_tick: 5,
+    expected_val: 10,
+    arg_val: 25,
+    return_val: 1,
+  }
+  let op3 = LinearizableOp {
+    op_id: 3,
+    kind: OpKind::Read,
+    interval: time_range_new(6, 10),
+    lin_tick: 9,
+    expected_val: 0,
+    arg_val: 0,
+    return_val: 25,
+  }
+  assert real_time_precedence_valid(op1, op2)
+  assert sequential_register_valid([op1, op2, op3], 0)
+  assert lin_trajectory_monotonic([2, 5, 9])
+}
+
+test witness_strict_serializability_and_snapshot_isolation {
+  let tx1 = StrictTx {
+    tx_id: 1,
+    interval: time_range_new(1, 5),
+    commit_tick: 4,
+    snapshot_tick: 1,
+    write_keys: [1, 2],
+  }
+  let tx2 = StrictTx {
+    tx_id: 2,
+    interval: time_range_new(3, 9),
+    commit_tick: 7,
+    snapshot_tick: 3,
+    write_keys: [3, 4],
+  }
+  assert strict_serializability_valid([tx1, tx2])
+  assert snapshot_isolation_pair_valid(SnapshotTxPair { tx_a: tx1, tx_b: tx2 })
+}

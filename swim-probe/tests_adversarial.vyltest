@@ -1,0 +1,44 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/swim-probe`.
+
+use src::lib
+
+test pruned_lhm_overflow_and_negative_counts {
+  // suspect_member when AliveCount == 0 violates NonNegativeAlive -> pruned, revert survives
+  suspect_member(1)
+  assert AliveCount(1) == 0
+  assert SuspectCount(1) == 0
+
+  // LHM > 8 violates LhmMaxCap -> pruned, revert survives
+  add_alive_member()
+  suspect_member(9)
+  assert LocalHealthMultiplier(3) == 0
+}
+
+test adversarial_stale_incarnation_and_dead_resurrection {
+  let d0 = swim_new("n1", 4, 2)
+  let d0 = swim_add_member(d0, "n2", 3)
+
+  // Stale Suspect gossip at incarnation 2 (< 3) must be ignored
+  let d1 = swim_apply_gossip(d0, GossipUpdate {
+    target_id: "n2",
+    health: MemberHealth::Suspect,
+    incarnation: 2,
+    tx_count: 0,
+  })
+  assert swim_count_health(d1, MemberHealth::Alive) == 2
+
+  // Dead at incarnation 3 cannot be overridden by Alive at same incarnation 3
+  let d2 = swim_apply_gossip(d1, GossipUpdate {
+    target_id: "n2",
+    health: MemberHealth::Dead,
+    incarnation: 3,
+    tx_count: 0,
+  })
+  let d3 = swim_apply_gossip(d2, GossipUpdate {
+    target_id: "n2",
+    health: MemberHealth::Alive,
+    incarnation: 3,
+    tx_count: 0,
+  })
+  assert swim_count_health(d3, MemberHealth::Dead) == 1
+}

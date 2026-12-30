@@ -1,0 +1,273 @@
+/// `@veyll/anomaly-guard` — Deterministic Streaming Anomaly Detector
+/// (EWMA, CUSUM, MAD, Seasonal Decomposition) with Alert Deduplication (Weave).
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state SamplesProcessed(t) : Int = 0
+state AlertsEmitted(t) : Int = 0
+state SuppressedAlerts(t) : Int = 0
+state SlaBreaches(t) : Int = 0
+
+constraint NonNegativeSamples {
+  forall t: SamplesProcessed(t) >= 0
+}
+
+constraint NonNegativeAlerts {
+  forall t: AlertsEmitted(t) >= 0
+}
+
+constraint NonNegativeSuppressed {
+  forall t: SuppressedAlerts(t) >= 0
+}
+
+constraint SlaBreachBounded {
+  forall t: SlaBreaches(t) == 0
+}
+
+branch ingest_sample_branch(breach: Int) {
+  commit ~> SamplesProcessed(t + 1) = SamplesProcessed(t) + 1
+  commit ~> SlaBreaches(t + 1) = SlaBreaches(t) + breach
+  revert ~> SamplesProcessed(t + 1) = SamplesProcessed(t)
+  revert ~> SlaBreaches(t + 1) = SlaBreaches(t)
+}
+
+branch emit_alert_branch(deduped: Int) {
+  commit ~> AlertsEmitted(t + 1) = AlertsEmitted(t) + (1 - deduped)
+  commit ~> SuppressedAlerts(t + 1) = SuppressedAlerts(t) + deduped
+  revert ~> AlertsEmitted(t + 1) = AlertsEmitted(t)
+  revert ~> SuppressedAlerts(t + 1) = SuppressedAlerts(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum DetectorKind {
+  EWMA,
+  CUSUM,
+  MAD,
+  Seasonal,
+}
+
+pub struct AnomalyAlert {
+  kind: DetectorKind,
+  ts_ms: Int,
+  value: Float,
+  score: Float,
+  threshold: Float,
+}
+
+pub struct GuardConfig {
+  window_size: Int,
+  alpha: Float,
+  ewma_threshold: Float,
+  cusum_k: Float,
+  cusum_h: Float,
+  mad_z_threshold: Float,
+  seasonal_period: Int,
+  seasonal_threshold: Float,
+  cooldown_ms: Int,
+}
+
+pub struct DetectorState {
+  config: GuardConfig,
+  ring: List<Float>,
+  ewma: Float,
+  cusum_pos: Float,
+  cusum_neg: Float,
+  sample_count: Int,
+  last_alert_ts: Map<String, Int>,
+  alerts: List<AnomalyAlert>,
+  suppressed_count: Int,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn abs_f(x: Float) : Float {
+  return if x < 0.0 { -x } else { x }
+}
+
+fn max_f(a: Float, b: Float) : Float {
+  return if a > b { a } else { b }
+}
+
+fn sort_floats(xs: List<Float>) : List<Float> {
+  let out = xs
+  let n = len(out)
+  if n <= 1 {
+    return out
+  }
+  for i in 0..n {
+    for j in 0..(n - 1) {
+      let a = out[j]
+      let b = out[j + 1]
+      let out = if a > b { list_set(list_set(out, j, b), j + 1, a) } else { out }
+    }
+  }
+  return out
+}
+
+fn median_f(xs: List<Float>) : Float {
+  let n = len(xs)
+  if n == 0 {
+    return 0.0
+  }
+  let s = sort_floats(xs)
+  let mid = n / 2
+  if (n % 2) == 1 {
+    return s[mid]
+  }
+  return (s[mid - 1] + s[mid]) / 2.0
+}
+
+fn kind_key(kind: DetectorKind) : String {
+  return match kind {
+    DetectorKind::EWMA => "EWMA",
+    DetectorKind::CUSUM => "CUSUM",
+    DetectorKind::MAD => "MAD",
+    DetectorKind::Seasonal => "SEASONAL",
+  }
+}
+
+fn append_ring(ring: List<Float>, v: Float, cap: Int) : List<Float> {
+  let next = push(ring, v)
+  if len(next) <= cap {
+    return next
+  }
+  let trimmed = []
+  for i in 1..len(next) {
+    let trimmed = push(trimmed, next[i])
+  }
+  return trimmed
+}
+
+// ── Streaming Detector API ────────────────────────────────────────────────
+
+pub fn guard_new(cfg: GuardConfig) : DetectorState {
+  return DetectorState {
+    config: cfg,
+    ring: [],
+    ewma: 0.0,
+    cusum_pos: 0.0,
+    cusum_neg: 0.0,
+    sample_count: 0,
+    last_alert_ts: map_empty(),
+    alerts: [],
+    suppressed_count: 0,
+  }
+}
+
+pub fn ingest_sample(st: DetectorState, value: Float, ts_ms: Int) : DetectorState {
+  let cfg = st.config
+  let count = st.sample_count + 1
+  let next_ewma = if st.sample_count == 0 {
+    value
+  } else {
+    (cfg.alpha * value) + ((1.0 - cfg.alpha) * st.ewma)
+  }
+
+  let ref_ewma = if st.sample_count == 0 { value } else { st.ewma }
+  let ewma_dev = abs_f(value - ref_ewma)
+  let c_pos = if st.sample_count == 0 { 0.0 } else { max_f(0.0, st.cusum_pos + (value - ref_ewma - cfg.cusum_k)) }
+  let c_neg = if st.sample_count == 0 { 0.0 } else { max_f(0.0, st.cusum_neg + (ref_ewma - value - cfg.cusum_k)) }
+  let cusum_score = max_f(c_pos, c_neg)
+
+  let next_ring = append_ring(st.ring, value, cfg.window_size)
+  let mad_z = if len(st.ring) >= 5 {
+    let med = median_f(st.ring)
+    let devs = []
+    for i in 0..len(st.ring) {
+      let devs = push(devs, abs_f(st.ring[i] - med))
+    }
+    let mad = median_f(devs)
+    if mad > 0.0001 {
+      (0.6745 * abs_f(value - med)) / mad
+    } else {
+      0.0
+    }
+  } else {
+    0.0
+  }
+
+  let seasonal_dev = if cfg.seasonal_period > 0 && len(st.ring) >= cfg.seasonal_period {
+    let prev_season = st.ring[len(st.ring) - cfg.seasonal_period]
+    abs_f(value - prev_season)
+  } else {
+    0.0
+  }
+
+  let c0 = []
+  let c1 = if st.sample_count >= 3 && ewma_dev > cfg.ewma_threshold {
+    push(c0, AnomalyAlert {
+      kind: DetectorKind::EWMA,
+      ts_ms: ts_ms,
+      value: value,
+      score: ewma_dev,
+      threshold: cfg.ewma_threshold,
+    })
+  } else {
+    c0
+  }
+  let c2 = if st.sample_count >= 3 && cusum_score > cfg.cusum_h {
+    push(c1, AnomalyAlert {
+      kind: DetectorKind::CUSUM,
+      ts_ms: ts_ms,
+      value: value,
+      score: cusum_score,
+      threshold: cfg.cusum_h,
+    })
+  } else {
+    c1
+  }
+  let c3 = if st.sample_count >= 3 && mad_z > cfg.mad_z_threshold {
+    push(c2, AnomalyAlert {
+      kind: DetectorKind::MAD,
+      ts_ms: ts_ms,
+      value: value,
+      score: mad_z,
+      threshold: cfg.mad_z_threshold,
+    })
+  } else {
+    c2
+  }
+  let candidates = if st.sample_count >= 3 && seasonal_dev > cfg.seasonal_threshold {
+    push(c3, AnomalyAlert {
+      kind: DetectorKind::Seasonal,
+      ts_ms: ts_ms,
+      value: value,
+      score: seasonal_dev,
+      threshold: cfg.seasonal_threshold,
+    })
+  } else {
+    c3
+  }
+
+  let alerts = st.alerts
+  let last_ts = st.last_alert_ts
+  let suppressed = st.suppressed_count
+
+  for i in 0..len(candidates) {
+    let a = candidates[i]
+    let k = kind_key(a.kind)
+    let can_emit = match map_get(last_ts, k) {
+      Option::Some(prev_t) => (ts_ms - prev_t) >= cfg.cooldown_ms,
+      Option::None => true,
+    }
+    let alerts = if can_emit { push(alerts, a) } else { alerts }
+    let last_ts = if can_emit { map_insert(last_ts, k, ts_ms) } else { last_ts }
+    let suppressed = if can_emit { suppressed } else { suppressed + 1 }
+  }
+
+  return DetectorState {
+    config: cfg,
+    ring: next_ring,
+    ewma: next_ewma,
+    cusum_pos: c_pos,
+    cusum_neg: c_neg,
+    sample_count: count,
+    last_alert_ts: last_ts,
+    alerts: alerts,
+    suppressed_count: suppressed,
+  }
+}

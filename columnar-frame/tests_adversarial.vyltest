@@ -1,0 +1,41 @@
+/// Adversarial & Corrupt-Column Suite (✕ PRUNED) for `@veyll/columnar-frame`.
+
+use src::lib
+
+test pruned_negative_rows_or_cols {
+  // Negative RowCount violates NonNegativeRows -> commit pruned
+  append_batch(-3, 2)
+  assert RowCount(1) == 0
+
+  // Negative ColumnCount violates NonNegativeCols -> commit pruned
+  append_batch(5, -1)
+  assert ColumnCount(2) == 0
+  assert RowCount(2) == 0
+}
+
+test adversarial_corrupt_columns_mismatched_lengths_and_missing_preds {
+  // Mismatched row counts across columns must fail batch_build
+  let c1 = make_rle_column("a", [1, 2, 3])
+  let c2 = make_rle_column("b", [1, 2])
+  assert batch_build([c1, c2]).is_none()
+
+  // Out-of-bounds dictionary code rejected
+  assert decode_dict_str(DictColumn { dict: ["x"], codes: [0, 5] }).is_none()
+
+  // Non-positive RLE run length or mismatched lengths rejected
+  assert decode_rle_int(RleColumn { values: [1], runs: [0] }).is_none()
+  assert decode_rle_int(RleColumn { values: [1, 2], runs: [3] }).is_none()
+
+  // Corrupt DoD / Bitpack metadata rejected
+  assert decode_dod_int(DodColumn { count: 4, base: 0, first_delta: 1, dods: [0] }).is_none()
+  assert decode_bitpack_int(BitpackColumn { count: 3, min_val: 0, bit_width: 0, words: [0] }).is_none()
+  assert decode_bitpack_int(BitpackColumn { count: 3, min_val: 0, bit_width: 2, words: [] }).is_none()
+
+  // Range overflow (> 30-bit span) in bitpack rejected
+  assert encode_bitpack_int([0, 2000000000]).is_none()
+
+  // Predicate referencing nonexistent column prunes safely
+  let batch = match batch_build([c1]) { Option::Some(b) => b, Option::None => ColumnarBatch { row_count: 0, columns: [], checksum: "" } }
+  let missing_pred = [ColumnPredicate { col_name: "nope", op: "EQ", int_val: 1, hi_val: 0, str_val: "" }]
+  assert can_prune_batch(batch, missing_pred)
+}

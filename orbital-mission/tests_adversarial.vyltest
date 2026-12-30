@@ -1,0 +1,51 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/orbital-mission`.
+
+use src::lib
+
+test pruned_budget_and_corridor_violations {
+  // Exceeding MaxDeltaVMps (12000) violates DeltaVBudgetSafe -> pruned
+  record_mission_burn(1, 15000, 500, 300)
+  assert MissionBurns(1) == 0
+
+  // Consuming more propellant than PropellantKg (2500) violates PropellantRemainingNonNeg -> pruned
+  record_mission_burn(1, 1000, 3000, 300)
+  assert MissionBurns(2) == 0
+
+  // Periapsis below SafeAltFloorKm (150) violates PeriapsisCorridorSafe -> pruned
+  record_mission_burn(1, 1000, 400, 90)
+  assert MissionBurns(3) == 0
+
+  // Negative burn count violates MissionBurnsNonNeg -> pruned
+  record_mission_burn(-1, 500, 100, 300)
+  assert MissionBurns(4) == 0
+}
+
+test adversarial_invalid_mission_inputs {
+  // Non-positive mu or radii in Hohmann / Bi-Elliptic
+  assert plan_hohmann_transfer(0.0, 7000.0, 10000.0).is_none()
+  assert plan_hohmann_transfer(398600.0, -100.0, 10000.0).is_none()
+  assert plan_bielliptic_transfer(398600.0, 7000.0, 40000.0, 20000.0).is_none()
+
+  // Invalid Lambert time of flight or zero vector
+  let z = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  let r1 = Vec3 { x: 7000.0, y: 0.0, z: 0.0 }
+  assert solve_lambert_universal(398600.0, r1, z, z, z, 1000.0, true).is_none()
+  assert solve_lambert_universal(398600.0, r1, r1, z, z, -10.0, true).is_none()
+
+  // Unsafe gravity assist periapsis
+  let ga = evaluate_gravity_assist(398600.0, 6378.0, 160.0, 80.0, 6.0)
+  let unsafe_flagged = match ga {
+    Option::Some(g) => !g.safe_corridor,
+    Option::None => false,
+  }
+  assert unsafe_flagged
+
+  // Insufficient propellant for requested burn
+  let over_burn = [BurnSpec { name: "OVER", dv_mps: 25000.0, isp_s: 300.0, min_peri_alt_km: 300.0 }]
+  let rep = evaluate_mission_budget(1000.0, 500.0, 150.0, over_burn)
+  let infeasible = match rep {
+    Option::Some(r) => !r.feasible && r.propellant_remaining_kg < 0.0,
+    Option::None => false,
+  }
+  assert infeasible
+}

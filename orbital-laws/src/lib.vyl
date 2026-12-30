@@ -1,0 +1,187 @@
+/// `@veyll/orbital-laws` — Astrodynamics & Orbital Mechanics Invariant Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::physics` and `std::linalg`.
+/// Covers:
+/// - Kepler's Second Law (areal velocity / specific angular momentum conservation)
+/// - Vis-viva equation & specific orbital energy bounds
+/// - Escape-velocity vs circular-velocity thresholds
+/// - Safe periapsis & atmospheric entry corridor margins
+/// - Delta-v budget & Tsiolkovsky propellant mass invariants
+
+use std::linalg
+use std::math
+use std::physics
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct OrbitalState {
+  pos_km: Vec3,
+  vel_kms: Vec3,
+  mu_km3_s2: Float,
+}
+
+pub struct OrbitElements {
+  semi_major_axis_km: Float,
+  eccentricity: Float,
+  body_radius_km: Float,
+  min_atm_alt_km: Float,
+}
+
+pub struct ManeuverBurn {
+  isp_s: Float,
+  dry_mass_kg: Float,
+  propellant_mass_kg: Float,
+  planned_dv_mps: Float,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ──────────────────
+
+state SpecificAngMom(t) : Int = 52000
+state InitialAngMom(t) : Int = 52000
+state SpecificEnergyJkg(t) : Int = -29800000
+state EscapeSpeedMps(t) : Int = 11186
+state CircularSpeedMps(t) : Int = 7909
+state PeriapsisAltKm(t) : Int = 400
+state MinSafeAltKm(t) : Int = 160
+state EccentricityBps(t) : Int = 120
+state DeltaVUsedMps(t) : Int = 0
+state DeltaVBudgetMps(t) : Int = 3200
+state PropellantMassKg(t) : Int = 1500
+state VisVivaErrorM2s2(t) : Int = 0
+state VisVivaTolM2s2(t) : Int = 10
+state SemiMajorAxisKm(t) : Int = 6778
+
+// ── Exported Formal Temporal Constraints ──────────────────────────────────
+
+/// Kepler's Second Law: specific angular momentum |r x v| is invariant.
+constraint ArealVelocityConserved {
+  forall t: SpecificAngMom(t) == InitialAngMom(t)
+}
+
+/// Bound elliptical orbits have strictly negative specific orbital energy.
+constraint BoundOrbitNegativeEnergy {
+  forall t: SpecificEnergyJkg(t) < 0
+}
+
+/// Local escape speed always exceeds local circular speed (sqrt(2) * v_circ).
+constraint EscapeThresholdCheck {
+  forall t: EscapeSpeedMps(t) > CircularSpeedMps(t)
+}
+
+/// Periapsis altitude must remain above the minimum safe atmospheric corridor.
+constraint PeriapsisAboveAtmosphere {
+  forall t: PeriapsisAltKm(t) >= MinSafeAltKm(t)
+}
+
+/// Orbital eccentricity is non-negative.
+constraint EccentricityBound {
+  forall t: EccentricityBps(t) >= 0
+}
+
+/// Closed elliptical orbits require eccentricity strictly less than 1.0 (10000 bps).
+constraint EllipseEccentricitySubUnity {
+  forall t: EccentricityBps(t) < 10000
+}
+
+/// Cumulative delta-v expended must not exceed mission budget.
+constraint DeltaVBudgetRespected {
+  forall t: DeltaVUsedMps(t) <= DeltaVBudgetMps(t)
+}
+
+/// Remaining propellant mass must be non-negative.
+constraint PropellantMassPositive {
+  forall t: PropellantMassKg(t) >= 0
+}
+
+/// Vis-viva residual |v^2 - mu*(2/r - 1/a)| must stay within numerical tolerance.
+constraint VisVivaResidualZero {
+  forall t: VisVivaErrorM2s2(t) <= VisVivaTolM2s2(t)
+}
+
+/// Bound elliptical semi-major axis must be strictly positive.
+constraint SemiMajorAxisPositive {
+  forall t: SemiMajorAxisKm(t) > 0
+}
+
+// ── Pure Orbital Mechanics Validators ─────────────────────────────────────
+
+/// Specific angular momentum vector `h = r x v`.
+pub fn specific_angular_momentum(s: OrbitalState) : Vec3 {
+  return s.pos_km.cross(s.vel_kms)
+}
+
+/// Verify Kepler's Second Law: areal velocity `|r x v| / 2` matches between two orbit points.
+pub fn kepler_area_law_holds(s0: OrbitalState, s1: OrbitalState, tol: Float) : Bool {
+  let h0 = specific_angular_momentum(s0).norm() * 0.5
+  let h1 = specific_angular_momentum(s1).norm() * 0.5
+  return abs_float(h1 - h0) <= tol
+}
+
+/// Specific orbital energy `epsilon = v^2 / 2 - mu / r` (km^2/s^2).
+pub fn specific_orbital_energy(s: OrbitalState) : Float {
+  let r = s.pos_km.norm()
+  let v2 = s.vel_kms.norm_sq()
+  return 0.5 * v2 - s.mu_km3_s2 / r
+}
+
+/// Verify vis-viva relation `|v^2 - mu * (2/r - 1/a)| <= tol` for a given semi-major axis `a`.
+pub fn vis_viva_valid(s: OrbitalState, semi_major_axis_km: Float, tol: Float) : Bool {
+  let r = s.pos_km.norm()
+  if r <= 0.0 || s.mu_km3_s2 <= 0.0 || semi_major_axis_km == 0.0 {
+    return false
+  }
+  let v2 = s.vel_kms.norm_sq()
+  let expected_v2 = s.mu_km3_s2 * (2.0 / r - 1.0 / semi_major_axis_km)
+  return abs_float(v2 - expected_v2) <= tol
+}
+
+/// Local escape speed `sqrt(2 * mu / r)` (km/s).
+pub fn escape_velocity_kms(mu_km3_s2: Float, radius_km: Float) : Float {
+  return sqrt_f(2.0 * mu_km3_s2 / radius_km)
+}
+
+/// Return `true` if `s` is gravitationally bound (`v < v_escape` and `epsilon < 0`).
+pub fn is_bound_orbit(s: OrbitalState) : Bool {
+  let r = s.pos_km.norm()
+  if r <= 0.0 || s.mu_km3_s2 <= 0.0 {
+    return false
+  }
+  let v_esc = escape_velocity_kms(s.mu_km3_s2, r)
+  return s.vel_kms.norm() < v_esc && specific_orbital_energy(s) < 0.0
+}
+
+/// Return `true` if periapsis `a * (1 - e)` clears `body_radius_km + min_atm_alt_km`.
+pub fn safe_periapsis_corridor(el: OrbitElements) : Bool {
+  if el.semi_major_axis_km <= 0.0 || el.eccentricity < 0.0 || el.eccentricity >= 1.0 {
+    return false
+  }
+  let r_p = el.semi_major_axis_km * (1.0 - el.eccentricity)
+  return r_p >= el.body_radius_km + el.min_atm_alt_km
+}
+
+/// Tsiolkovsky delta-v capability `Isp * g0 * ln((m_dry + m_prop) / m_dry)` (m/s).
+pub fn tsiolkovsky_dv_mps(burn: ManeuverBurn) : Float {
+  if burn.dry_mass_kg <= 0.0 || burn.propellant_mass_kg < 0.0 || burn.isp_s <= 0.0 {
+    return 0.0
+  }
+  let g0 = 9.80665
+  let m0 = burn.dry_mass_kg + burn.propellant_mass_kg
+  return burn.isp_s * g0 * ln(m0 / burn.dry_mass_kg)
+}
+
+/// Verify that the spacecraft has sufficient propellant for `burn.planned_dv_mps`.
+pub fn delta_v_budget_valid(burn: ManeuverBurn) : Bool {
+  if burn.planned_dv_mps < 0.0 || burn.dry_mass_kg <= 0.0 || burn.propellant_mass_kg < 0.0 {
+    return false
+  }
+  return tsiolkovsky_dv_mps(burn) >= burn.planned_dv_mps
+}
+
+/// Rotate an orbital state vector in the XY orbital plane using `Mat2` and verify norm preservation.
+pub fn orbital_plane_rotation_preserves_norm(pos_xy: Vec2, angle_rad: Float, tol: Float) : Bool {
+  let c = cos_f(angle_rad)
+  let s = sin_f(angle_rad)
+  let rot = mat2(c, -s, s, c)
+  let rotated = mat2_mul_vec2(rot, pos_xy)
+  return abs_float(rotated.norm() - pos_xy.norm()) <= tol
+}

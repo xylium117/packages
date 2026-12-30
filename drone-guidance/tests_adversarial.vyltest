@@ -1,0 +1,54 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/drone-guidance`.
+
+use src::lib
+
+test pruned_drone_safety_violations {
+  // Geofence breach (> 0) -> pruned
+  record_guidance_tick(1, 1, 0, 80)
+  assert GuidanceTicks(1) == 0
+
+  // Collision violation (> 0) -> pruned
+  record_guidance_tick(1, 0, 1, 80)
+  assert GuidanceTicks(2) == 0
+
+  // Battery below MinBatteryReservePct (15) -> pruned
+  record_guidance_tick(1, 0, 0, 10)
+  assert GuidanceTicks(3) == 0
+}
+
+test adversarial_invalid_guidance_inputs {
+  let bad_fence = GeofenceBox {
+    min_x: 10.0,
+    max_x: 5.0,
+    min_y: -10.0,
+    max_y: 10.0,
+    min_z: 0.0,
+    max_z: 10.0,
+  }
+  let cfg = GuidanceConfig {
+    max_speed: 5.0,
+    max_accel: 3.0,
+    safety_margin: 2.0,
+    rth_battery_pct: 20.0,
+    home: Vec3 { x: 0.0, y: 0.0, z: 2.0 },
+    dt: 0.1,
+  }
+  let st = DroneState {
+    pos: Vec3 { x: 0.0, y: 0.0, z: 5.0 },
+    vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    attitude: Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 },
+    battery_pct: 90.0,
+    mode: FlightMode::Cruise,
+  }
+  assert step_drone_guidance(st, Vec3 { x: 1.0, y: 1.0, z: 5.0 }, bad_fence, [], cfg).is_none()
+  let empty_wps : List<Vec3> = []
+  let good_fence = GeofenceBox {
+    min_x: -10.0,
+    max_x: 10.0,
+    min_y: -10.0,
+    max_y: 10.0,
+    min_z: 0.0,
+    max_z: 10.0,
+  }
+  assert plan_waypoint_mission(st, empty_wps, good_fence, [], cfg, 10).is_none()
+}

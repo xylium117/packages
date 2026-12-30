@@ -1,0 +1,26 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/crdt-graphs`.
+
+use src::lib
+
+test pruned_cyclic_or_negative_graph_branch {
+  // IsAcyclic = 0 violates DagAcyclic -> commit pruned, revert survives
+  graph_mutate(1, 1, 0)
+  assert IsAcyclic(1) == 1
+  assert VertexCount(1) == 0
+
+  // Negative edge count violates NonNegativeEdges
+  graph_mutate(0, -1, 1)
+  assert EdgeCount(2) == 0
+}
+
+test adversarial_self_loop_and_cycle_rejection {
+  let d0 = cdag_add_vertex(cdag_new(GraphBias::AddWins), "A", "r1")
+  // Self-loop rejected
+  assert cdag_add_edge(d0, "A", "A", "r1").is_none()
+
+  let d1 = match cdag_add_edge(d0, "A", "B", "r1") { Option::Some(x) => x, Option::None => d0 }
+  let d2 = match cdag_add_edge(d1, "B", "C", "r1") { Option::Some(x) => x, Option::None => d1 }
+  // Back-edge C -> A rejected locally
+  assert cdag_add_edge(d2, "C", "A", "r1").is_none()
+  assert cdag_is_acyclic(d2)
+}

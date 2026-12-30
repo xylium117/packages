@@ -1,0 +1,33 @@
+use src::lib
+
+test adversarial_release_blocked_during_active_regulatory_hold {
+  let e = escrow_new("ESC-ADV-1", "b", "s", ["a1"], 10000, 100)
+  let e = escrow_add_milestone(e, "M1", 10000, [], 1)
+  let e = escrow_approve_milestone(e, "M1", "b")
+  let e = escrow_place_hold(e, "SANCTION-1", HoldReason::SanctionsScreen)
+
+  let e = escrow_release_milestone(e, "M1")
+  assert e.released_cents == 0
+  assert e.locked_cents == 10000
+}
+
+test adversarial_duplicate_approver_cannot_satisfy_quorum {
+  let e = escrow_new("ESC-ADV-2", "b", "s", ["a1"], 10000, 100)
+  let e = escrow_add_milestone(e, "M1", 10000, [], 2)
+  let e = escrow_approve_milestone(e, "M1", "b")
+  let e = escrow_approve_milestone(e, "M1", "b")
+  let e = escrow_release_milestone(e, "M1")
+  assert e.released_cents == 0
+}
+
+test adversarial_invalid_split_award_and_expired_fx_rejected {
+  let e = escrow_new("ESC-ADV-3", "b", "s", ["a1"], 10000, 100)
+  let e = escrow_open_dispute(e, "D1", 10000, 10)
+  let e = escrow_resolve_dispute(e, "D1", ArbitrationOutcome::SplitAward, 4000, 5000, 1)
+  assert e.locked_cents == 10000
+  assert escrow_verify_invariants(e)
+
+  let fx = FxQuote { base_ccy: "USD", quote_ccy: "JPY", rate_bps: 1500000, spread_bps: 10, valid_until_tick: 5 }
+  let expired_fx = escrow_apply_fx_leg(10000, fx, 10)
+  assert expired_fx.is_none()
+}

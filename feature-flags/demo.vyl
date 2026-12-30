@@ -1,0 +1,42 @@
+/// Demonstration of `@veyll/feature-flags` sticky bucketing, prerequisite DAGs & guardrail rollback.
+
+use std::collections
+use src::lib
+
+test demo_feature_flags {
+  let eng = new_flag_engine()
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "new-checkout-ui",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "v1",
+    treatment_variant: "v2",
+    prerequisites: [],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 100, max_p99_ms: 250 },
+    rolled_back: false,
+  })
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "one-click-pay",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "control",
+    treatment_variant: "enabled",
+    prerequisites: [FlagPrerequisite { flag_key: "new-checkout-ui", required_variant: "v2" }],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 50, max_p99_ms: 300 },
+    rolled_back: false,
+  })
+
+  let r = evaluate_flag(eng, "one-click-pay", "user-42")
+  assert r.variant == "enabled"
+
+  let eng = check_guardrail_and_rollback(eng, "one-click-pay", GuardrailSample {
+    error_bps: 200,
+    p99_ms: 180,
+    sample_size: 1000,
+  })
+  let r_after = evaluate_flag(eng, "one-click-pay", "user-42")
+  assert r_after.variant == "control"
+  assert r_after.reason == "rolled_back"
+}

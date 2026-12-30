@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/inbox-dedup"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Idempotent message deduplicator with sliding nonce windows, BLAKE3 payload-hash verification, conflicting-retry detection, and TTL compaction."
+license = "MIT OR Apache-2.0"
+keywords = ["inbox", "dedup", "idempotency", "nonce", "blake3", "ttl", "compaction"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeEntries = "forall t: DedupEntries(t) >= 0"
+NonNegativeConflicts = "forall t: DedupConflicts(t) >= 0"
+NonNegativeFloor = "forall t: WindowFloorTick(t) >= 0"
+NonNegativeCompacted = "forall t: CompactedCount(t) >= 0"

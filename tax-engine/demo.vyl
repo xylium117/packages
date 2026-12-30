@@ -1,0 +1,24 @@
+/// Runnable example for `@veyll/tax-engine`.
+
+use src::lib
+
+fn main() : Int {
+  let e0 = tax_engine_new()
+  // EU VAT 20% standard, 5% reduced, physical nexus active
+  let e1 = match register_jurisdiction(e0, 1, 276, TaxRegime::VAT, 2000, 500, 100000, 100, true) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  let lines = [
+  InvoiceLine { line_id: 1, net_amount: 10000, category: TaxCategory::Standard },
+  InvoiceLine { line_id: 2, net_amount: 2000, category: TaxCategory::Reduced }
+  ]
+  let e2 = match determine_and_post_invoice(e1, 501, 42, 1, 202601, false, lines) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  let ret = export_filing_return(e2, 1, 202601)
+  assert ret.tax_due == 2100
+  assert audit_invoice(e2.invoices[0])
+  return 0
+}

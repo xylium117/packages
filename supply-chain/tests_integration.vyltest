@@ -1,0 +1,44 @@
+/// Integration & Replay Verification Suite for `@veyll/supply-chain`.
+
+use src::lib
+
+fn unwrap_sc_int(opt: Option<SupplyLedger>, fb: SupplyLedger) : SupplyLedger {
+  return match opt {
+    Option::Some(l) => l,
+    Option::None => fb,
+  }
+}
+
+fn check_multi_tier_bom_and_conservation() : Bool {
+  let s0 = supply_ledger_new(-20, -10)
+  let s1 = unwrap_sc_int(register_lot(s0, "RAW-1", "CHEM-A", 40, "Plant1", 10), s0)
+  let s2 = unwrap_sc_int(register_lot(s1, "RAW-2", "CHEM-B", 20, "Plant1", 20), s1)
+  let s3 = unwrap_sc_int(assemble_bom(s2, "SUB-1", "MIX-AB", 10, ["RAW-1", "RAW-2"], [25, 20], "Plant1", 30), s2)
+  let s4 = unwrap_sc_int(assemble_bom(s3, "FIN-1", "FINAL-KIT", 5, ["SUB-1"], [10], "DistHub", 40), s3)
+
+  let raw1_rem = match map_get(s4.lots, "RAW-1") {
+    Option::Some(l) => l.remaining_qty,
+    Option::None => -1,
+  }
+  let rep = trace_upstream_lineage(s4, "FIN-1")
+  return raw1_rem == 15 &&
+    len(rep.ancestor_lots) == 3 &&
+    rep.custody_verified &&
+    !rep.has_quarantined_ancestor
+}
+
+fn check_cold_chain_excursion_quarantine() : Bool {
+  let s0 = supply_ledger_new(2, 8)
+  let s1 = unwrap_sc_int(register_lot(s0, "COLD-1", "BIOLOGIC", 10, "DepotA", 100), s0)
+  let s2 = unwrap_sc_int(record_temperature(s1, "COLD-1", 14, 150), s1)
+  let transfer_after = transfer_custody(s2, "COLD-1", "DepotA", "HospitalB", 200)
+  return len(s2.excursions) == 1 && transfer_after.is_none()
+}
+
+test integration_multi_tier_bom_lineage {
+  assert check_multi_tier_bom_and_conservation()
+}
+
+test integration_cold_chain_excursion_blocks_transfer {
+  assert check_cold_chain_excursion_quarantine()
+}

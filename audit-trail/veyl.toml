@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/audit-trail"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Tamper-evident enterprise compliance log with causal ordering, legal holds, retention sweeps, and regulator export bundles."
+license = "MIT OR Apache-2.0"
+keywords = ["audit-trail", "compliance", "merkle", "causal-order", "legal-hold", "retention"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/merkle-log" = { version = "1.0.0", path = "../merkle-log" }
+"@veyll/causal-rules" = { version = "1.0.0", path = "../causal-rules" }
+
+[constraints]
+NonNegativeAuditCount = "forall t: AuditCount(t) >= 0"
+NonNegativeLegalHolds = "forall t: ActiveLegalHolds(t) >= 0"
+NonNegativeSweptRecords = "forall t: SweptRecords(t) >= 0"
+NonNegativeExports = "forall t: ExportBundles(t) >= 0"

@@ -1,0 +1,45 @@
+/// End-to-end demonstration of `@veyll/drone-guidance`.
+
+use src::lib
+
+fn run_drone_demo() : Bool {
+  let fence = GeofenceBox {
+    min_x: -50.0,
+    max_x: 50.0,
+    min_y: -50.0,
+    max_y: 50.0,
+    min_z: 0.0,
+    max_z: 40.0,
+  }
+  let obstacles = [
+  ObstacleSphere { cx: 10.0, cy: 1.5, cz: 10.0, radius: 2.5 },
+  ]
+  let cfg = GuidanceConfig {
+    max_speed: 6.0,
+    max_accel: 4.0,
+    safety_margin: 3.0,
+    rth_battery_pct: 20.0,
+    home: Vec3 { x: 0.0, y: 0.0, z: 2.0 },
+    dt: 0.1,
+  }
+  let init = DroneState {
+    pos: Vec3 { x: 0.0, y: 0.0, z: 10.0 },
+    vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    attitude: Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 },
+    battery_pct: 95.0,
+    mode: FlightMode::Takeoff,
+  }
+  let wps = [Vec3 { x: 20.0, y: 0.0, z: 10.0 }]
+  let trace_opt = plan_waypoint_mission(init, wps, fence, obstacles, cfg, 60)
+  return match trace_opt {
+    Option::Some(tr) => {
+      let last = tr[tr.len() - 1]
+      inside_geofence(last.pos, fence) && min_obstacle_clearance(last.pos, obstacles) > 0.0 && last.pos.x > 15.0
+    },
+    Option::None => false,
+  }
+}
+
+test demo_drone_guidance_mission {
+  assert run_drone_demo()
+}

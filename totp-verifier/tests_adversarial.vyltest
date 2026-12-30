@@ -1,0 +1,62 @@
+use std::collections
+use src::lib
+
+test block_totp_replay_in_same_step {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 1,
+        max_attempts: 5,
+        window_sec: 120,
+        lockout_sec: 300,
+    }
+    let acc = new_mfa_account("u-rep", "TOTP", 55555, [])
+    let code = derive_otp_code(55555, 100, 6)
+    let first = verify_totp(acc, policy, code, 3005)
+    assert first.verified
+
+    let second = verify_totp(first.account, policy, code, 3010)
+    assert !second.verified
+    assert second.error_code == "TOTP_REPLAYED"
+}
+
+test rate_limit_lockout_after_max_failed_attempts {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 1,
+        max_attempts: 3,
+        window_sec: 60,
+        lockout_sec: 600,
+    }
+    let acc = new_mfa_account("u-lock", "TOTP", 12345, [])
+    let r1 = verify_totp(acc, policy, "000000", 1000)
+    assert !r1.verified
+    let r2 = verify_totp(r1.account, policy, "000000", 1010)
+    assert !r2.verified
+    let r3 = verify_totp(r2.account, policy, "000000", 1020)
+    assert !r3.verified
+
+    let valid_code = derive_otp_code(12345, 1025 / 30, 6)
+    let r4 = verify_totp(r3.account, policy, valid_code, 1025)
+    assert !r4.verified
+    assert r4.error_code == "ACCOUNT_LOCKED"
+}
+
+test block_backup_code_reuse {
+    let policy = TotpPolicy {
+        period_sec: 30,
+        digits: 6,
+        skew_steps: 1,
+        max_attempts: 5,
+        window_sec: 120,
+        lockout_sec: 300,
+    }
+    let acc = new_mfa_account("u-bk", "TOTP", 12345, ["ONE-TIME-1"])
+    let ok = consume_backup_code(acc, policy, "ONE-TIME-1", 5000)
+    assert ok.verified
+
+    let reuse = consume_backup_code(ok.account, policy, "ONE-TIME-1", 5010)
+    assert !reuse.verified
+    assert reuse.error_code == "BACKUP_CODE_REPLAYED"
+}

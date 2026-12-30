@@ -1,0 +1,410 @@
+/// `@veyll/clearinghouse` — Central Counterparty (CCP) Netting, Novation, Margin Calls, Waterfall & Atomic DvP.
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state TotalInitialMargin(t) : Int = 0
+state DefaultFundPool(t) : Int = 0
+state SkinInGame(t) : Int = 0
+state UnsettledGross(t) : Int = 0
+state SettledNet(t) : Int = 0
+state DefaultedMembers(t) : Int = 0
+
+constraint NonNegativeMargins {
+  forall t: TotalInitialMargin(t) >= 0 && DefaultFundPool(t) >= 0 && SkinInGame(t) >= 0
+}
+
+constraint NonNegativeSettlement {
+  forall t: UnsettledGross(t) >= 0 && SettledNet(t) >= 0
+}
+
+constraint NonNegativeDefaults {
+  forall t: DefaultedMembers(t) >= 0
+}
+
+branch ccp_novate_tx(gross_delta: Int, im_delta: Int) {
+  commit ~> UnsettledGross(t + 1) = UnsettledGross(t) + gross_delta
+  commit ~> TotalInitialMargin(t + 1) = TotalInitialMargin(t) + im_delta
+  revert ~> UnsettledGross(t + 1) = UnsettledGross(t)
+  revert ~> TotalInitialMargin(t + 1) = TotalInitialMargin(t)
+}
+
+branch ccp_settle_dvp_tx(gross_settled: Int, net_settled: Int) {
+  commit ~> UnsettledGross(t + 1) = UnsettledGross(t) - gross_settled
+  commit ~> SettledNet(t + 1) = SettledNet(t) + net_settled
+  revert ~> UnsettledGross(t + 1) = UnsettledGross(t)
+  revert ~> SettledNet(t + 1) = SettledNet(t)
+}
+
+branch ccp_waterfall_absorb_tx(df_delta: Int, sitg_delta: Int, default_delta: Int) {
+  commit ~> DefaultFundPool(t + 1) = DefaultFundPool(t) - df_delta
+  commit ~> SkinInGame(t + 1) = SkinInGame(t) - sitg_delta
+  commit ~> DefaultedMembers(t + 1) = DefaultedMembers(t) + default_delta
+  revert ~> DefaultFundPool(t + 1) = DefaultFundPool(t)
+  revert ~> SkinInGame(t + 1) = SkinInGame(t)
+  revert ~> DefaultedMembers(t + 1) = DefaultedMembers(t)
+}
+
+// ── Domain Enums & Structs ────────────────────────────────────────────────
+
+pub enum MemberStatus {
+  Active,
+  MarginCall,
+  Defaulted,
+  Suspended,
+}
+
+pub struct ClearingMember {
+  member_id: String,
+  cash_cents: Int,
+  securities_qty: Int,
+  initial_margin: Int,
+  variation_margin: Int,
+  df_contribution: Int,
+  status: MemberStatus,
+}
+
+pub struct BilateralTrade {
+  trade_id: String,
+  buyer_id: String,
+  seller_id: String,
+  asset: String,
+  qty: Int,
+  notional_cents: Int,
+  novated: Bool,
+}
+
+pub struct NetObligation {
+  member_id: String,
+  net_cash_cents: Int,
+  net_sec_qty: Int,
+}
+
+pub struct DvpInstruction {
+  instr_id: String,
+  payer_id: String,
+  receiver_id: String,
+  cash_cents: Int,
+  sec_qty: Int,
+  settled: Bool,
+}
+
+pub struct WaterfallResult {
+  loss_cents: Int,
+  defaulter_im_used: Int,
+  defaulter_df_used: Int,
+  ccp_sitg_used: Int,
+  mutualized_df_used: Int,
+  uncovered_loss_cents: Int,
+}
+
+pub struct ClearingHouse {
+  ccp_id: String,
+  members: List<ClearingMember>,
+  trades: List<BilateralTrade>,
+  skin_in_game_cents: Int,
+  default_fund_cents: Int,
+  min_im_bps: Int,
+  settled_count: Int,
+  failed_dvp_count: Int,
+}
+
+// ── Core CCP Operations ───────────────────────────────────────────────────
+
+pub fn ccp_new(ccp_id: String, skin_in_game_cents: Int, min_im_bps: Int) : ClearingHouse {
+  return ClearingHouse {
+    ccp_id: ccp_id,
+    members: [],
+    trades: [],
+    skin_in_game_cents: if skin_in_game_cents >= 0 { skin_in_game_cents } else { 0 },
+    default_fund_cents: 0,
+    min_im_bps: if min_im_bps > 0 { min_im_bps } else { 500 },
+    settled_count: 0,
+    failed_dvp_count: 0,
+  }
+}
+
+pub fn ccp_register_member(
+ccp: ClearingHouse,
+member_id: String,
+cash_cents: Int,
+securities_qty: Int,
+initial_margin: Int,
+df_contribution: Int,
+) : ClearingHouse {
+  let m = ClearingMember {
+    member_id: member_id,
+    cash_cents: cash_cents,
+    securities_qty: securities_qty,
+    initial_margin: initial_margin,
+    variation_margin: 0,
+    df_contribution: df_contribution,
+    status: MemberStatus::Active,
+  }
+  let next_members = ccp.members
+  let next_members = push(next_members, m)
+  return ClearingHouse {
+    ccp_id: ccp.ccp_id,
+    members: next_members,
+    trades: ccp.trades,
+    skin_in_game_cents: ccp.skin_in_game_cents,
+    default_fund_cents: ccp.default_fund_cents + df_contribution,
+    min_im_bps: ccp.min_im_bps,
+    settled_count: ccp.settled_count,
+    failed_dvp_count: ccp.failed_dvp_count,
+  }
+}
+
+fn find_member_active(members: List<ClearingMember>, id: String) : Bool {
+  let n = members.len()
+  for i in 0..n {
+    if members[i].member_id == id {
+      let ok = match members[i].status {
+        MemberStatus::Active => true,
+        MemberStatus::MarginCall => true,
+        _ => false,
+      }
+      return ok
+    }
+  }
+  return false
+}
+
+pub fn ccp_novate_trade(ccp: ClearingHouse, trade: BilateralTrade) : ClearingHouse {
+  if trade.qty <= 0 || trade.notional_cents <= 0 || trade.buyer_id == trade.seller_id {
+    return ccp
+  }
+  if !find_member_active(ccp.members, trade.buyer_id) || !find_member_active(ccp.members, trade.seller_id) {
+    return ccp
+  }
+  let nov = BilateralTrade {
+    trade_id: trade.trade_id,
+    buyer_id: trade.buyer_id,
+    seller_id: trade.seller_id,
+    asset: trade.asset,
+    qty: trade.qty,
+    notional_cents: trade.notional_cents,
+    novated: true,
+  }
+  let next_trades = ccp.trades
+  let next_trades = push(next_trades, nov)
+  return ClearingHouse {
+    ccp_id: ccp.ccp_id,
+    members: ccp.members,
+    trades: next_trades,
+    skin_in_game_cents: ccp.skin_in_game_cents,
+    default_fund_cents: ccp.default_fund_cents,
+    min_im_bps: ccp.min_im_bps,
+    settled_count: ccp.settled_count,
+    failed_dvp_count: ccp.failed_dvp_count,
+  }
+}
+
+pub fn ccp_compute_multilateral_net(ccp: ClearingHouse) : List<NetObligation> {
+  let nets : List<NetObligation> = []
+  let mn = ccp.members.len()
+  let tn = ccp.trades.len()
+  for i in 0..mn {
+    let mid = ccp.members[i].member_id
+    let net_cash = 0
+    let net_sec = 0
+    for j in 0..tn {
+      let tr = ccp.trades[j]
+      if tr.novated {
+        if tr.buyer_id == mid {
+          let net_cash = net_cash - tr.notional_cents
+          let net_sec = net_sec + tr.qty
+        }
+        if tr.seller_id == mid {
+          let net_cash = net_cash + tr.notional_cents
+          let net_sec = net_sec - tr.qty
+        }
+      }
+    }
+    let nets = push(nets, NetObligation {
+      member_id: mid,
+      net_cash_cents: net_cash,
+      net_sec_qty: net_sec,
+    })
+  }
+  return nets
+}
+
+pub fn ccp_issue_intraday_margin_calls(ccp: ClearingHouse, mark_price_cents: Int) : ClearingHouse {
+  let nets = ccp_compute_multilateral_net(ccp)
+  let next_members : List<ClearingMember> = []
+  let mn = ccp.members.len()
+  for i in 0..mn {
+    let m = ccp.members[i]
+    let gross_exposure = 0
+    let nn = nets.len()
+    for j in 0..nn {
+      if nets[j].member_id == m.member_id {
+        let abs_sec = if nets[j].net_sec_qty >= 0 { nets[j].net_sec_qty } else { 0 - nets[j].net_sec_qty }
+        let gross_exposure = abs_sec * mark_price_cents
+      }
+    }
+    let req_im = gross_exposure * ccp.min_im_bps / 10000
+    let next_status = m.status
+    let is_defaulted = match m.status { MemberStatus::Defaulted => true, _ => false }
+    if !is_defaulted {
+      if m.initial_margin + m.variation_margin < req_im {
+        let next_status = MemberStatus::MarginCall
+      } else {
+        let next_status = MemberStatus::Active
+      }
+    }
+    let next_members = push(next_members, ClearingMember {
+      member_id: m.member_id,
+      cash_cents: m.cash_cents,
+      securities_qty: m.securities_qty,
+      initial_margin: m.initial_margin,
+      variation_margin: m.variation_margin,
+      df_contribution: m.df_contribution,
+      status: next_status,
+    })
+  }
+  return ClearingHouse {
+    ccp_id: ccp.ccp_id,
+    members: next_members,
+    trades: ccp.trades,
+    skin_in_game_cents: ccp.skin_in_game_cents,
+    default_fund_cents: ccp.default_fund_cents,
+    min_im_bps: ccp.min_im_bps,
+    settled_count: ccp.settled_count,
+    failed_dvp_count: ccp.failed_dvp_count,
+  }
+}
+
+pub fn ccp_execute_atomic_dvp(ccp: ClearingHouse, instr: DvpInstruction) : ClearingHouse {
+  if instr.cash_cents <= 0 || instr.sec_qty <= 0 || instr.settled {
+    return ccp
+  }
+  let payer_idx = -1
+  let receiver_idx = -1
+  let mn = ccp.members.len()
+  for i in 0..mn {
+    if ccp.members[i].member_id == instr.payer_id {
+      let payer_idx = i
+    }
+    if ccp.members[i].member_id == instr.receiver_id {
+      let receiver_idx = i
+    }
+  }
+  if payer_idx < 0 || receiver_idx < 0 || payer_idx == receiver_idx {
+    return ClearingHouse {
+      ccp_id: ccp.ccp_id,
+      members: ccp.members,
+      trades: ccp.trades,
+      skin_in_game_cents: ccp.skin_in_game_cents,
+      default_fund_cents: ccp.default_fund_cents,
+      min_im_bps: ccp.min_im_bps,
+      settled_count: ccp.settled_count,
+      failed_dvp_count: ccp.failed_dvp_count + 1,
+    }
+  }
+  let payer = ccp.members[payer_idx]
+  let receiver = ccp.members[receiver_idx]
+  // All-or-nothing check: payer has cash, receiver has securities
+  if payer.cash_cents < instr.cash_cents || receiver.securities_qty < instr.sec_qty {
+    return ClearingHouse {
+      ccp_id: ccp.ccp_id,
+      members: ccp.members,
+      trades: ccp.trades,
+      skin_in_game_cents: ccp.skin_in_game_cents,
+      default_fund_cents: ccp.default_fund_cents,
+      min_im_bps: ccp.min_im_bps,
+      settled_count: ccp.settled_count,
+      failed_dvp_count: ccp.failed_dvp_count + 1,
+    }
+  }
+  let next_members = list_set(ccp.members, payer_idx, ClearingMember {
+    member_id: payer.member_id,
+    cash_cents: payer.cash_cents - instr.cash_cents,
+    securities_qty: payer.securities_qty + instr.sec_qty,
+    initial_margin: payer.initial_margin,
+    variation_margin: payer.variation_margin,
+    df_contribution: payer.df_contribution,
+    status: payer.status,
+  })
+  let next_members = list_set(next_members, receiver_idx, ClearingMember {
+    member_id: receiver.member_id,
+    cash_cents: receiver.cash_cents + instr.cash_cents,
+    securities_qty: receiver.securities_qty - instr.sec_qty,
+    initial_margin: receiver.initial_margin,
+    variation_margin: receiver.variation_margin,
+    df_contribution: receiver.df_contribution,
+    status: receiver.status,
+  })
+  return ClearingHouse {
+    ccp_id: ccp.ccp_id,
+    members: next_members,
+    trades: ccp.trades,
+    skin_in_game_cents: ccp.skin_in_game_cents,
+    default_fund_cents: ccp.default_fund_cents,
+    min_im_bps: ccp.min_im_bps,
+    settled_count: ccp.settled_count + 1,
+    failed_dvp_count: ccp.failed_dvp_count,
+  }
+}
+
+pub fn ccp_run_default_waterfall(
+ccp: ClearingHouse,
+defaulter_id: String,
+loss_cents: Int,
+) : WaterfallResult {
+  if loss_cents <= 0 {
+    return WaterfallResult {
+      loss_cents: 0,
+      defaulter_im_used: 0,
+      defaulter_df_used: 0,
+      ccp_sitg_used: 0,
+      mutualized_df_used: 0,
+      uncovered_loss_cents: 0,
+    }
+  }
+  let def_im = 0
+  let def_df = 0
+  let mn = ccp.members.len()
+  for i in 0..mn {
+    if ccp.members[i].member_id == defaulter_id {
+      let def_im = ccp.members[i].initial_margin
+      let def_df = ccp.members[i].df_contribution
+    }
+  }
+  let rem = loss_cents
+  // Tranche 1: Defaulter Initial Margin
+  let im_used = if rem < def_im { rem } else { def_im }
+  let rem = rem - im_used
+  // Tranche 2: Defaulter Default Fund Contribution
+  let df_used = if rem < def_df { rem } else { def_df }
+  let rem = rem - df_used
+  // Tranche 3: CCP Skin-in-the-Game
+  let sitg_used = if rem < ccp.skin_in_game_cents { rem } else { ccp.skin_in_game_cents }
+  let rem = rem - sitg_used
+  // Tranche 4: Mutualized Survivor Default Fund
+  let survivor_df = if ccp.default_fund_cents > def_df { ccp.default_fund_cents - def_df } else { 0 }
+  let mut_df_used = if rem < survivor_df { rem } else { survivor_df }
+  let rem = rem - mut_df_used
+
+  return WaterfallResult {
+    loss_cents: loss_cents,
+    defaulter_im_used: im_used,
+    defaulter_df_used: df_used,
+    ccp_sitg_used: sitg_used,
+    mutualized_df_used: mut_df_used,
+    uncovered_loss_cents: rem,
+  }
+}
+
+pub fn ccp_netting_efficiency_bps(gross_notional: Int, net_notional: Int) : Int {
+  if gross_notional <= 0 {
+    return 0
+  }
+  let saved = gross_notional - net_notional
+  if saved <= 0 {
+    return 0
+  }
+  return saved * 10000 / gross_notional
+}

@@ -1,0 +1,80 @@
+use src::lib
+
+fn sum_retraction_deltas(diffs: List<RetractionDiff>) : Int {
+  let total = 0
+  let n = diffs.len()
+  for i in 0..n {
+    let total = total + diffs[i].delta_sum
+  }
+  return total
+}
+
+test property_tumbling_window_disjoint_aligned {
+  let op = new_tumbling_operator(100, 0, 50)
+  let op = ingest(op, 1, 10, 5, 0)
+  let op = ingest(op, 1, 99, 7, 0)
+  let op = ingest(op, 1, 100, 12, 0)
+  assert op.windows.len() == 2
+  assert op.windows[0].window_start == 0
+  assert op.windows[0].window_end == 100
+  assert op.windows[0].count == 2
+  assert op.windows[0].sum == 12
+  assert op.windows[0].min_val == 5
+  assert op.windows[0].max_val == 7
+  assert op.windows[1].window_start == 100
+  assert op.windows[1].sum == 12
+}
+
+test property_hopping_window_overlapping_slides {
+  let op = new_hopping_operator(100, 50, 0, 0)
+  let op = ingest(op, 1, 75, 10, 0)
+  assert op.windows.len() == 2
+  assert op.windows[0].window_start == 0
+  assert op.windows[1].window_start == 50
+}
+
+test property_watermark_firing_and_retraction_diff {
+  let op = new_tumbling_operator(100, 0, 50)
+  let op = ingest(op, 1, 20, 10, 0)
+  let op = ingest(op, 1, 40, 15, 0)
+  let op = advance_watermark(op, 100)
+  assert op.emissions.len() == 1
+  assert op.emissions[0].sum == 25
+  assert op.retractions.len() == 0
+
+  let op = ingest(op, 1, 30, 5, 110)
+  let op = advance_watermark(op, 120)
+  assert op.emissions.len() == 2
+  assert op.emissions[1].sum == 30
+  assert op.retractions.len() == 1
+  assert op.retractions[0].retract_sum == 25
+  assert op.retractions[0].new_sum == 30
+  assert sum_retraction_deltas(op.retractions) == 5
+}
+
+test property_speculative_pane_then_final_pane {
+  let op = new_tumbling_operator(100, 0, 0)
+  let op = ingest(op, 1, 10, 4, 0)
+  let op = fire_speculative(op)
+  assert op.emissions.len() == 1
+  assert op.emissions[0].count == 1
+
+  let op = ingest(op, 1, 50, 6, 0)
+  let op = advance_watermark(op, 100)
+  assert op.emissions.len() == 2
+  assert op.emissions[1].count == 2
+  assert op.emissions[1].sum == 10
+  assert op.retractions.len() == 1
+  assert op.retractions[0].delta_count == 1
+}
+
+test witness_reversible_window_branches {
+  open_window_state(2)
+  fire_pane_state(3)
+  emit_retraction_state(1)
+  ingest_event_state(4)
+  assert ActiveWindows(1) == 2
+  assert FiredPanes(2) == 3
+  assert RetractionCount(3) == 1
+  assert IngestedEvents(4) == 4
+}

@@ -1,0 +1,43 @@
+use src::lib
+
+test pruned_negative_bus_counters {
+  register_subscriber_state(-1)
+  assert ActiveSubscribers(1) == 0
+  publish_event_state(-5)
+  assert TotalPublished(2) == 0
+}
+
+test adversarial_dead_letter_routing {
+  let bus = new_event_bus()
+  let bus = subscribe(bus, 1, ["metrics", "*"], 1)
+  let bus = publish(bus, ["unknown", "topic"], 1, "orphan", 100, 0, 2)
+  let bus = publish(bus, ["metrics", "cpu"], 1, "stale", 100, 50, 2)
+  let bus = dispatch_all(bus, 200)
+  assert bus.deliveries.len() == 0
+  assert bus.dead_letters.len() == 2
+}
+
+test adversarial_unsubscribed_consumer_stops_receiving {
+  let bus = new_event_bus()
+  let bus = subscribe(bus, 1, ["alerts", "#"], 0)
+  let bus = publish(bus, ["alerts", "fire"], 0, "a1", 100, 0, 1)
+  let bus = dispatch_all(bus, 101)
+  assert bus.deliveries.len() == 1
+
+  let bus = unsubscribe(bus, 1)
+  let bus = publish(bus, ["alerts", "fire"], 0, "a2", 102, 0, 1)
+  let bus = dispatch_all(bus, 103)
+  assert bus.deliveries.len() == 1
+  assert bus.dead_letters.len() == 1
+}
+
+test adversarial_empty_bus_and_unknown_cursor {
+  let bus = new_event_bus()
+  let bus = dispatch_all(bus, 500)
+  assert bus.deliveries.len() == 0
+  assert bus.dead_letters.len() == 0
+
+  let c = new_replay_cursor(999, 1, 10)
+  let r = replay_next(bus, c)
+  assert r[0].len() == 0
+}

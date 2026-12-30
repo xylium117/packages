@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/crdt-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "CRDT join-semilattice laws (commutativity, associativity, idempotence), inflationary state growth, delta-mutator equivalence, and tombstone convergence."
+license = "MIT OR Apache-2.0"
+keywords = ["crdt", "semilattice", "distributed", "convergence", "vector-clock", "tombstone"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+SemilatticeCommutative = "forall t: JoinAB(t) == JoinBA(t)"
+SemilatticeAssociative = "forall t: JoinAssocLeft(t) == JoinAssocRight(t)"
+SemilatticeIdempotent = "forall t: SelfJoin(t) == StateSize(t)"
+InflationaryGrowth = "forall t: StateSize(t) >= PrevStateSize(t)"
+DeltaMutatorEquivalence = "forall t: DeltaApplied(t) == FullMerge(t)"
+TombstoneMonotonicity = "forall t: TombstoneCount(t) >= PrevTombstoneCount(t)"
+CausalClockJoinUpperBound = "forall t: MergedClock(t) >= ClockA(t) && MergedClock(t) >= ClockB(t)"

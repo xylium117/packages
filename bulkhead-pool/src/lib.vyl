@@ -1,0 +1,540 @@
+/// `@veyll/bulkhead-pool` — Multi-Tenant Semaphore & Queue Isolation Pool (Strand).
+///
+/// Implements isolated per-tenant semaphores, priority fairness tiers, overload
+/// shedding, and adaptive concurrency control (AIMD, Vegas, Gradient2).
+
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state PoolInFlight(t) : Int = 0
+state PoolLimit(t) : Int = 4
+state PoolQueued(t) : Int = 0
+state PoolShedCount(t) : Int = 0
+state PoolMaxQueue(t) : Int = 8
+
+constraint NonNegativeInFlight {
+  forall t: PoolInFlight(t) >= 0
+}
+
+constraint InFlightWithinLimit {
+  forall t: PoolInFlight(t) <= PoolLimit(t)
+}
+
+constraint PositiveLimit {
+  forall t: PoolLimit(t) >= 1
+}
+
+constraint BoundedQueue {
+  forall t: PoolQueued(t) >= 0 && PoolQueued(t) <= PoolMaxQueue(t)
+}
+
+constraint MonotonicShed {
+  forall t: PoolShedCount(t) >= 0
+}
+
+branch acquire_slot(delta: Int) {
+  commit ~> PoolInFlight(t + 1) = PoolInFlight(t) + delta
+  revert ~> PoolInFlight(t + 1) = PoolInFlight(t)
+}
+
+branch enqueue_waiter(delta: Int) {
+  commit ~> PoolQueued(t + 1) = PoolQueued(t) + delta
+  revert ~> PoolQueued(t + 1) = PoolQueued(t)
+}
+
+branch adjust_limit(new_limit: Int) {
+  commit ~> PoolLimit(t + 1) = new_limit
+  revert ~> PoolLimit(t + 1) = PoolLimit(t)
+}
+
+branch shed_overload(count: Int) {
+  commit ~> PoolShedCount(t + 1) = PoolShedCount(t) + count
+  revert ~> PoolShedCount(t + 1) = PoolShedCount(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum AdaptiveAlgo {
+  Aimd,
+  Vegas,
+  Gradient2,
+}
+
+pub enum FairnessTier {
+  Critical,
+  Standard,
+  BestEffort,
+}
+
+pub enum AdmitDecision {
+  Admitted,
+  Queued,
+  ShedOverload,
+  ShedTenantQuota,
+  ShedFairness,
+}
+
+pub struct TenantQuota {
+  tenant_id: String,
+  tier: FairnessTier,
+  max_inflight: Int,
+  inflight: Int,
+  max_queue: Int,
+  queued: Int,
+  min_reserve: Int,
+}
+
+pub struct AdaptiveController {
+  algo: AdaptiveAlgo,
+  current_limit: Int,
+  min_limit: Int,
+  max_limit: Int,
+  rtt_min_ms: Int,
+  rtt_ewma_ms: Int,
+  alpha: Int,
+  beta: Int,
+  backoff_num: Int,
+  backoff_den: Int,
+}
+
+pub struct QueueEntry {
+  request_id: Int,
+  tenant_id: String,
+  tier: FairnessTier,
+  enqueued_at: Int,
+}
+
+pub struct BulkheadPool {
+  controller: AdaptiveController,
+  global_inflight: Int,
+  global_max_queue: Int,
+  tenants: Map<String, TenantQuota>,
+  queue: List<QueueEntry>,
+  total_admitted: Int,
+  total_shed: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+/// Numeric priority rank for fairness tiers (`Critical=3`, `Standard=2`, `BestEffort=1`).
+pub fn tier_rank(tier: FairnessTier) : Int {
+  return match tier {
+    FairnessTier::Critical => 3,
+    FairnessTier::Standard => 2,
+    FairnessTier::BestEffort => 1,
+  }
+}
+
+/// Construct a new `BulkheadPool` with an adaptive concurrency controller.
+pub fn pool_new(
+algo: AdaptiveAlgo,
+init_limit: Int,
+min_limit: Int,
+max_limit: Int,
+max_queue: Int
+) : BulkheadPool {
+  let lo = max(1, min_limit)
+  let hi = max(lo, max_limit)
+  let lim = clamp_int(init_limit, lo, hi)
+  let qcap = max(0, max_queue)
+  let ctrl = AdaptiveController {
+    algo: algo,
+    current_limit: lim,
+    min_limit: lo,
+    max_limit: hi,
+    rtt_min_ms: 10,
+    rtt_ewma_ms: 10,
+    alpha: 2,
+    beta: 6,
+    backoff_num: 3,
+    backoff_den: 4,
+  }
+  return BulkheadPool {
+    controller: ctrl,
+    global_inflight: 0,
+    global_max_queue: qcap,
+    tenants: map_empty(),
+    queue: [],
+    total_admitted: 0,
+    total_shed: 0,
+  }
+}
+
+/// Register or update a tenant's isolation quota and fairness tier.
+pub fn pool_register_tenant(
+p: BulkheadPool,
+tenant_id: String,
+tier: FairnessTier,
+max_inflight: Int,
+max_queue: Int,
+min_reserve: Int
+) : BulkheadPool {
+  let quota = TenantQuota {
+    tenant_id: tenant_id,
+    tier: tier,
+    max_inflight: max(1, max_inflight),
+    inflight: 0,
+    max_queue: max(0, max_queue),
+    queued: 0,
+    min_reserve: max(0, min_reserve),
+  }
+  return BulkheadPool {
+    controller: p.controller,
+    global_inflight: p.global_inflight,
+    global_max_queue: p.global_max_queue,
+    tenants: map_insert(p.tenants, tenant_id, quota),
+    queue: p.queue,
+    total_admitted: p.total_admitted,
+    total_shed: p.total_shed,
+  }
+}
+
+fn get_or_default_tenant(tenants: Map<String, TenantQuota>, tenant_id: String) : TenantQuota {
+  let existing = map_lookup(tenants, tenant_id)
+  return match existing {
+    Option::Some(q) => q,
+    Option::None => TenantQuota {
+      tenant_id: tenant_id,
+      tier: FairnessTier::BestEffort,
+      max_inflight: 4,
+      inflight: 0,
+      max_queue: 2,
+      queued: 0,
+      min_reserve: 0,
+    },
+  }
+}
+
+fn insert_priority_queue(queue: List<QueueEntry>, entry: QueueEntry) : List<QueueEntry> {
+  let n = queue.len()
+  let out : List<QueueEntry> = []
+  let inserted = false
+  let erank = tier_rank(entry.tier)
+  for i in 0..n {
+    let cur = queue[i]
+    if !inserted {
+      let crank = tier_rank(cur.tier)
+      if erank > crank {
+        let out = list_push(out, entry)
+        let inserted = true
+      } else {
+        if erank == crank {
+          if entry.enqueued_at < cur.enqueued_at {
+            let out = list_push(out, entry)
+            let inserted = true
+          }
+        }
+      }
+    }
+    let out = list_push(out, cur)
+  }
+  if !inserted {
+    let out = list_push(out, entry)
+  }
+  return out
+}
+
+// ── Adaptive Concurrency Algorithms ────────────────────────────────────────
+
+/// AIMD concurrency step: additive increase on healthy RTT, multiplicative decrease on failure/spike.
+pub fn adapt_aimd(c: AdaptiveController, rtt_ms: Int, succeeded: Bool) : AdaptiveController {
+  let safe_rtt = max(1, rtt_ms)
+  let next_min = if safe_rtt < c.rtt_min_ms { safe_rtt } else { c.rtt_min_ms }
+  let spike = safe_rtt > (next_min * 2)
+  let next_limit = if !succeeded || spike {
+    clamp_int((c.current_limit * c.backoff_num) / max(1, c.backoff_den), c.min_limit, c.max_limit)
+  } else {
+    clamp_int(c.current_limit + 1, c.min_limit, c.max_limit)
+  }
+  return AdaptiveController {
+    algo: c.algo,
+    current_limit: next_limit,
+    min_limit: c.min_limit,
+    max_limit: c.max_limit,
+    rtt_min_ms: next_min,
+    rtt_ewma_ms: (c.rtt_ewma_ms * 3 + safe_rtt) / 4,
+    alpha: c.alpha,
+    beta: c.beta,
+    backoff_num: c.backoff_num,
+    backoff_den: c.backoff_den,
+  }
+}
+
+/// Vegas concurrency step: estimates queuing delay `inflight * (rtt - rtt_min) / rtt` against `[alpha, beta]`.
+pub fn adapt_vegas(c: AdaptiveController, rtt_ms: Int, inflight: Int) : AdaptiveController {
+  let safe_rtt = max(1, rtt_ms)
+  let next_min = if safe_rtt < c.rtt_min_ms { safe_rtt } else { c.rtt_min_ms }
+  let queue_est = (max(0, inflight) * (safe_rtt - next_min)) / safe_rtt
+  let next_limit = if queue_est < c.alpha {
+    clamp_int(c.current_limit + 1, c.min_limit, c.max_limit)
+  } else {
+    if queue_est > c.beta {
+      clamp_int(c.current_limit - 1, c.min_limit, c.max_limit)
+    } else {
+      c.current_limit
+    }
+  }
+  return AdaptiveController {
+    algo: c.algo,
+    current_limit: next_limit,
+    min_limit: c.min_limit,
+    max_limit: c.max_limit,
+    rtt_min_ms: next_min,
+    rtt_ewma_ms: (c.rtt_ewma_ms * 3 + safe_rtt) / 4,
+    alpha: c.alpha,
+    beta: c.beta,
+    backoff_num: c.backoff_num,
+    backoff_den: c.backoff_den,
+  }
+}
+
+/// Gradient2 concurrency step: tracks `rtt_min / rtt_ewma` ratio to detect latency inflation early.
+pub fn adapt_gradient2(c: AdaptiveController, rtt_ms: Int, inflight: Int) : AdaptiveController {
+  let safe_rtt = max(1, rtt_ms)
+  let next_min = if safe_rtt < c.rtt_min_ms { safe_rtt } else { c.rtt_min_ms }
+  let next_ewma = max(1, (c.rtt_ewma_ms * 3 + safe_rtt) / 4)
+  let grad_pct = (next_min * 100) / next_ewma
+  let next_limit = if grad_pct < 70 {
+    clamp_int((c.current_limit * c.backoff_num) / max(1, c.backoff_den), c.min_limit, c.max_limit)
+  } else {
+    if grad_pct >= 90 {
+      if inflight >= (c.current_limit / 2) {
+        clamp_int(c.current_limit + 1, c.min_limit, c.max_limit)
+      } else {
+        c.current_limit
+      }
+    } else {
+      c.current_limit
+    }
+  }
+  return AdaptiveController {
+    algo: c.algo,
+    current_limit: next_limit,
+    min_limit: c.min_limit,
+    max_limit: c.max_limit,
+    rtt_min_ms: next_min,
+    rtt_ewma_ms: next_ewma,
+    alpha: c.alpha,
+    beta: c.beta,
+    backoff_num: c.backoff_num,
+    backoff_den: c.backoff_den,
+  }
+}
+
+fn step_controller(c: AdaptiveController, rtt_ms: Int, inflight: Int, succeeded: Bool) : AdaptiveController {
+  return match c.algo {
+    AdaptiveAlgo::Aimd => adapt_aimd(c, rtt_ms, succeeded),
+    AdaptiveAlgo::Vegas => adapt_vegas(c, rtt_ms, inflight),
+    AdaptiveAlgo::Gradient2 => adapt_gradient2(c, rtt_ms, inflight),
+  }
+}
+
+// ── Admission, Queuing, Shedding & Release ─────────────────────────────────
+
+/// Attempt to admit `request_id` for `tenant_id` at `now_tick`.
+pub fn pool_admit(
+p: BulkheadPool,
+request_id: Int,
+tenant_id: String,
+now_tick: Int
+) : (BulkheadPool, AdmitDecision) {
+  let tq = get_or_default_tenant(p.tenants, tenant_id)
+  if tq.inflight >= tq.max_inflight {
+    if tq.queued >= tq.max_queue {
+      let next_p = BulkheadPool {
+        controller: p.controller,
+        global_inflight: p.global_inflight,
+        global_max_queue: p.global_max_queue,
+        tenants: p.tenants,
+        queue: p.queue,
+        total_admitted: p.total_admitted,
+        total_shed: p.total_shed + 1,
+      }
+      return (next_p, AdmitDecision::ShedTenantQuota)
+    }
+  }
+
+  let limit = p.controller.current_limit
+  let rank = tier_rank(tq.tier)
+
+  // Fairness shedding: BestEffort cannot consume the last slot if global utilization is high
+  if rank == 1 {
+    if p.global_inflight >= limit - 1 {
+      if limit > 1 {
+        let next_p = BulkheadPool {
+          controller: p.controller,
+          global_inflight: p.global_inflight,
+          global_max_queue: p.global_max_queue,
+          tenants: p.tenants,
+          queue: p.queue,
+          total_admitted: p.total_admitted,
+          total_shed: p.total_shed + 1,
+        }
+        return (next_p, AdmitDecision::ShedFairness)
+      }
+    }
+  }
+
+  // Immediate admission if both global and tenant concurrency have headroom
+  if p.global_inflight < limit {
+    if tq.inflight < tq.max_inflight {
+      let next_tq = TenantQuota {
+        tenant_id: tq.tenant_id,
+        tier: tq.tier,
+        max_inflight: tq.max_inflight,
+        inflight: tq.inflight + 1,
+        max_queue: tq.max_queue,
+        queued: tq.queued,
+        min_reserve: tq.min_reserve,
+      }
+      let next_p = BulkheadPool {
+        controller: p.controller,
+        global_inflight: p.global_inflight + 1,
+        global_max_queue: p.global_max_queue,
+        tenants: map_insert(p.tenants, tenant_id, next_tq),
+        queue: p.queue,
+        total_admitted: p.total_admitted + 1,
+        total_shed: p.total_shed,
+      }
+      return (next_p, AdmitDecision::Admitted)
+    }
+  }
+
+  // Queue if global and tenant queue capacities allow
+  if p.queue.len() < p.global_max_queue {
+    if tq.queued < tq.max_queue {
+      let entry = QueueEntry {
+        request_id: request_id,
+        tenant_id: tenant_id,
+        tier: tq.tier,
+        enqueued_at: now_tick,
+      }
+      let next_tq = TenantQuota {
+        tenant_id: tq.tenant_id,
+        tier: tq.tier,
+        max_inflight: tq.max_inflight,
+        inflight: tq.inflight,
+        max_queue: tq.max_queue,
+        queued: tq.queued + 1,
+        min_reserve: tq.min_reserve,
+      }
+      let next_p = BulkheadPool {
+        controller: p.controller,
+        global_inflight: p.global_inflight,
+        global_max_queue: p.global_max_queue,
+        tenants: map_insert(p.tenants, tenant_id, next_tq),
+        queue: insert_priority_queue(p.queue, entry),
+        total_admitted: p.total_admitted,
+        total_shed: p.total_shed,
+      }
+      return (next_p, AdmitDecision::Queued)
+    }
+  }
+
+  // Overload shedding
+  let shed_p = BulkheadPool {
+    controller: p.controller,
+    global_inflight: p.global_inflight,
+    global_max_queue: p.global_max_queue,
+    tenants: p.tenants,
+    queue: p.queue,
+    total_admitted: p.total_admitted,
+    total_shed: p.total_shed + 1,
+  }
+  return (shed_p, AdmitDecision::ShedOverload)
+}
+
+/// Release one in-flight slot for `tenant_id`, update adaptive limit, and promote the next eligible waiter.
+pub fn pool_release(
+p: BulkheadPool,
+tenant_id: String,
+rtt_ms: Int,
+succeeded: Bool
+) : (BulkheadPool, Option<QueueEntry>) {
+  let prev_inflight = p.global_inflight
+  let next_global = if prev_inflight > 0 { prev_inflight - 1 } else { 0 }
+  let tq = get_or_default_tenant(p.tenants, tenant_id)
+  let next_t_inflight = if tq.inflight > 0 { tq.inflight - 1 } else { 0 }
+  let updated_tq = TenantQuota {
+    tenant_id: tq.tenant_id,
+    tier: tq.tier,
+    max_inflight: tq.max_inflight,
+    inflight: next_t_inflight,
+    max_queue: tq.max_queue,
+    queued: tq.queued,
+    min_reserve: tq.min_reserve,
+  }
+  let next_tenants = map_insert(p.tenants, tenant_id, updated_tq)
+  let next_ctrl = step_controller(p.controller, rtt_ms, prev_inflight, succeeded)
+
+  // Promote highest-priority waiter if headroom exists
+  let qlen = p.queue.len()
+  if qlen > 0 {
+    if next_global < next_ctrl.current_limit {
+      let head = p.queue[0]
+      let rest = list_slice(p.queue, 1, qlen)
+      let htq = get_or_default_tenant(next_tenants, head.tenant_id)
+      let next_htq = TenantQuota {
+        tenant_id: htq.tenant_id,
+        tier: htq.tier,
+        max_inflight: htq.max_inflight,
+        inflight: htq.inflight + 1,
+        max_queue: htq.max_queue,
+        queued: if htq.queued > 0 { htq.queued - 1 } else { 0 },
+        min_reserve: htq.min_reserve,
+      }
+      let final_tenants = map_insert(next_tenants, head.tenant_id, next_htq)
+      let next_p = BulkheadPool {
+        controller: next_ctrl,
+        global_inflight: next_global + 1,
+        global_max_queue: p.global_max_queue,
+        tenants: final_tenants,
+        queue: rest,
+        total_admitted: p.total_admitted + 1,
+        total_shed: p.total_shed,
+      }
+      return (next_p, Option::Some(head))
+    }
+  }
+
+  let next_p = BulkheadPool {
+    controller: next_ctrl,
+    global_inflight: next_global,
+    global_max_queue: p.global_max_queue,
+    tenants: next_tenants,
+    queue: p.queue,
+    total_admitted: p.total_admitted,
+    total_shed: p.total_shed,
+  }
+  return (next_p, Option::None)
+}
+
+/// Verify structural invariants of the bulkhead pool.
+pub fn pool_invariants_hold(p: BulkheadPool) : Bool {
+  if p.global_inflight < 0 || p.total_admitted < 0 || p.total_shed < 0 {
+    return false
+  }
+  if p.controller.min_limit < 1 || p.controller.current_limit < p.controller.min_limit {
+    return false
+  }
+  if p.controller.current_limit > p.controller.max_limit {
+    return false
+  }
+  if p.queue.len() > p.global_max_queue {
+    return false
+  }
+  let keys = map_keys(p.tenants)
+  let n = keys.len()
+  for i in 0..n {
+    let maybe = map_lookup(p.tenants, keys[i])
+    let ok = match maybe {
+      Option::Some(q) => q.inflight >= 0 && q.inflight <= q.max_inflight && q.queued >= 0 && q.queued <= q.max_queue,
+      Option::None => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}

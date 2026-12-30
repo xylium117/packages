@@ -1,0 +1,260 @@
+/// `@veyll/fx-arbitrage` — Formal FX No-Arbitrage & Netting Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::decimal` and `std::graph`.
+/// Covers:
+/// - Bid-ask spread monotonicity and mid-rate bounds
+/// - Triangular & multi-hop no-arbitrage envelopes (fee-adjusted)
+/// - Quote staleness deadlines (TTL enforcement)
+/// - Cross-rate consistency within tolerance bands
+/// - Bilateral & multilateral settlement netting conservation
+
+use std::decimal
+use std::graph
+
+// ── Domain Enums & Structures ──────────────────────────────────────────────
+
+pub enum QuoteStatus {
+  Firm,
+  Indicative,
+  Stale,
+  Halted,
+}
+
+pub enum NettingMode {
+  Bilateral,
+  Multilateral,
+  ContinuousLinked,
+}
+
+pub struct FxQuote {
+  base_ccy: String,
+  quote_ccy: String,
+  bid: Decimal,
+  ask: Decimal,
+  timestamp_ms: Int,
+  ttl_ms: Int,
+  status: QuoteStatus,
+}
+
+pub struct FxLeg {
+  from_ccy: String,
+  to_ccy: String,
+  rate: Decimal,
+  fee_bps: Int,
+}
+
+pub struct NettingObligation {
+  entity_a: String,
+  entity_b: String,
+  ccy: String,
+  gross_a_to_b: Decimal,
+  gross_b_to_a: Decimal,
+  net_amount: Decimal,
+  mode: NettingMode,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state BidQuote(t) : Int = 10950
+state AskQuote(t) : Int = 10955
+state MidQuote(t) : Int = 10952
+state TriProduct(t) : Int = 10000
+state FeeEnvelope(t) : Int = 10
+state QuoteAgeMs(t) : Int = 50
+state MaxStaleMs(t) : Int = 500
+state CrossRateDiff(t) : Int = 0
+state MaxCrossDiff(t) : Int = 5
+state GrossPayable(t) : Int = 10000
+state GrossReceivable(t) : Int = 10000
+state NetSettlement(t) : Int = 0
+state ActiveHopCount(t) : Int = 3
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Bid must be strictly positive and never exceed ask.
+constraint BidAskMonotonic {
+  forall t: BidQuote(t) > 0 && BidQuote(t) <= AskQuote(t)
+}
+
+/// Mid-rate must lie within the closed [bid, ask] spread.
+constraint MidWithinSpread {
+  forall t: MidQuote(t) >= BidQuote(t) && MidQuote(t) <= AskQuote(t)
+}
+
+/// Fee-adjusted triangular product must not exceed parity plus fee envelope.
+constraint TriangularNoArbitrage {
+  forall t: TriProduct(t) <= 10000 + FeeEnvelope(t)
+}
+
+/// Quote age must be non-negative and within its staleness deadline.
+constraint QuoteFreshnessDeadline {
+  forall t: QuoteAgeMs(t) >= 0 && QuoteAgeMs(t) <= MaxStaleMs(t)
+}
+
+/// Cross-rate discrepancy must stay within the configured tolerance band.
+constraint CrossRateConsistency {
+  forall t: CrossRateDiff(t) >= 0 && CrossRateDiff(t) <= MaxCrossDiff(t)
+}
+
+/// Net settlement equals gross receivable minus gross payable.
+constraint SettlementNettingConserved {
+  forall t: NetSettlement(t) == GrossReceivable(t) - GrossPayable(t)
+}
+
+/// Every active FX routing path must contain at least one hop.
+constraint PositiveHopCount {
+  forall t: ActiveHopCount(t) >= 1
+}
+
+/// Transaction fee envelope must be non-negative.
+constraint NonNegativeFeeEnvelope {
+  forall t: FeeEnvelope(t) >= 0
+}
+
+// ── Pure Domain Predicates & Evaluators ────────────────────────────────────
+
+/// Compute the bid-ask spread `ask - bid`.
+pub fn quote_spread(q: FxQuote) : Decimal {
+  return dec_sub(q.ask, q.bid)
+}
+
+/// Compute the mid-price `(bid + ask) / 2`.
+pub fn quote_mid(q: FxQuote) : Decimal {
+  let sum = dec_add(q.bid, q.ask)
+  let two = decimal_from_int(2)
+  return dec_div(sum, two, q.bid.scale, RoundingMode::HalfEven)
+}
+
+/// Compute spread in basis points relative to mid-price.
+pub fn quote_spread_bps(q: FxQuote) : Decimal {
+  let mid = quote_mid(q)
+  if !dec_is_positive(mid) {
+    return decimal_zero()
+  }
+  let spread = quote_spread(q)
+  let bps_scale = decimal_from_int(10000)
+  let num = dec_mul(spread, bps_scale)
+  return dec_div(num, mid, 2, RoundingMode::HalfEven)
+}
+
+/// Validate quote monotonicity, firm status, and freshness against `now_ms`.
+pub fn quote_is_valid(q: FxQuote, now_ms: Int) : Bool {
+  if q.base_ccy == q.quote_ccy {
+    return false
+  }
+  let status_ok = match q.status {
+    QuoteStatus::Firm => true,
+    QuoteStatus::Indicative => false,
+    QuoteStatus::Stale => false,
+    QuoteStatus::Halted => false,
+  }
+  if !status_ok {
+    return false
+  }
+  if !dec_is_positive(q.bid) || dec_lt(q.ask, q.bid) {
+    return false
+  }
+  if q.ttl_ms <= 0 || now_ms < q.timestamp_ms {
+    return false
+  }
+  return (now_ms - q.timestamp_ms) <= q.ttl_ms
+}
+
+/// Compute the triangular rate product `r_ab * r_bc * r_ca` rescaled to 4 decimal places.
+pub fn triangular_product(r_ab: Decimal, r_bc: Decimal, r_ca: Decimal) : Decimal {
+  let p1 = dec_mul(r_ab, r_bc)
+  let p2 = dec_mul(p1, r_ca)
+  return match dec_rescale(p2, 4, RoundingMode::HalfEven) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+}
+
+/// Check that a 3-leg cycle has no arbitrage beyond `fee_bps` total friction.
+pub fn triangular_no_arbitrage(r_ab: Decimal, r_bc: Decimal, r_ca: Decimal, fee_bps: Int) : Bool {
+  if !dec_is_positive(r_ab) || !dec_is_positive(r_bc) || !dec_is_positive(r_ca) {
+    return false
+  }
+  if fee_bps < 0 {
+    return false
+  }
+  let prod = triangular_product(r_ab, r_bc, r_ca)
+  let envelope = decimal_new(10000 + fee_bps, 4)
+  return dec_le(prod, envelope)
+}
+
+/// Check cross-rate consistency: `|ab * bc - ac| / ac * 10000 <= tolerance_bps`.
+pub fn cross_rate_consistent(ab: Decimal, bc: Decimal, ac: Decimal, tolerance_bps: Int) : Bool {
+  if !dec_is_positive(ab) || !dec_is_positive(bc) || !dec_is_positive(ac) || tolerance_bps < 0 {
+    return false
+  }
+  let implied = dec_mul(ab, bc)
+  let diff = dec_abs(dec_sub(implied, ac))
+  let max_diff = match dec_percent_bps(ac, tolerance_bps, RoundingMode::HalfEven) {
+    Option::Some(v) => v,
+    Option::None => decimal_zero(),
+  }
+  return dec_le(diff, max_diff)
+}
+
+/// Build a directed currency conversion graph from valid, firm quotes.
+pub fn build_fx_graph(quotes: List<FxQuote>, now_ms: Int) : Graph {
+  let g = graph_new()
+  let n = quotes.len()
+  for i in 0..n {
+    let q = quotes[i]
+    if quote_is_valid(q, now_ms) {
+      let g = graph_add_edge(g, q.base_ccy, q.quote_ccy)
+    }
+  }
+  return g
+}
+
+/// Check whether a conversion route exists from `src` to `dst` in the FX graph.
+pub fn path_exists_in_fx_graph(g: Graph, src: String, dst: String) : Bool {
+  return graph_has_path(g, src, dst)
+}
+
+/// Verify multi-hop no-arbitrage: product of `rate * (1 - fee_bps/10000)` across all legs <= 1.0.
+pub fn multi_hop_no_arbitrage(legs: List<FxLeg>) : Bool {
+  let n = legs.len()
+  if n == 0 {
+    return false
+  }
+  let acc = decimal_new(10000, 4)
+  for i in 0..n {
+    let leg = legs[i]
+    if !dec_is_positive(leg.rate) || leg.fee_bps < 0 || leg.fee_bps > 10000 {
+      return false
+    }
+    let fee_factor = decimal_new(10000 - leg.fee_bps, 4)
+    let eff_rate = dec_mul(leg.rate, fee_factor)
+    let raw = dec_mul(acc, eff_rate)
+    let acc = match dec_rescale(raw, 4, RoundingMode::HalfEven) {
+      Option::Some(v) => v,
+      Option::None => decimal_zero(),
+    }
+  }
+  let one = decimal_new(10000, 4)
+  return dec_le(acc, one)
+}
+
+/// Validate bilateral netting obligation: non-negative gross amounts and exact net difference.
+pub fn netting_obligation_valid(ob: NettingObligation) : Bool {
+  if ob.entity_a == ob.entity_b {
+    return false
+  }
+  if dec_is_negative(ob.gross_a_to_b) || dec_is_negative(ob.gross_b_to_a) {
+    return false
+  }
+  let expected_net = dec_sub(ob.gross_a_to_b, ob.gross_b_to_a)
+  return dec_eq(ob.net_amount, expected_net)
+}
+
+/// Verify multilateral netting conservation: sum of all net positions equals zero.
+pub fn multilateral_net_zero(nets: List<Decimal>) : Bool {
+  return match dec_sum(nets) {
+    Option::Some(total) => dec_is_zero(total),
+    Option::None => false,
+  }
+}

@@ -1,0 +1,67 @@
+/// Integration tests (● VERIFIED) for `@veyll/tax-engine`.
+
+use src::lib
+
+test integration_vat_gst_nexus_threshold_and_filing {
+  let e0 = tax_engine_new()
+  // US Sales Tax 8.25% (825 bps), economic nexus at 100000
+  let e1 = match register_jurisdiction(e0, 10, 840, TaxRegime::SalesTax, 825, 400, 100000, 50, false) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  // Below nexus: 60000 sale -> 0 tax, pushes cumulative sales to 60000
+  let l1 = [InvoiceLine { line_id: 1, net_amount: 60000, category: TaxCategory::Standard }]
+  let e2 = match determine_and_post_invoice(e1, 1, 100, 10, 202601, false, l1) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  assert e2.invoices[0].tax_amount == 0
+
+  // Second sale 50000 crosses 100000 threshold -> nexus becomes active for subsequent invoices
+  let l2 = [InvoiceLine { line_id: 2, net_amount: 50000, category: TaxCategory::Standard }]
+  let e3 = match determine_and_post_invoice(e2, 2, 101, 10, 202601, false, l2) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  assert e3.nexus[0].registered
+
+  // Third sale 10000 is taxed at 8.25% = 825
+  let l3 = [InvoiceLine { line_id: 3, net_amount: 10000, category: TaxCategory::Standard }]
+  let e4 = match determine_and_post_invoice(e3, 3, 102, 10, 202601, false, l3) {
+    Option::Some(e) => e,
+    Option::None => e3
+  }
+  assert e4.invoices[2].tax_amount == 825
+
+  let ret = export_filing_return(e4, 10, 202601)
+  assert ret.invoice_count == 3
+  assert ret.gross_sales == 120000
+  assert ret.tax_due == 825
+}
+
+test integration_exemption_cert_and_reverse_charge {
+  let e0 = tax_engine_new()
+  let e1 = match register_jurisdiction(e0, 20, 826, TaxRegime::VAT, 2000, 500, 0, 0, true) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  let e2 = match add_exemption_cert(e1, 1, 200, 20, 202601, 202612) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  let lines = [InvoiceLine { line_id: 1, net_amount: 50000, category: TaxCategory::Standard }]
+  let e3 = match determine_and_post_invoice(e2, 10, 200, 20, 202605, false, lines) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  assert e3.invoices[0].tax_amount == 0
+  assert e3.invoices[0].exempt_amount == 50000
+
+  // B2B reverse charge
+  let e4 = match determine_and_post_invoice(e3, 11, 201, 20, 202605, true, lines) {
+    Option::Some(e) => e,
+    Option::None => e3
+  }
+  assert e4.invoices[1].tax_amount == 0
+  assert audit_invoice(e4.invoices[1])
+}

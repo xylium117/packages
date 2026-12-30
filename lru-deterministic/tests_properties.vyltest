@@ -1,0 +1,86 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/lru-deterministic`.
+
+use std::hash
+use src::lib
+
+test property_lru_eviction_and_snapshot_determinism {
+  let c = lru_new(2)
+  let c = lru_put(c, "a", 1)
+  let c = lru_put(c, "b", 2)
+  let r1 = lru_get(c, "a")
+  let c = r1[0]
+  assert match r1[1] { Option::Some(v) => v == 1, Option::None => false }
+
+  // "b" is strictly older tick than "a", so inserting "c" evicts "b"
+  let c = lru_put(c, "c", 3)
+  let r_b = lru_get(c, "b")
+  let c = r_b[0]
+  assert r_b[1].is_none()
+  assert c.telemetry.hits == 1 && c.telemetry.misses == 1
+  assert cache_hit_ratio(c.telemetry) == 0.5
+
+  let snap_a = lru_snapshot(c)
+  let snap_b = lru_snapshot(c)
+  assert snap_a.digest == snap_b.digest
+}
+
+test property_lfu_tick_tie_breaking {
+  let c = lfu_new(2)
+  let c = lfu_put(c, "k1", 10)
+  let c = lfu_put(c, "k2", 20)
+  // Both have freq=1, "k1" has older last_tick -> inserting "k3" evicts "k1"
+  let c = lfu_put(c, "k3", 30)
+  assert lfu_get(c, "k1")[1].is_none()
+  assert match lfu_get(c, "k2")[1] { Option::Some(v) => v == 20, Option::None => false }
+}
+
+test property_arc_ghost_adaptation_and_promotion {
+  let c = arc_new(2)
+  let c = arc_put(c, "x", 1)
+  let c = arc_put(c, "y", 2)
+  // Hit "x" promotes it to T2
+  let c = arc_get(c, "x")[0]
+  assert c.t2.len() == 1 && c.t1.len() == 1
+
+  // Insert "z" evicts "y" to B1
+  let c = arc_put(c, "z", 3)
+  assert c.b1.len() == 1
+  // Re-insert "y" (ghost hit in B1) adapts p upward and promotes "y" to T2
+  let c = arc_put(c, "y", 20)
+  assert c.p >= 1
+  assert c.t1.len() + c.t2.len() <= 2
+}
+
+fn run_seeded_tinylfu(seed: Int, ops: Int) : TinyLfuCache {
+  let rng = rng_from_seed(seed)
+  let c = tinylfu_new(3, 16, 3, seed, 32)
+  let c = tinylfu_put(c, "hot", 100)
+  let c = tinylfu_get(c, "hot")[0]
+  let c = tinylfu_get(c, "hot")[0]
+  let c = tinylfu_get(c, "hot")[0]
+  for i in 0..ops {
+    let step = rng_next_range(rng, 1, 10)
+    let rng = step[0]
+    let k = "cold_" + hash_state(step[1])
+    let c = tinylfu_put(c, k, step[1])
+  }
+  return c
+}
+
+test property_tinylfu_admission_control_and_replay {
+  let c1 = run_seeded_tinylfu(4242, 6)
+  let c2 = run_seeded_tinylfu(4242, 6)
+  assert tinylfu_snapshot(c1).digest == tinylfu_snapshot(c2).digest
+  // "hot" item with higher CMS frequency must survive cold one-hit wonders
+  assert match tinylfu_get(c1, "hot")[1] { Option::Some(v) => v == 100, Option::None => false }
+  assert c1.telemetry.rejected > 0
+}
+
+test witness_reversible_cache_branches {
+  cache_set_cap(4)
+  cache_admit(2)
+  cache_access(1, 0)
+  assert CacheCapacity(3) == 4
+  assert CacheEntries(3) == 2
+  assert CacheHits(3) == 1
+}

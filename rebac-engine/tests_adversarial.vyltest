@@ -1,0 +1,38 @@
+use src::lib
+
+test adversarial_zookie_cache_invalidation_on_revoke {
+  let st = new_rebac_store(8, 8)
+  let st = write_tuple(st, "doc", "secret", "viewer", "user", "eve", "")
+  let z1 = st.current_zookie
+
+  let c1 = check(st, "doc", "secret", "viewer", "user", "eve", z1)
+  assert c1.allowed
+  let st = c1.store
+
+  let st = delete_tuple(st, "doc", "secret", "viewer", "user", "eve", "")
+  let z2 = st.current_zookie
+  assert z2 > z1
+
+  let c2 = check(st, "doc", "secret", "viewer", "user", "eve", z2)
+  assert !c2.allowed
+  assert !c2.cache_hit
+}
+
+test adversarial_cycle_and_lru_eviction_bounded {
+  let st = new_rebac_store(2, 4)
+  let st = write_tuple(st, "group", "a", "member", "group", "b", "member")
+  let st = write_tuple(st, "group", "b", "member", "group", "a", "member")
+
+  let cyc = check(st, "group", "a", "member", "user", "nobody", 0)
+  assert !cyc.allowed
+  let st = cyc.store
+
+  let st = write_tuple(st, "doc", "d1", "viewer", "user", "u1", "")
+  let st = write_tuple(st, "doc", "d2", "viewer", "user", "u2", "")
+  let st = write_tuple(st, "doc", "d3", "viewer", "user", "u3", "")
+
+  let st = check(st, "doc", "d1", "viewer", "user", "u1", 0).store
+  let st = check(st, "doc", "d2", "viewer", "user", "u2", 0).store
+  let st = check(st, "doc", "d3", "viewer", "user", "u3", 0).store
+  assert st.cache_keys.len() <= 2
+}

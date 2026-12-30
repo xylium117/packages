@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/fem-solver"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "1D/2D linear elastic and heat-transfer finite-element solver with h-refinement, Dirichlet/Neumann boundary conditions, and strain-energy proofs."
+license = "MIT OR Apache-2.0"
+keywords = ["fem", "finite-element", "elasticity", "heat-transfer", "cst", "mesh-refinement", "energy"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/linalg-sparse" = { version = "1.0.0", path = "../linalg-sparse" }
+"@veyll/energy-laws" = { version = "1.0.0", path = "../energy-laws" }
+"@veyll/unit-bounds" = { version = "1.0.0", path = "../unit-bounds" }
+
+[constraints]
+MeshNodesNonNeg = "forall t: MeshNodes(t) >= 0"
+MeshElementsNonNeg = "forall t: MeshElements(t) >= 0"
+EnergyResidualBounded = "forall t: EnergyResidualMicro(t) <= MaxEnergyResidualMicro(t)"
+SolverConvergedFlag = "forall t: SolverConverged(t) >= 0"

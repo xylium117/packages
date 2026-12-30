@@ -1,0 +1,58 @@
+/// Adversarial tests for `@veyll/tsdb-engine`.
+
+use src::lib
+
+test reject_negative_and_non_monotonic_timestamps {
+  let db0 = tsdb_new("net.rx", 100, 10)
+  let neg = match tsdb_ingest(db0, -5, 1.0) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      TsdbError::NegativeTimestamp => true,
+      _ => false,
+    },
+  }
+  assert neg
+
+  let db1 = match tsdb_ingest(db0, 50, 2.0) {
+    Result::Ok(d) => d,
+    Result::Err(_) => db0,
+  }
+  let non_mono = match tsdb_ingest(db1, 50, 3.0) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      TsdbError::NonMonotonicTimestamp => true,
+      _ => false,
+    },
+  }
+  assert non_mono
+}
+
+test reject_empty_seal_and_invalid_queries {
+  let db0 = tsdb_new("disk.io", 100, 10)
+  let empty_seal = match tsdb_seal_block(db0) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      TsdbError::EmptyActiveBuffer => true,
+      _ => false,
+    },
+  }
+  assert empty_seal
+
+  let bad_range = match tsdb_query_range(db0, 50, 10) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      TsdbError::InvalidQueryRange => true,
+      _ => false,
+    },
+  }
+  assert bad_range
+
+  let bad_win = match tsdb_downsample_tumbling(db0, 0, 100, 0) {
+    Result::Ok(_) => false,
+    Result::Err(e) => match e {
+      TsdbError::InvalidWindowSize => true,
+      _ => false,
+    },
+  }
+  assert bad_win
+}

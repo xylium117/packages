@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/shard-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Sharding & range-partitioning laws: disjoint complete key-range partitioning, zero dual-ownership during live splits/merges, routing-table monotonicity, and replica-placement anti-affinity."
+license = "MIT OR Apache-2.0"
+keywords = ["sharding", "partitioning", "range-split", "routing", "anti-affinity"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+CompleteKeyCoverage = "forall t: CoverageGaps(t) == 0"
+DisjointShardRanges = "forall t: RangeOverlaps(t) == 0"
+ZeroDualOwnership = "forall t: DualOwnershipCount(t) == 0"
+RoutingEpochMonotonic = "forall t: RoutingEpoch(t) >= PrevRoutingEpoch(t)"
+ReplicaAntiAffinity = "forall t: AffinityViolations(t) == 0"

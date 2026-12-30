@@ -1,0 +1,47 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/options-pricer`.
+
+use src::lib
+
+test pruned_negative_option_price_and_parity_breach {
+  // Negative call price violates NonNegativeCall -> pruned
+  record_option_quote(-50, 500)
+  assert PricerTick(1) == 0
+  assert CallPriceCents(1) == 0
+
+  // Arbitrage / parity breach violates PutCallParityEnforced -> pruned
+  flag_arbitrage_breach()
+  assert PutCallParityOk(2) == 1
+}
+
+test adversarial_invalid_contracts_and_heston_bounds {
+  let zero_vol = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.0,
+    vol: 0.0,
+    maturity: 1.0,
+    kind: OptionKind::Call,
+    style: ExerciseStyle::European,
+  }
+  assert bsm_price_and_greeks(zero_vol).is_none()
+  assert binomial_crr_price(zero_vol, 20).is_none()
+  assert fd_pde_european_price(zero_vol, 20, 100).is_none()
+
+  let valid = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.0,
+    vol: 0.20,
+    maturity: 1.0,
+    kind: OptionKind::Call,
+    style: ExerciseStyle::European,
+  }
+  // Invalid correlation |rho| >= 1.0 rejected in Heston MC
+  let bad_hp = HestonParams { v0: 0.04, kappa: 2.0, theta_v: 0.04, sigma_v: 0.2, rho: 1.05 }
+  assert heston_mc_price(valid, bad_hp, 50, 10, 1).is_none()
+
+  // Broken put-call parity detected
+  assert !check_put_call_parity(15.0, 2.0, 100.0, 100.0, 0.05, 0.0, 1.0, 0.01)
+}

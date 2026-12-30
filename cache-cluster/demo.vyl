@@ -1,0 +1,31 @@
+/// End-to-end demonstration of `@veyll/cache-cluster`.
+
+use src::lib
+
+fn run_cache_cluster_demo() : Bool {
+  let c = cluster_new(["shard-0", "shard-1", "shard-2"], 4, 2, 2)
+  let c = seed_backing_store(c, "user:42", "alice")
+
+  let g1 = get_read_through(c, "user:42", 60, 10)
+  let c = g1[0]
+  let r1 = g1[1]
+  if r1.hit || r1.value != "alice" { return false }
+
+  let g2 = get_read_through(c, "user:42", 60, 11)
+  let c = g2[0]
+  let r2 = g2[1]
+  if !r2.hit || r2.value != "alice" { return false }
+
+  let p1 = put_write_behind(c, "session:9", "tok_xyz", 30, 12)
+  let c = p1[0]
+  let wb_ok = p1[1]
+  if !wb_ok { return false }
+  let fl = flush_write_behind_batch(c)
+  let c = fl[0]
+  let batch = fl[1]
+  return batch.flushed_keys.len() == 1 && cluster_invariants_hold(c)
+}
+
+test demo_cache_cluster {
+  assert run_cache_cluster_demo()
+}

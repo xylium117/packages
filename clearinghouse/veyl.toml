@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/clearinghouse"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "CCP multilateral netting, novation, intraday margin calls, default-fund waterfall, and atomic DvP settlement."
+license = "MIT OR Apache-2.0"
+keywords = ["clearinghouse", "ccp", "novation", "netting", "dvp", "waterfall", "margin"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/settlement-laws" = { version = "1.0.0", path = "../settlement-laws" }
+"@veyll/basel-iii-rules" = { version = "1.0.0", path = "../basel-iii-rules" }
+"@veyll/max-flow" = { version = "1.0.0", path = "../max-flow" }
+
+[constraints]
+NonNegativeMargins = "forall t: TotalInitialMargin(t) >= 0 && DefaultFundPool(t) >= 0 && SkinInGame(t) >= 0"
+NonNegativeSettlement = "forall t: UnsettledGross(t) >= 0 && SettledNet(t) >= 0"
+NonNegativeDefaults = "forall t: DefaultedMembers(t) >= 0"

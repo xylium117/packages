@@ -1,0 +1,47 @@
+use std::collections
+use src::lib
+
+fn run_demo() : Bool {
+  let reg = new_oauth_registry()
+  let client = OAuthClient {
+    client_id: "veyll-cli",
+    redirect_uri: "http://127.0.0.1:8400/callback",
+    confidential: false,
+    require_pkce: true,
+    allow_device_flow: true,
+    allow_token_exchange: true,
+  }
+  let reg = register_client(reg, client)
+
+  let started = start_auth_code_flow(
+  reg,
+  "sess-100",
+  "veyll-cli",
+  "http://127.0.0.1:8400/callback",
+  "csrf-xyz-100",
+  "nonce-100",
+  "sha256_verifier_abc",
+  "S256",
+  "openid profile",
+  1000,
+  300
+  )
+  if !started.ok {
+    return false
+  }
+
+  let exchanged = exchange_auth_code(
+  started.registry,
+  "sess-100",
+  "veyll-cli",
+  started.access_token_id,
+  "csrf-xyz-100",
+  "sha256_verifier_abc",
+  1050
+  )
+  return exchanged.ok
+}
+
+fn main() {
+  assert(run_demo())
+}

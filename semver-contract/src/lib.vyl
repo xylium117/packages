@@ -1,0 +1,183 @@
+/// `@veyll/semver-contract` — Formal SemVer & Package Contract Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::string`, `std::decimal`, and `std::collections`.
+/// Covers:
+/// - Package export subset rules (`required ⊆ exported`)
+/// - SemVer parsing & monotonic ordering
+/// - Breaking-change classification & major-bump enforcement
+/// - Precondition weakening & postcondition strengthening proofs (Liskov/contract subtyping)
+/// - Package version yank legality
+
+use std::collections
+use std::decimal
+use std::string
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct SemVer {
+  major: Int,
+  minor: Int,
+  patch: Int,
+}
+
+pub enum ChangeKind {
+  PatchFix,
+  MinorAdditive,
+  BreakingRemovalOrIncompatible,
+}
+
+pub struct NumericBound {
+  min_val: Decimal,
+  max_val: Decimal,
+}
+
+pub struct YankRequest {
+  version: SemVer,
+  active_versions_in_major: Int,
+  is_security_critical: Bool,
+  has_replacement: Bool,
+  already_yanked: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state MissingRequiredExports(t) : Int = 0
+state UnbumpedBreakingChanges(t) : Int = 0
+state PreconditionStrengthened(t) : Int = 0
+state PostconditionWeakened(t) : Int = 0
+state VersionRegressionCount(t) : Int = 0
+state IllegalYankCount(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every required symbol must remain in the package's exported symbol set (`required ⊆ exported`).
+constraint ExportSubsetPreserved {
+  forall t: MissingRequiredExports(t) == 0
+}
+
+/// Breaking changes require a major version bump (or minor bump while `major == 0`).
+constraint MajorBumpOnBreaking {
+  forall t: UnbumpedBreakingChanges(t) == 0
+}
+
+/// Compatible updates must never strengthen preconditions (Liskov contravariance).
+constraint PreconditionNotStrengthened {
+  forall t: PreconditionStrengthened(t) == 0
+}
+
+/// Compatible updates must never weaken postconditions (Liskov covariance).
+constraint PostconditionNotWeakened {
+  forall t: PostconditionWeakened(t) == 0
+}
+
+/// Published package versions must increase monotonically.
+constraint SemverMonotonic {
+  forall t: VersionRegressionCount(t) == 0
+}
+
+/// Yanking a published version must satisfy safety and availability rules.
+constraint YankLegalityEnforced {
+  forall t: IllegalYankCount(t) == 0
+}
+
+// ── Pure SemVer & Contract Evaluators ─────────────────────────────────────
+
+/// Parse a `"MAJOR.MINOR.PATCH"` string into `Result<SemVer, String>`.
+pub fn parse_semver(raw: String) : Result<SemVer, String> {
+  let trimmed = str_trim(raw)
+  let parts = str_split(trimmed, ".")
+  if parts.len() != 3 {
+    return Result::Err("expected MAJOR.MINOR.PATCH")
+  }
+  if !is_ascii_digits(parts[0]) || !is_ascii_digits(parts[1]) || !is_ascii_digits(parts[2]) {
+    return Result::Err("non-numeric version segment")
+  }
+  let maj = parse_int_or(parts[0], -1)
+  let min_v = parse_int_or(parts[1], -1)
+  let pat = parse_int_or(parts[2], -1)
+  if maj < 0 || min_v < 0 || pat < 0 {
+    return Result::Err("negative version segment")
+  }
+  return Result::Ok(SemVer { major: maj, minor: min_v, patch: pat })
+}
+
+/// Compare two `SemVer`s: returns `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+pub fn semver_cmp(a: SemVer, b: SemVer) : Int {
+  if a.major != b.major {
+    return if a.major < b.major { -1 } else { 1 }
+  }
+  if a.minor != b.minor {
+    return if a.minor < b.minor { -1 } else { 1 }
+  }
+  if a.patch != b.patch {
+    return if a.patch < b.patch { -1 } else { 1 }
+  }
+  return 0
+}
+
+/// Verify package export subset invariant: `required ⊆ exported`.
+pub fn check_export_subset(required: StringSet, exported: StringSet) : Bool {
+  return strset_is_subset(required, exported)
+}
+
+/// Classify a change between `old_exports` and `new_exports` with `behavior_breaking` flag.
+pub fn classify_change(
+old_exports: StringSet,
+new_exports: StringSet,
+behavior_breaking: Bool
+) : ChangeKind {
+  if behavior_breaking || !strset_is_subset(old_exports, new_exports) {
+    return ChangeKind::BreakingRemovalOrIncompatible
+  }
+  if strset_len(new_exports) > strset_len(old_exports) {
+    return ChangeKind::MinorAdditive
+  }
+  return ChangeKind::PatchFix
+}
+
+/// Verify that the version bump from `old_v` to `new_v` is legal for `kind`.
+pub fn semver_bump_legal(old_v: SemVer, new_v: SemVer, kind: ChangeKind) : Bool {
+  if semver_cmp(new_v, old_v) <= 0 {
+    return false
+  }
+  return match kind {
+    ChangeKind::PatchFix => true,
+    ChangeKind::MinorAdditive => new_v.major > old_v.major
+    || (new_v.major == old_v.major && new_v.minor > old_v.minor),
+    ChangeKind::BreakingRemovalOrIncompatible => if old_v.major == 0 {
+      new_v.major > 0 || new_v.minor > old_v.minor
+    } else {
+      new_v.major > old_v.major
+    },
+  }
+}
+
+/// Precondition weakening proof: `new_pre` must accept at least all inputs of `old_pre` (`old_pre ⊆ new_pre`).
+pub fn precondition_weakened_or_equal(old_pre: NumericBound, new_pre: NumericBound) : Bool {
+  if !dec_le(old_pre.min_val, old_pre.max_val) || !dec_le(new_pre.min_val, new_pre.max_val) {
+    return false
+  }
+  return dec_le(new_pre.min_val, old_pre.min_val) && dec_le(old_pre.max_val, new_pre.max_val)
+}
+
+/// Postcondition strengthening proof: `new_post` guarantees at least as tight bounds (`new_post ⊆ old_post`).
+pub fn postcondition_strengthened_or_equal(old_post: NumericBound, new_post: NumericBound) : Bool {
+  if !dec_le(old_post.min_val, old_post.max_val) || !dec_le(new_post.min_val, new_post.max_val) {
+    return false
+  }
+  return dec_le(old_post.min_val, new_post.min_val) && dec_le(new_post.max_val, old_post.max_val)
+}
+
+/// Verify yank legality: cannot re-yank; non-security yank cannot leave 0 active versions without replacement.
+pub fn yank_is_legal(req: YankRequest) : Bool {
+  if req.already_yanked {
+    return false
+  }
+  if req.is_security_critical {
+    return true
+  }
+  if req.active_versions_in_major <= 1 && !req.has_replacement {
+    return false
+  }
+  return true
+}

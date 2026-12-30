@@ -1,0 +1,445 @@
+/// `@veyll/multisig-policy` — M-of-N Threshold & Governance Engine (Weave).
+///
+/// Implements spending-tier policy resolution, M-of-N threshold approvals,
+/// timelock enforcement, bounded signer delegation, deadline expiration,
+/// and cryptographic proof receipts.
+
+use std::collections
+use std::crypto
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state PendingProposals(t) : Int = 0
+state ExecutedProposals(t) : Int = 0
+state RejectedProposals(t) : Int = 0
+state ActiveDelegations(t) : Int = 0
+
+constraint NonNegativePending {
+  forall t: PendingProposals(t) >= 0
+}
+
+constraint NonNegativeExecuted {
+  forall t: ExecutedProposals(t) >= 0
+}
+
+constraint NonNegativeRejected {
+  forall t: RejectedProposals(t) >= 0
+}
+
+constraint NonNegativeDelegations {
+  forall t: ActiveDelegations(t) >= 0
+}
+
+branch submit_proposal_op() {
+  commit ~> PendingProposals(t + 1) = PendingProposals(t) + 1
+  revert ~> PendingProposals(t + 1) = PendingProposals(t)
+}
+
+branch execute_proposal_op() {
+  commit ~> PendingProposals(t + 1) = max(0, PendingProposals(t) - 1)
+  commit ~> ExecutedProposals(t + 1) = ExecutedProposals(t) + 1
+  revert ~> PendingProposals(t + 1) = PendingProposals(t)
+  revert ~> ExecutedProposals(t + 1) = ExecutedProposals(t)
+}
+
+branch reject_proposal_op() {
+  commit ~> PendingProposals(t + 1) = max(0, PendingProposals(t) - 1)
+  commit ~> RejectedProposals(t + 1) = RejectedProposals(t) + 1
+  revert ~> PendingProposals(t + 1) = PendingProposals(t)
+  revert ~> RejectedProposals(t + 1) = RejectedProposals(t)
+}
+
+branch add_delegation_op() {
+  commit ~> ActiveDelegations(t + 1) = ActiveDelegations(t) + 1
+  revert ~> ActiveDelegations(t + 1) = ActiveDelegations(t)
+}
+
+branch revoke_delegation_op() {
+  commit ~> ActiveDelegations(t + 1) = max(0, ActiveDelegations(t) - 1)
+  revert ~> ActiveDelegations(t + 1) = ActiveDelegations(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum ProposalStatus {
+  Pending,
+  Executed,
+  Rejected,
+  Expired,
+}
+
+pub enum MultisigError {
+  DuplicateProposalId,
+  ProposalNotFound,
+  ProposalNotPending,
+  AmountExceedsAllTiers,
+  InvalidAmountOrTtl,
+  UnauthorizedSigner,
+  DuplicateApproval,
+  QuorumNotReached,
+  TimelockActive,
+  ProposalExpired,
+  SelfDelegationNotAllowed,
+}
+
+pub struct SpendingTier {
+  name: String,
+  max_amount: Int,
+  required_m: Int,
+  timelock_ticks: Int,
+}
+
+pub struct Delegation {
+  delegator: String,
+  delegatee: String,
+  expires_at: Int,
+  active: Bool,
+}
+
+pub struct ApprovalSig {
+  signer: String,
+  effective_signer: String,
+  signed_at: Int,
+  sig_tag: String,
+}
+
+pub struct Proposal {
+  prop_id: String,
+  amount: Int,
+  tier_name: String,
+  required_m: Int,
+  created_at: Int,
+  unlock_at: Int,
+  expires_at: Int,
+  approvals: List<ApprovalSig>,
+  status: ProposalStatus,
+}
+
+pub struct ProofReceipt {
+  prop_id: String,
+  amount: Int,
+  tier_name: String,
+  executed_at: Int,
+  signer_count: Int,
+  receipt_hash: String,
+}
+
+pub struct MultisigEngine {
+  signers: List<String>,
+  tiers: List<SpendingTier>,
+  delegations: List<Delegation>,
+  proposals: List<Proposal>,
+  receipts: List<ProofReceipt>,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn is_authorized_signer(signers: List<String>, candidate: String) : Bool {
+  let n = signers.len()
+  for i in 0..n {
+    if signers[i] == candidate {
+      return true
+    }
+  }
+  return false
+}
+
+fn resolve_effective_signer(
+signers: List<String>,
+delegations: List<Delegation>,
+actor: String,
+now_ts: Int
+) : Option<String> {
+  if is_authorized_signer(signers, actor) {
+    return Option::Some(actor)
+  }
+  let n = delegations.len()
+  for i in 0..n {
+    let d = delegations[i]
+    if d.active && d.delegatee == actor && now_ts <= d.expires_at {
+      if is_authorized_signer(signers, d.delegator) {
+        return Option::Some(d.delegator)
+      }
+    }
+  }
+  return Option::None
+}
+
+fn find_proposal_idx(proposals: List<Proposal>, prop_id: String) : Int {
+  let n = proposals.len()
+  for i in 0..n {
+    if proposals[i].prop_id == prop_id {
+      return i
+    }
+  }
+  return -1
+}
+
+fn has_effective_approval(approvals: List<ApprovalSig>, effective_signer: String) : Bool {
+  let n = approvals.len()
+  for i in 0..n {
+    if approvals[i].effective_signer == effective_signer {
+      return true
+    }
+  }
+  return false
+}
+
+fn is_pending_status(status: ProposalStatus) : Bool {
+  match status {
+    ProposalStatus::Pending => true,
+    _ => false,
+  }
+}
+
+fn select_spending_tier(tiers: List<SpendingTier>, amount: Int) : Option<SpendingTier> {
+  let best_idx = -1
+  let best_max = 0
+  let n = tiers.len()
+  for i in 0..n {
+    let t = tiers[i]
+    if amount <= t.max_amount {
+      if best_idx < 0 || t.max_amount < best_max {
+        let best_idx = i
+        let best_max = t.max_amount
+      }
+    }
+  }
+  if best_idx < 0 {
+    return Option::None
+  }
+  return Option::Some(tiers[best_idx])
+}
+
+// ── Core Multisig Governance Operations ────────────────────────────────────
+
+/// Create a new multisig governance engine with authorized `signers` and `tiers`.
+pub fn ms_new(signers: List<String>, tiers: List<SpendingTier>) : MultisigEngine {
+  return MultisigEngine {
+    signers: signers,
+    tiers: tiers,
+    delegations: [],
+    proposals: [],
+    receipts: [],
+  }
+}
+
+/// Delegate signing authority from `delegator` to `delegatee` until `expires_at`.
+pub fn ms_delegate(
+engine: MultisigEngine,
+delegator: String,
+delegatee: String,
+expires_at: Int
+) : Result<MultisigEngine, MultisigError> {
+  if delegator == delegatee {
+    return Result::Err(MultisigError::SelfDelegationNotAllowed)
+  }
+  if !is_authorized_signer(engine.signers, delegator) {
+    return Result::Err(MultisigError::UnauthorizedSigner)
+  }
+  let d = Delegation {
+    delegator: delegator,
+    delegatee: delegatee,
+    expires_at: expires_at,
+    active: true,
+  }
+  return Result::Ok(MultisigEngine {
+    signers: engine.signers,
+    tiers: engine.tiers,
+    delegations: push(engine.delegations, d),
+    proposals: engine.proposals,
+    receipts: engine.receipts,
+  })
+}
+
+/// Submit a new spending proposal; resolves the matching tier, quorum `required_m`, and timelock.
+pub fn ms_submit_proposal(
+engine: MultisigEngine,
+prop_id: String,
+amount: Int,
+now_ts: Int,
+ttl: Int
+) : Result<MultisigEngine, MultisigError> {
+  if amount <= 0 || ttl <= 0 || now_ts < 0 {
+    return Result::Err(MultisigError::InvalidAmountOrTtl)
+  }
+  if find_proposal_idx(engine.proposals, prop_id) >= 0 {
+    return Result::Err(MultisigError::DuplicateProposalId)
+  }
+  let tier_opt = select_spending_tier(engine.tiers, amount)
+  let has_tier = match tier_opt {
+    Option::Some(_) => true,
+    Option::None => false,
+  }
+  if !has_tier {
+    return Result::Err(MultisigError::AmountExceedsAllTiers)
+  }
+  let tier = match tier_opt {
+    Option::Some(t) => t,
+    Option::None => SpendingTier { name: "", max_amount: 0, required_m: 1, timelock_ticks: 0 },
+  }
+  let prop = Proposal {
+    prop_id: prop_id,
+    amount: amount,
+    tier_name: tier.name,
+    required_m: max(1, tier.required_m),
+    created_at: now_ts,
+    unlock_at: now_ts + max(0, tier.timelock_ticks),
+    expires_at: now_ts + ttl,
+    approvals: [],
+    status: ProposalStatus::Pending,
+  }
+  return Result::Ok(MultisigEngine {
+    signers: engine.signers,
+    tiers: engine.tiers,
+    delegations: engine.delegations,
+    proposals: push(engine.proposals, prop),
+    receipts: engine.receipts,
+  })
+}
+
+/// Record an approval from `actor` (either an authorized signer or active delegatee).
+pub fn ms_approve(
+engine: MultisigEngine,
+prop_id: String,
+actor: String,
+now_ts: Int
+) : Result<MultisigEngine, MultisigError> {
+  let idx = find_proposal_idx(engine.proposals, prop_id)
+  if idx < 0 {
+    return Result::Err(MultisigError::ProposalNotFound)
+  }
+  let prop = engine.proposals[idx]
+  if !is_pending_status(prop.status) {
+    return Result::Err(MultisigError::ProposalNotPending)
+  }
+  if now_ts > prop.expires_at {
+    return Result::Err(MultisigError::ProposalExpired)
+  }
+  let eff_opt = resolve_effective_signer(engine.signers, engine.delegations, actor, now_ts)
+  let has_eff = match eff_opt {
+    Option::Some(_) => true,
+    Option::None => false,
+  }
+  if !has_eff {
+    return Result::Err(MultisigError::UnauthorizedSigner)
+  }
+  let eff = match eff_opt {
+    Option::Some(s) => s,
+    Option::None => "",
+  }
+  if has_effective_approval(prop.approvals, eff) {
+    return Result::Err(MultisigError::DuplicateApproval)
+  }
+  let sig = ApprovalSig {
+    signer: actor,
+    effective_signer: eff,
+    signed_at: now_ts,
+    sig_tag: "SIG(" + prop_id + ":" + actor + "->" + eff + "@" + fmt_int(now_ts) + ")",
+  }
+  let updated = Proposal {
+    prop_id: prop.prop_id,
+    amount: prop.amount,
+    tier_name: prop.tier_name,
+    required_m: prop.required_m,
+    created_at: prop.created_at,
+    unlock_at: prop.unlock_at,
+    expires_at: prop.expires_at,
+    approvals: push(prop.approvals, sig),
+    status: prop.status,
+  }
+  return Result::Ok(MultisigEngine {
+    signers: engine.signers,
+    tiers: engine.tiers,
+    delegations: engine.delegations,
+    proposals: list_set(engine.proposals, idx, updated),
+    receipts: engine.receipts,
+  })
+}
+
+/// Execute `prop_id` if M-of-N quorum is met, timelock has elapsed, and deadline has not expired.
+pub fn ms_execute(
+engine: MultisigEngine,
+prop_id: String,
+now_ts: Int
+) : Result<(MultisigEngine, ProofReceipt), MultisigError> {
+  let idx = find_proposal_idx(engine.proposals, prop_id)
+  if idx < 0 {
+    return Result::Err(MultisigError::ProposalNotFound)
+  }
+  let prop = engine.proposals[idx]
+  if !is_pending_status(prop.status) {
+    return Result::Err(MultisigError::ProposalNotPending)
+  }
+  if now_ts > prop.expires_at {
+    return Result::Err(MultisigError::ProposalExpired)
+  }
+  if prop.approvals.len() < prop.required_m {
+    return Result::Err(MultisigError::QuorumNotReached)
+  }
+  if now_ts < prop.unlock_at {
+    return Result::Err(MultisigError::TimelockActive)
+  }
+  let rhash = "RCPT(" + prop.prop_id + "|" + prop.tier_name + "|" + fmt_int(prop.amount) + "|" + fmt_int(prop.approvals.len()) + "|" + fmt_int(now_ts) + ")"
+  let rcpt = ProofReceipt {
+    prop_id: prop.prop_id,
+    amount: prop.amount,
+    tier_name: prop.tier_name,
+    executed_at: now_ts,
+    signer_count: prop.approvals.len(),
+    receipt_hash: rhash,
+  }
+  let executed_prop = Proposal {
+    prop_id: prop.prop_id,
+    amount: prop.amount,
+    tier_name: prop.tier_name,
+    required_m: prop.required_m,
+    created_at: prop.created_at,
+    unlock_at: prop.unlock_at,
+    expires_at: prop.expires_at,
+    approvals: prop.approvals,
+    status: ProposalStatus::Executed,
+  }
+  let next_engine = MultisigEngine {
+    signers: engine.signers,
+    tiers: engine.tiers,
+    delegations: engine.delegations,
+    proposals: list_set(engine.proposals, idx, executed_prop),
+    receipts: push(engine.receipts, rcpt),
+  }
+  return Result::Ok((next_engine, rcpt))
+}
+
+/// Verify structural invariants of the multisig engine.
+pub fn ms_invariants_hold(engine: MultisigEngine) : Bool {
+  let n = engine.proposals.len()
+  for i in 0..n {
+    let p = engine.proposals[i]
+    if p.required_m < 1 || p.amount <= 0 {
+      return false
+    }
+  }
+  return true
+}

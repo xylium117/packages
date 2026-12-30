@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/fx-arbitrage"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Triangular and multi-hop FX no-arbitrage envelopes, bid-ask spread monotonicity, quote staleness deadlines, cross-rate consistency, and settlement netting laws."
+license = "MIT OR Apache-2.0"
+keywords = ["fx", "arbitrage", "triangular", "netting", "spread", "finance"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+BidAskMonotonic = "forall t: BidQuote(t) > 0 && BidQuote(t) <= AskQuote(t)"
+MidWithinSpread = "forall t: MidQuote(t) >= BidQuote(t) && MidQuote(t) <= AskQuote(t)"
+TriangularNoArbitrage = "forall t: TriProduct(t) <= 10000 + FeeEnvelope(t)"
+QuoteFreshnessDeadline = "forall t: QuoteAgeMs(t) >= 0 && QuoteAgeMs(t) <= MaxStaleMs(t)"
+CrossRateConsistency = "forall t: CrossRateDiff(t) >= 0 && CrossRateDiff(t) <= MaxCrossDiff(t)"
+SettlementNettingConserved = "forall t: NetSettlement(t) == GrossReceivable(t) - GrossPayable(t)"
+PositiveHopCount = "forall t: ActiveHopCount(t) >= 1"
+NonNegativeFeeEnvelope = "forall t: FeeEnvelope(t) >= 0"

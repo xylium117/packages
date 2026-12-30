@@ -1,0 +1,17 @@
+[package]
+name = "@core/sparse-merkle"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "256-bit fixed-depth sparse Merkle map with compact default-hash folding, inclusion/non-inclusion proofs, and multi-proof aggregation."
+license = "MIT OR Apache-2.0"
+keywords = ["merkle", "sparse-merkle", "smt", "cryptography", "proof", "multiproof", "blake3"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: SmtTick(t) >= 0"
+NonNegativeEntries = "forall t: SmtEntryCount(t) >= 0"
+RootIntegrity = "forall t: SmtRootValid(t) == 1"
+NonNegativeProofs = "forall t: SmtProofsVerified(t) >= 0"

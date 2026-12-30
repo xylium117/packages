@@ -1,0 +1,27 @@
+use std::collections
+use src::lib
+
+fn run_demo() : Bool {
+  let v = new_gdpr_vault()
+  let v = set_consent(v, "subj-1", "analytics", true, "consent", 1000)
+  let r1 = ingest_record(v, "rec-1", "subj-1", "analytics", "telemetry", "click_events", 1010, 86400, false)
+  if !r1.ok {
+    return false
+  }
+
+  let dsar = build_dsar_export(r1.vault, "subj-1", 1020)
+  if dsar.record_count != 1 {
+    return false
+  }
+
+  let erased = execute_erasure(r1.vault, "subj-1", 1030)
+  if erased.proof.erased_count != 1 {
+    return false
+  }
+  let dsar_after = build_dsar_export(erased.vault, "subj-1", 1040)
+  return dsar_after.record_count == 0
+}
+
+fn main() {
+  assert(run_demo())
+}

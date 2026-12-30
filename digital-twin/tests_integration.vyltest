@@ -1,0 +1,38 @@
+use src::lib
+
+test integration_deterministic_replay_and_maintenance {
+  let init_st = TwinState {
+    tick: 0,
+    est_value: 50.0,
+    est_var: 0.5,
+    cusum_pos: 0.0,
+    cusum_neg: 0.0,
+    baseline_mean: 50.0,
+    health_score: 0.98,
+  }
+  let frame_ok = [
+    SensorReading { sensor_id: "s1", value: 50.1, noise_var: 0.05, healthy: true },
+    SensorReading { sensor_id: "s2", value: 49.9, noise_var: 0.05, healthy: true },
+  ]
+  let frame_hot = [
+    SensorReading { sensor_id: "s1", value: 54.0, noise_var: 0.05, healthy: true },
+    SensorReading { sensor_id: "s2", value: 54.2, noise_var: 0.05, healthy: true },
+  ]
+  let frames = [frame_ok, frame_hot, frame_hot, frame_hot]
+  let trace_full = replay_twin_from_readings(init_st, frames, 0.1, 0.5, 4)
+  let trace_prefix = replay_twin_from_readings(init_st, frames, 0.1, 0.5, 2)
+  assert trace_full[1].est_val == trace_prefix[1].est_val
+
+  let st_final = twin_step(
+    twin_step(init_st, frame_hot, 0.1, 0.5),
+    frame_hot,
+    0.1,
+    0.5
+  )
+  let fc = forecast_maintenance(st_final, 2.0, 0.01)
+  assert fc.drift_detected
+  assert fc.rul_ticks > 0
+
+  record_twin_tick(4, 2, 1200, 9200, 18)
+  assert HealthScoreBps(1) >= 0 && HealthScoreBps(1) <= 10000
+}

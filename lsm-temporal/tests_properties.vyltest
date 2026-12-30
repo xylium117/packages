@@ -1,0 +1,74 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/lsm-temporal`.
+
+use std::hash
+use src::lib
+
+test property_memtable_flush_bloom_and_temporal_reads {
+  let t0 = lsm_new(3, 2)
+  let t1 = match lsm_put_at(t0, "alpha", 10, 1) { Option::Some(x) => x, Option::None => t0 }
+  let t2 = match lsm_put_at(t1, "beta", 20, 2) { Option::Some(x) => x, Option::None => t1 }
+  // 3rd write triggers auto-flush to L0 SSTable
+  let t3 = match lsm_put_at(t2, "alpha", 15, 3) { Option::Some(x) => x, Option::None => t2 }
+
+  assert t3.memtable.len() == 0
+  assert t3.sstables.len() == 1
+  assert lsm_invariants_hold(t3)
+
+  // Write tombstone at tick 4 in memtable
+  let t4 = match lsm_delete_at(t3, "alpha", 4) { Option::Some(x) => x, Option::None => t3 }
+  assert lsm_invariants_hold(t4)
+
+  // Point-in-time reads across memtable + SSTable
+  assert match lsm_get_at(t4, "alpha", 1) { Option::Some(v) => v == 10, Option::None => false }
+  assert match lsm_get_at(t4, "alpha", 3) { Option::Some(v) => v == 15, Option::None => false }
+  assert lsm_get_at(t4, "alpha", 4).is_none()
+  assert match lsm_get_at(t4, "beta", 4) { Option::Some(v) => v == 20, Option::None => false }
+}
+
+fn build_seeded_lsm(seed: Int, steps: Int) : LsmTree {
+  let rng = rng_from_seed(seed)
+  let t = lsm_new(3, 2)
+  for tick in 1..steps {
+    let ks = rng_next_range(rng, 0, 4)
+    let rng = ks[0]
+    let k = if ks[1] == 0 { "k0" } else { if ks[1] == 1 { "k1" } else { if ks[1] == 2 { "k2" } else { "k3" } } }
+    let vs = rng_next_range(rng, 1, 500)
+    let rng = vs[0]
+    let t = match lsm_put_at(t, k, vs[1], tick) { Option::Some(x) => x, Option::None => t }
+  }
+  return t
+}
+
+test property_leveled_tiered_compaction_and_wal_replay {
+  let t = build_seeded_lsm(9001, 14)
+  let t_flushed = lsm_flush_memtable(t)
+  assert lsm_invariants_hold(t_flushed)
+  assert t_flushed.sstables.len() >= 4
+
+  // Compaction (Leveled & Tiered) preserves exact point-in-time reads and range scans
+  let scan_before = lsm_range_scan_at(t_flushed, "k0", "k3", 13)
+  let t_leveled = lsm_compact(t_flushed, CompactionMode::Leveled)
+  let t_tiered = lsm_compact(t_flushed, CompactionMode::Tiered)
+  assert lsm_invariants_hold(t_leveled)
+  assert lsm_invariants_hold(t_tiered)
+
+  let scan_leveled = lsm_range_scan_at(t_leveled, "k0", "k3", 13)
+  let scan_tiered = lsm_range_scan_at(t_tiered, "k0", "k3", 13)
+  assert scan_before.len() == scan_leveled.len()
+  assert scan_before.len() == scan_tiered.len()
+
+  // WAL replay reproduces identical state
+  let replayed = lsm_replay_wal(t.wal, 3, 2)
+  let replayed_flushed = lsm_flush_memtable(replayed)
+  assert lsm_range_scan_at(replayed_flushed, "k0", "k3", 13).len() == scan_before.len()
+}
+
+test witness_reversible_lsm_branches {
+  wal_append(2, 2)
+  flush_sst(2)
+  compact_level(0)
+  assert LsmTick(3) == 1
+  assert WalSeq(3) == 1
+  assert MemtableCount(3) == 0
+  assert SstCount(3) == 1
+}

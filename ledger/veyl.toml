@@ -1,0 +1,24 @@
+[package]
+name = "@veyll/ledger"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-currency, multi-entity double-entry core banking ledger with accrual schedules, holds, reversals, and IFRS/GAAP export."
+license = "MIT OR Apache-2.0"
+keywords = ["ledger", "banking", "double-entry", "accruals", "holds", "ifrs", "gaap", "fx"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/double-entry" = { version = "1.0.0", path = "../double-entry", required_constraints = ["TrialBalanceZero", "AccountingEquation", "JournalEntryBalanced"] }
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation", required_constraints = ["ClosedFlowConserved"] }
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log", required_constraints = ["MonotonicTxClock", "AuditIntegrityHolds"] }
+
+[constraints]
+TrialBalanceBalanced = "forall t: LedgerTotalDebits(t) == LedgerTotalCredits(t)"
+AccountingEquationHolds = "forall t: LedgerAssets(t) == LedgerLiabilities(t) + LedgerEquity(t) + LedgerNetIncome(t)"
+HoldsWithinBalance = "forall t: LedgerTotalHolds(t) <= LedgerAssets(t)"
+NonNegativeHolds = "forall t: LedgerTotalHolds(t) >= 0"
+MonotonicLedgerTick = "forall t: LedgerTick(t) >= 0"
+ReversalConservation = "forall t: LedgerAuditValid(t) == 1"

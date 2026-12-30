@@ -1,0 +1,449 @@
+/// `@veyll/leader-lease` — Single-leader election & lease-renewal strand.
+///
+/// Implements:
+/// - `std::sync::Ballot` integration for pre-vote and election rounds
+/// - Pre-vote optimization (prevents partitioned nodes from disrupting term numbers)
+/// - Quorum-backed leader lease issuance and heartbeat renewal
+/// - Check-quorum automatic step-down when lease expires or quorum is lost
+/// - Reversible `~>` strand state transitions
+
+use std::collections
+use std::sync
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state Term(t) : Int = 0
+state LeaderCount(t) : Int = 0
+state QuorumSize(t) : Int = 2
+state LeaseActive(t) : Int = 0
+state StepDownCount(t) : Int = 0
+
+constraint NonNegativeTerm {
+  forall t: Term(t) >= 0
+}
+
+constraint AtMostOneLeader {
+  forall t: LeaderCount(t) <= 1
+}
+
+constraint NonNegativeLeader {
+  forall t: LeaderCount(t) >= 0
+}
+
+constraint ValidQuorumSize {
+  forall t: QuorumSize(t) >= 1
+}
+
+constraint LeaseRequiresLeader {
+  forall t: LeaseActive(t) <= LeaderCount(t)
+}
+
+constraint NonNegativeStepDowns {
+  forall t: StepDownCount(t) >= 0
+}
+
+branch elect_leader(new_term: Int) {
+  commit ~> Term(t + 1) = new_term
+  commit ~> LeaderCount(t + 1) = 1
+  commit ~> LeaseActive(t + 1) = 1
+  revert ~> Term(t + 1) = Term(t)
+  revert ~> LeaderCount(t + 1) = LeaderCount(t)
+  revert ~> LeaseActive(t + 1) = LeaseActive(t)
+}
+
+branch step_down() {
+  commit ~> LeaderCount(t + 1) = 0
+  commit ~> LeaseActive(t + 1) = 0
+  commit ~> StepDownCount(t + 1) = StepDownCount(t) + 1
+  revert ~> LeaderCount(t + 1) = LeaderCount(t)
+  revert ~> LeaseActive(t + 1) = LeaseActive(t)
+  revert ~> StepDownCount(t + 1) = StepDownCount(t)
+}
+
+branch expire_leader_lease() {
+  commit ~> LeaseActive(t + 1) = 0
+  revert ~> LeaseActive(t + 1) = LeaseActive(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum NodeRole {
+  Follower,
+  PreCandidate,
+  Candidate,
+  Leader,
+}
+
+pub struct LeaderCluster {
+  term: Int,
+  tick: Int,
+  lease_ttl: Int,
+  lease_issued_at: Int,
+  leader_id: Option<String>,
+  role: NodeRole,
+  self_id: String,
+  peers: List<String>,
+  quorum_size: Int,
+  peer_acks: Map<String, Int>,
+  pre_vote_ballot: Ballot,
+  election_ballot: Ballot,
+  step_downs: Int,
+}
+
+// ── Constructors & Role Helpers ────────────────────────────────────────────
+
+/// Construct a new `LeaderCluster` node in `Follower` role with majority quorum.
+pub fn leader_cluster_new(self_id: String, peers: List<String>, lease_ttl: Int) : LeaderCluster {
+  let total = peers.len() + 1
+  let q = (total / 2) + 1
+  let ttl = max(1, lease_ttl)
+  return LeaderCluster {
+    term: 0,
+    tick: 0,
+    lease_ttl: ttl,
+    lease_issued_at: 0,
+    leader_id: Option::None,
+    role: NodeRole::Follower,
+    self_id: self_id,
+    peers: peers,
+    quorum_size: q,
+    peer_acks: map_empty(),
+    pre_vote_ballot: ballot_new(0, self_id, q),
+    election_ballot: ballot_new(0, self_id, q),
+    step_downs: 0,
+  }
+}
+
+fn is_role_leader(r: NodeRole) : Bool {
+  return match r {
+    NodeRole::Leader => true,
+    _ => false,
+  }
+}
+
+fn is_role_precandidate(r: NodeRole) : Bool {
+  return match r {
+    NodeRole::PreCandidate => true,
+    _ => false,
+  }
+}
+
+fn is_role_candidate(r: NodeRole) : Bool {
+  return match r {
+    NodeRole::Candidate => true,
+    _ => false,
+  }
+}
+
+// ── Pre-Vote & Election Protocol ───────────────────────────────────────────
+
+/// Begin a pre-vote phase without incrementing `term`.
+/// If `quorum_size == 1` (single-node cluster), immediately promotes to `Leader`.
+pub fn leader_start_prevote(c: LeaderCluster) : LeaderCluster {
+  let pv = ballot_vote_yes(ballot_new(c.term + 1, c.self_id, c.quorum_size))
+  if ballot_is_accepted(pv) {
+    let el = ballot_vote_yes(ballot_new(c.term + 1, c.self_id, c.quorum_size))
+    return LeaderCluster {
+      term: c.term + 1,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.tick,
+      leader_id: Option::Some(c.self_id),
+      role: NodeRole::Leader,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: map_insert(c.peer_acks, c.self_id, c.tick),
+      pre_vote_ballot: pv,
+      election_ballot: el,
+      step_downs: c.step_downs,
+    }
+  } else {
+    return LeaderCluster {
+      term: c.term,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.lease_issued_at,
+      leader_id: Option::None,
+      role: NodeRole::PreCandidate,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: c.peer_acks,
+      pre_vote_ballot: pv,
+      election_ballot: c.election_ballot,
+      step_downs: c.step_downs,
+    }
+  }
+}
+
+/// Record a pre-vote response from `peer_id`. Promotes to `Candidate` and increments `term` on quorum.
+pub fn leader_record_prevote(c: LeaderCluster, peer_id: String, granted: Bool) : LeaderCluster {
+  if !is_role_precandidate(c.role) {
+    return c
+  }
+  let pv = if granted { ballot_vote_yes(c.pre_vote_ballot) } else { ballot_vote_no(c.pre_vote_ballot) }
+  if ballot_is_accepted(pv) {
+    let next_term = c.term + 1
+    let el = ballot_vote_yes(ballot_new(next_term, c.self_id, c.quorum_size))
+    return LeaderCluster {
+      term: next_term,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.lease_issued_at,
+      leader_id: Option::None,
+      role: NodeRole::Candidate,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: c.peer_acks,
+      pre_vote_ballot: pv,
+      election_ballot: el,
+      step_downs: c.step_downs,
+    }
+  }
+  if ballot_is_rejected(pv) {
+    return LeaderCluster {
+      term: c.term,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.lease_issued_at,
+      leader_id: c.leader_id,
+      role: NodeRole::Follower,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: c.peer_acks,
+      pre_vote_ballot: pv,
+      election_ballot: c.election_ballot,
+      step_downs: c.step_downs,
+    }
+  }
+  return LeaderCluster {
+    term: c.term,
+    tick: c.tick,
+    lease_ttl: c.lease_ttl,
+    lease_issued_at: c.lease_issued_at,
+    leader_id: c.leader_id,
+    role: c.role,
+    self_id: c.self_id,
+    peers: c.peers,
+    quorum_size: c.quorum_size,
+    peer_acks: c.peer_acks,
+    pre_vote_ballot: pv,
+    election_ballot: c.election_ballot,
+    step_downs: c.step_downs,
+  }
+}
+
+/// Record a formal election vote from `peer_id`. Elects `self_id` as `Leader` with a fresh lease on quorum.
+pub fn leader_record_vote(c: LeaderCluster, peer_id: String, granted: Bool) : LeaderCluster {
+  if !is_role_candidate(c.role) {
+    return c
+  }
+  let el = if granted { ballot_vote_yes(c.election_ballot) } else { ballot_vote_no(c.election_ballot) }
+  if ballot_is_accepted(el) {
+    let acks = map_insert(map_empty(), c.self_id, c.tick)
+    return LeaderCluster {
+      term: c.term,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.tick,
+      leader_id: Option::Some(c.self_id),
+      role: NodeRole::Leader,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: acks,
+      pre_vote_ballot: c.pre_vote_ballot,
+      election_ballot: el,
+      step_downs: c.step_downs,
+    }
+  }
+  if ballot_is_rejected(el) {
+    return LeaderCluster {
+      term: c.term,
+      tick: c.tick,
+      lease_ttl: c.lease_ttl,
+      lease_issued_at: c.lease_issued_at,
+      leader_id: Option::None,
+      role: NodeRole::Follower,
+      self_id: c.self_id,
+      peers: c.peers,
+      quorum_size: c.quorum_size,
+      peer_acks: c.peer_acks,
+      pre_vote_ballot: c.pre_vote_ballot,
+      election_ballot: el,
+      step_downs: c.step_downs,
+    }
+  }
+  return LeaderCluster {
+    term: c.term,
+    tick: c.tick,
+    lease_ttl: c.lease_ttl,
+    lease_issued_at: c.lease_issued_at,
+    leader_id: c.leader_id,
+    role: c.role,
+    self_id: c.self_id,
+    peers: c.peers,
+    quorum_size: c.quorum_size,
+    peer_acks: c.peer_acks,
+    pre_vote_ballot: c.pre_vote_ballot,
+    election_ballot: el,
+    step_downs: c.step_downs,
+  }
+}
+
+// ── Lease Renewal & Check-Quorum Step-Down ─────────────────────────────────
+
+/// Count how many cluster members (self + peers) have acked within `[tick - lease_ttl + 1, tick]`.
+pub fn leader_fresh_ack_count(c: LeaderCluster) : Int {
+  if !is_role_leader(c.role) {
+    return 0
+  }
+  let cutoff = c.tick - c.lease_ttl + 1
+  let count = 1
+  let n = c.peers.len()
+  for i in 0..n {
+    let p = c.peers[i]
+    let ack_t = map_get_or_int(c.peer_acks, p, -1)
+    if ack_t >= cutoff {
+      let count = count + 1
+    }
+  }
+  return count
+}
+
+/// Return `true` if `Leader` currently holds a quorum of fresh heartbeat acks.
+pub fn leader_check_quorum(c: LeaderCluster) : Bool {
+  return leader_fresh_ack_count(c) >= c.quorum_size
+}
+
+/// Record a heartbeat acknowledgement from `peer_id` at `ack_tick` and renew lease if quorum holds.
+pub fn leader_heartbeat_ack(c: LeaderCluster, peer_id: String, ack_tick: Int) : LeaderCluster {
+  if !is_role_leader(c.role) {
+    return c
+  }
+  let next_acks = map_insert(c.peer_acks, peer_id, ack_tick)
+  let updated = LeaderCluster {
+    term: c.term,
+    tick: c.tick,
+    lease_ttl: c.lease_ttl,
+    lease_issued_at: c.lease_issued_at,
+    leader_id: c.leader_id,
+    role: c.role,
+    self_id: c.self_id,
+    peers: c.peers,
+    quorum_size: c.quorum_size,
+    peer_acks: next_acks,
+    pre_vote_ballot: c.pre_vote_ballot,
+    election_ballot: c.election_ballot,
+    step_downs: c.step_downs,
+  }
+  if leader_check_quorum(updated) {
+    return LeaderCluster {
+      term: updated.term,
+      tick: updated.tick,
+      lease_ttl: updated.lease_ttl,
+      lease_issued_at: updated.tick,
+      leader_id: updated.leader_id,
+      role: updated.role,
+      self_id: updated.self_id,
+      peers: updated.peers,
+      quorum_size: updated.quorum_size,
+      peer_acks: updated.peer_acks,
+      pre_vote_ballot: updated.pre_vote_ballot,
+      election_ballot: updated.election_ballot,
+      step_downs: updated.step_downs,
+    }
+  } else {
+    return updated
+  }
+}
+
+/// Observe a higher remote term `remote_term`, forcing immediate step-down to `Follower`.
+pub fn leader_observe_higher_term(c: LeaderCluster, remote_term: Int) : LeaderCluster {
+  if remote_term <= c.term {
+    return c
+  }
+  let next_sd = if is_role_leader(c.role) { c.step_downs + 1 } else { c.step_downs }
+  return LeaderCluster {
+    term: remote_term,
+    tick: c.tick,
+    lease_ttl: c.lease_ttl,
+    lease_issued_at: 0,
+    leader_id: Option::None,
+    role: NodeRole::Follower,
+    self_id: c.self_id,
+    peers: c.peers,
+    quorum_size: c.quorum_size,
+    peer_acks: map_empty(),
+    pre_vote_ballot: ballot_new(remote_term, c.self_id, c.quorum_size),
+    election_ballot: ballot_new(remote_term, c.self_id, c.quorum_size),
+    step_downs: next_sd,
+  }
+}
+
+/// Advance logical clock by `delta >= 0` ticks and step down if `check_quorum` or lease fails.
+pub fn leader_tick_and_check(c: LeaderCluster, delta: Int) : LeaderCluster {
+  let d = max(0, delta)
+  let next_tick = c.tick + d
+  let moved = LeaderCluster {
+    term: c.term,
+    tick: next_tick,
+    lease_ttl: c.lease_ttl,
+    lease_issued_at: c.lease_issued_at,
+    leader_id: c.leader_id,
+    role: c.role,
+    self_id: c.self_id,
+    peers: c.peers,
+    quorum_size: c.quorum_size,
+    peer_acks: c.peer_acks,
+    pre_vote_ballot: c.pre_vote_ballot,
+    election_ballot: c.election_ballot,
+    step_downs: c.step_downs,
+  }
+  if !is_role_leader(moved.role) {
+    return moved
+  }
+  let lease_expired = next_tick >= (moved.lease_issued_at + moved.lease_ttl)
+  if lease_expired || !leader_check_quorum(moved) {
+    return LeaderCluster {
+      term: moved.term,
+      tick: moved.tick,
+      lease_ttl: moved.lease_ttl,
+      lease_issued_at: 0,
+      leader_id: Option::None,
+      role: NodeRole::Follower,
+      self_id: moved.self_id,
+      peers: moved.peers,
+      quorum_size: moved.quorum_size,
+      peer_acks: map_empty(),
+      pre_vote_ballot: moved.pre_vote_ballot,
+      election_ballot: moved.election_ballot,
+      step_downs: moved.step_downs + 1,
+    }
+  } else {
+    return moved
+  }
+}
+
+/// Return `true` iff `self_id` is `Leader` and its lease is still within `lease_ttl`.
+pub fn leader_is_lease_valid(c: LeaderCluster) : Bool {
+  if !is_role_leader(c.role) {
+    return false
+  }
+  return c.tick >= c.lease_issued_at && c.tick < (c.lease_issued_at + c.lease_ttl)
+}
+
+/// Verify structural invariants of `LeaderCluster`.
+pub fn leader_invariants_hold(c: LeaderCluster) : Bool {
+  if c.term < 0 || c.tick < 0 || c.quorum_size < 1 || c.step_downs < 0 {
+    return false
+  }
+  if is_role_leader(c.role) {
+    return c.leader_id.is_some()
+  } else {
+    return true
+  }
+}

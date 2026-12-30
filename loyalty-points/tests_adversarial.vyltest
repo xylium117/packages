@@ -1,0 +1,30 @@
+/// Adversarial and boundary pruning tests for `@veyll/loyalty-points`.
+
+use src::lib
+
+test adversarial_frozen_account_cannot_redeem {
+  let lots: List<PointsLot> = [
+    PointsLot { lot_id: "L1", issued_at_day: 1, expires_at_day: 365, original_pts: 5000, remaining_pts: 5000, partner_id: "P1", cents_per_100pts: 100 },
+  ]
+  let res = redeem_from_lots(lots, ConsumeOrder::FIFO, 500, 10, AccountStatus::FrozenFraud)
+  assert !res.succeeded
+  assert res.redeemed_pts == 0
+  assert res.updated_lots[0].remaining_pts == 5000
+}
+
+test adversarial_over_redemption_and_expired_lots {
+  let lots: List<PointsLot> = [
+    PointsLot { lot_id: "EXP", issued_at_day: 1, expires_at_day: 10, original_pts: 1000, remaining_pts: 1000, partner_id: "P1", cents_per_100pts: 100 },
+  ]
+  let res = redeem_from_lots(lots, ConsumeOrder::FIFO, 100, 15, AccountStatus::Active)
+  assert !res.succeeded
+  assert active_points_total(lots, 15) == 0
+}
+
+test adversarial_zero_and_negative_redemption {
+  let lots: List<PointsLot> = [
+    PointsLot { lot_id: "L1", issued_at_day: 1, expires_at_day: 100, original_pts: 1000, remaining_pts: 1000, partner_id: "P1", cents_per_100pts: 100 },
+  ]
+  assert !redeem_from_lots(lots, ConsumeOrder::FIFO, 0, 10, AccountStatus::Active).succeeded
+  assert !redeem_from_lots(lots, ConsumeOrder::FIFO, -50, 10, AccountStatus::Active).succeeded
+}

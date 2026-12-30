@@ -1,0 +1,421 @@
+/// `@veyll/circuit-breaker` — Production circuit breaker & bulkhead (Strand).
+///
+/// Implements:
+/// - `std::state_machine::Fsm` lifecycle (`Closed`, `Open`, `HalfOpen`)
+/// - Sliding `CountBased` and `TimeBased` call-outcome windows
+/// - Failure-rate (%) and slow-call-rate (%) trip thresholds
+/// - Half-open probe quota & automatic recovery or re-trip
+/// - Bulkhead concurrency cap (`max_concurrent`)
+/// - Structured `BreakerEvent` transition hooks
+/// - Reversible `~>` strand state transitions
+
+use std::collections
+use std::state_machine
+use std::time
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state BreakerState(t) : Int = 0
+state InFlight(t) : Int = 0
+state MaxConcurrent(t) : Int = 4
+state HalfOpenProbes(t) : Int = 0
+state ProbeQuota(t) : Int = 2
+state TripCount(t) : Int = 0
+
+constraint ValidBreakerState {
+  forall t: BreakerState(t) >= 0
+}
+
+constraint MaxBreakerState {
+  forall t: BreakerState(t) <= 2
+}
+
+constraint NonNegativeInFlight {
+  forall t: InFlight(t) >= 0
+}
+
+constraint BulkheadCap {
+  forall t: InFlight(t) <= MaxConcurrent(t)
+}
+
+constraint HalfOpenProbeCap {
+  forall t: HalfOpenProbes(t) <= ProbeQuota(t)
+}
+
+constraint NonNegativeTrips {
+  forall t: TripCount(t) >= 0
+}
+
+branch acquire_slot() {
+  commit ~> InFlight(t + 1) = InFlight(t) + 1
+  revert ~> InFlight(t + 1) = InFlight(t)
+}
+
+branch release_slot() {
+  commit ~> InFlight(t + 1) = InFlight(t) - 1
+  revert ~> InFlight(t + 1) = InFlight(t)
+}
+
+branch acquire_half_open_probe() {
+  commit ~> InFlight(t + 1) = InFlight(t) + 1
+  commit ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t) + 1
+  revert ~> InFlight(t + 1) = InFlight(t)
+  revert ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t)
+}
+
+branch trip_open() {
+  commit ~> BreakerState(t + 1) = 1
+  commit ~> HalfOpenProbes(t + 1) = 0
+  commit ~> TripCount(t + 1) = TripCount(t) + 1
+  revert ~> BreakerState(t + 1) = BreakerState(t)
+  revert ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t)
+  revert ~> TripCount(t + 1) = TripCount(t)
+}
+
+branch enter_half_open() {
+  commit ~> BreakerState(t + 1) = 2
+  commit ~> HalfOpenProbes(t + 1) = 0
+  revert ~> BreakerState(t + 1) = BreakerState(t)
+  revert ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t)
+}
+
+branch close_breaker() {
+  commit ~> BreakerState(t + 1) = 0
+  commit ~> HalfOpenProbes(t + 1) = 0
+  revert ~> BreakerState(t + 1) = BreakerState(t)
+  revert ~> HalfOpenProbes(t + 1) = HalfOpenProbes(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum WindowMode {
+  CountBased,
+  TimeBased,
+}
+
+pub struct CallSample {
+  tick: Int,
+  success: Bool,
+  duration_ticks: Int,
+}
+
+pub struct BreakerEvent {
+  tick: Int,
+  from_state: String,
+  to_state: String,
+  reason: String,
+}
+
+pub struct BreakerConfig {
+  window_mode: WindowMode,
+  window_size: Int,
+  min_calls: Int,
+  failure_rate_pct: Int,
+  slow_call_duration: Int,
+  slow_call_rate_pct: Int,
+  open_cooldown_ticks: Int,
+  half_open_quota: Int,
+  max_concurrent: Int,
+}
+
+pub struct CircuitBreaker {
+  config: BreakerConfig,
+  fsm: Fsm,
+  now_tick: Int,
+  opened_at: Int,
+  in_flight: Int,
+  half_open_probes: Int,
+  half_open_successes: Int,
+  samples: List<CallSample>,
+  events: List<BreakerEvent>,
+  rejected_count: Int,
+}
+
+// ── Constructors & Window Helpers ──────────────────────────────────────────
+
+/// Construct a new `CircuitBreaker` initialized in `"Closed"` state.
+pub fn cb_new(cfg: BreakerConfig) : CircuitBreaker {
+  let rules = [
+  rule_new("Closed", "trip", "Open"),
+  rule_new("Open", "cooldown", "HalfOpen"),
+  rule_new("HalfOpen", "pass", "Closed"),
+  rule_new("HalfOpen", "fail", "Open"),
+  ]
+  let safe_cfg = BreakerConfig {
+    window_mode: cfg.window_mode,
+    window_size: max(1, cfg.window_size),
+    min_calls: max(1, cfg.min_calls),
+    failure_rate_pct: clamp_int(cfg.failure_rate_pct, 1, 100),
+    slow_call_duration: max(1, cfg.slow_call_duration),
+    slow_call_rate_pct: clamp_int(cfg.slow_call_rate_pct, 1, 100),
+    open_cooldown_ticks: max(1, cfg.open_cooldown_ticks),
+    half_open_quota: max(1, cfg.half_open_quota),
+    max_concurrent: max(1, cfg.max_concurrent),
+  }
+  return CircuitBreaker {
+    config: safe_cfg,
+    fsm: fsm_new("Closed", rules),
+    now_tick: 0,
+    opened_at: 0,
+    in_flight: 0,
+    half_open_probes: 0,
+    half_open_successes: 0,
+    samples: [],
+    events: [],
+    rejected_count: 0,
+  }
+}
+
+fn prune_samples(samples: List<CallSample>, cfg: BreakerConfig, now_tick: Int) : List<CallSample> {
+  let is_count = match cfg.window_mode {
+    WindowMode::CountBased => true,
+    WindowMode::TimeBased => false,
+  }
+  if is_count {
+    let n = samples.len()
+    if n > cfg.window_size {
+      return list_slice(samples, n - cfg.window_size, n)
+    } else {
+      return samples
+    }
+  } else {
+    let win = time_window(now_tick, cfg.window_size)
+    let out : List<CallSample> = []
+    for i in 0..samples.len() {
+      if time_range_contains(win, samples[i].tick) {
+        let out = list_push(out, samples[i])
+      }
+    }
+    return out
+  }
+}
+
+fn step_fsm_or_keep(fsm: Fsm, event: String) : Fsm {
+  return match fsm_step(fsm, event) {
+    Result::Ok(next) => next,
+    Result::Err(_) => fsm,
+  }
+}
+
+// ── Core Circuit Breaker Operations ────────────────────────────────────────
+
+/// Advance logical clock by `delta >= 0` ticks and auto-transition `Open -> HalfOpen` after cooldown.
+pub fn cb_advance_tick(cb: CircuitBreaker, delta: Int) : CircuitBreaker {
+  let next_tick = cb.now_tick + max(0, delta)
+  let st = fsm_state(cb.fsm)
+  if st == "Open" && (next_tick - cb.opened_at) >= cb.config.open_cooldown_ticks {
+    let next_fsm = step_fsm_or_keep(cb.fsm, "cooldown")
+    let ev = BreakerEvent {
+      tick: next_tick,
+      from_state: "Open",
+      to_state: "HalfOpen",
+      reason: "cooldown_elapsed",
+    }
+    return CircuitBreaker {
+      config: cb.config,
+      fsm: next_fsm,
+      now_tick: next_tick,
+      opened_at: cb.opened_at,
+      in_flight: cb.in_flight,
+      half_open_probes: 0,
+      half_open_successes: 0,
+      samples: cb.samples,
+      events: list_push(cb.events, ev),
+      rejected_count: cb.rejected_count,
+    }
+  } else {
+    return CircuitBreaker {
+      config: cb.config,
+      fsm: cb.fsm,
+      now_tick: next_tick,
+      opened_at: cb.opened_at,
+      in_flight: cb.in_flight,
+      half_open_probes: cb.half_open_probes,
+      half_open_successes: cb.half_open_successes,
+      samples: cb.samples,
+      events: cb.events,
+      rejected_count: cb.rejected_count,
+    }
+  }
+}
+
+/// Attempt to admit a request through the bulkhead and circuit breaker state machine.
+pub fn cb_allow_request(cb: CircuitBreaker) : Result<CircuitBreaker, String> {
+  let cur = cb_advance_tick(cb, 0)
+  if cur.in_flight >= cur.config.max_concurrent {
+    return Result::Err("bulkhead capacity reached")
+  }
+  let st = fsm_state(cur.fsm)
+  if st == "Open" {
+    return Result::Err("circuit open")
+  }
+  if st == "HalfOpen" {
+    if cur.half_open_probes >= cur.config.half_open_quota {
+      return Result::Err("half-open probe quota exhausted")
+    }
+    return Result::Ok(CircuitBreaker {
+      config: cur.config,
+      fsm: cur.fsm,
+      now_tick: cur.now_tick,
+      opened_at: cur.opened_at,
+      in_flight: cur.in_flight + 1,
+      half_open_probes: cur.half_open_probes + 1,
+      half_open_successes: cur.half_open_successes,
+      samples: cur.samples,
+      events: cur.events,
+      rejected_count: cur.rejected_count,
+    })
+  }
+  return Result::Ok(CircuitBreaker {
+    config: cur.config,
+    fsm: cur.fsm,
+    now_tick: cur.now_tick,
+    opened_at: cur.opened_at,
+    in_flight: cur.in_flight + 1,
+    half_open_probes: cur.half_open_probes,
+    half_open_successes: cur.half_open_successes,
+    samples: cur.samples,
+    events: cur.events,
+    rejected_count: cur.rejected_count,
+  })
+}
+
+/// Record a completed call's outcome (`success`, `duration_ticks`), updating window & FSM state.
+pub fn cb_record_call(cb: CircuitBreaker, success: Bool, duration_ticks: Int) : CircuitBreaker {
+  let next_in_flight = max(0, cb.in_flight - 1)
+  let dur = max(0, duration_ticks)
+  let is_slow = dur >= cb.config.slow_call_duration
+  let sample = CallSample { tick: cb.now_tick, success: success, duration_ticks: dur }
+  let next_samples = prune_samples(list_push(cb.samples, sample), cb.config, cb.now_tick)
+  let st = fsm_state(cb.fsm)
+
+  if st == "HalfOpen" {
+    if !success || is_slow {
+      let next_fsm = step_fsm_or_keep(cb.fsm, "fail")
+      let ev = BreakerEvent {
+        tick: cb.now_tick,
+        from_state: "HalfOpen",
+        to_state: "Open",
+        reason: if !success { "half_open_failure" } else { "half_open_slow_call" },
+      }
+      return CircuitBreaker {
+        config: cb.config,
+        fsm: next_fsm,
+        now_tick: cb.now_tick,
+        opened_at: cb.now_tick,
+        in_flight: next_in_flight,
+        half_open_probes: 0,
+        half_open_successes: 0,
+        samples: next_samples,
+        events: list_push(cb.events, ev),
+        rejected_count: cb.rejected_count,
+      }
+    }
+    let next_succ = cb.half_open_successes + 1
+    if next_succ >= cb.config.half_open_quota {
+      let next_fsm = step_fsm_or_keep(cb.fsm, "pass")
+      let ev = BreakerEvent {
+        tick: cb.now_tick,
+        from_state: "HalfOpen",
+        to_state: "Closed",
+        reason: "half_open_recovered",
+      }
+      return CircuitBreaker {
+        config: cb.config,
+        fsm: next_fsm,
+        now_tick: cb.now_tick,
+        opened_at: cb.opened_at,
+        in_flight: next_in_flight,
+        half_open_probes: 0,
+        half_open_successes: 0,
+        samples: [],
+        events: list_push(cb.events, ev),
+        rejected_count: cb.rejected_count,
+      }
+    } else {
+      return CircuitBreaker {
+        config: cb.config,
+        fsm: cb.fsm,
+        now_tick: cb.now_tick,
+        opened_at: cb.opened_at,
+        in_flight: next_in_flight,
+        half_open_probes: cb.half_open_probes,
+        half_open_successes: next_succ,
+        samples: next_samples,
+        events: cb.events,
+        rejected_count: cb.rejected_count,
+      }
+    }
+  }
+
+  if st == "Closed" {
+    let total = next_samples.len()
+    if total >= cb.config.min_calls {
+      let failures = 0
+      let slows = 0
+      for i in 0..total {
+        if !next_samples[i].success {
+          let failures = failures + 1
+        }
+        if next_samples[i].duration_ticks >= cb.config.slow_call_duration {
+          let slows = slows + 1
+        }
+      }
+      let fail_pct = (failures * 100) / total
+      let slow_pct = (slows * 100) / total
+      if fail_pct >= cb.config.failure_rate_pct || slow_pct >= cb.config.slow_call_rate_pct {
+        let next_fsm = step_fsm_or_keep(cb.fsm, "trip")
+        let reason = if fail_pct >= cb.config.failure_rate_pct {
+          "failure_rate_threshold"
+        } else {
+          "slow_call_rate_threshold"
+        }
+        let ev = BreakerEvent {
+          tick: cb.now_tick,
+          from_state: "Closed",
+          to_state: "Open",
+          reason: reason,
+        }
+        return CircuitBreaker {
+          config: cb.config,
+          fsm: next_fsm,
+          now_tick: cb.now_tick,
+          opened_at: cb.now_tick,
+          in_flight: next_in_flight,
+          half_open_probes: 0,
+          half_open_successes: 0,
+          samples: next_samples,
+          events: list_push(cb.events, ev),
+          rejected_count: cb.rejected_count,
+        }
+      }
+    }
+  }
+
+  return CircuitBreaker {
+    config: cb.config,
+    fsm: cb.fsm,
+    now_tick: cb.now_tick,
+    opened_at: cb.opened_at,
+    in_flight: next_in_flight,
+    half_open_probes: cb.half_open_probes,
+    half_open_successes: cb.half_open_successes,
+    samples: next_samples,
+    events: cb.events,
+    rejected_count: cb.rejected_count,
+  }
+}
+
+/// Return current circuit breaker state name (`"Closed"`, `"Open"`, or `"HalfOpen"`).
+pub fn cb_state_name(cb: CircuitBreaker) : String {
+  return fsm_state(cb.fsm)
+}
+
+/// Verify structural invariants of `CircuitBreaker`.
+pub fn cb_invariants_hold(cb: CircuitBreaker) : Bool {
+  return cb.now_tick >= 0
+  && cb.in_flight >= 0
+  && cb.in_flight <= cb.config.max_concurrent
+  && cb.half_open_probes >= 0
+  && cb.half_open_probes <= cb.config.half_open_quota
+}

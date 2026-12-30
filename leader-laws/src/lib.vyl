@@ -1,0 +1,143 @@
+/// `@veyll/leader-laws` — Formal Leader Election, Fencing Tokens & Lease Exclusivity Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::sync` and `std::time`.
+/// Covers:
+/// - At-most-one leader per term (Ballot quorum uniqueness)
+/// - Monotonically increasing fencing tokens across leadership transitions
+/// - Lease exclusivity under bounded clock drift (`t + drift < issued_at + ttl`)
+/// - Step-down safety on higher term observation or lease margin exhaustion
+
+use std::sync
+use std::time
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum LeaderRole {
+  Follower,
+  Candidate,
+  Leader,
+  SteppedDown,
+}
+
+pub struct LeaderLease {
+  node_id: String,
+  term: Int,
+  fence_token: Int,
+  lease: Lease,
+  clock_drift_bound: Int,
+}
+
+pub struct LeaderTransition {
+  prev_term: Int,
+  new_term: Int,
+  prev_fence: Int,
+  new_fence: Int,
+  election_ballot: Ballot,
+}
+
+pub struct StepDownCheck {
+  role: LeaderRole,
+  local_term: Int,
+  highest_seen_term: Int,
+  now_tick: Int,
+  lease: Lease,
+  clock_drift_bound: Int,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state LeadersInTerm(t) : Int = 1
+state CurrentFenceToken(t) : Int = 1
+state PrevFenceToken(t) : Int = 1
+state OverlappingLeases(t) : Int = 0
+state LeaseDriftMargin(t) : Int = 5
+state LeaderTerm(t) : Int = 1
+state HighestSeenTerm(t) : Int = 1
+state LeaderActive(t) : Int = 1
+state LeaseRemaining(t) : Int = 10
+state ClockDriftBound(t) : Int = 2
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// At most one leader may hold authority in any given election term.
+constraint AtMostOneLeaderPerTerm {
+  forall t: LeadersInTerm(t) <= 1 && LeadersInTerm(t) >= 0
+}
+
+/// Fencing tokens issued to successive leaders must be monotonically non-decreasing.
+constraint FencingTokenMonotonic {
+  forall t: CurrentFenceToken(t) >= PrevFenceToken(t)
+}
+
+/// Drift-adjusted leases must never overlap and must maintain a non-negative safety margin.
+constraint LeaseExclusivityUnderDrift {
+  forall t: OverlappingLeases(t) == 0 && LeaseDriftMargin(t) >= 0
+}
+
+/// An active leader's term must be at least as high as any term it has observed.
+constraint StepDownOnHigherTerm {
+  forall t: LeaderTerm(t) >= HighestSeenTerm(t)
+}
+
+/// An active leader must hold a lease whose remaining lifetime exceeds the clock-drift bound.
+constraint ActiveLeaderHasValidLease {
+  forall t: LeaderActive(t) == 0 || LeaseRemaining(t) > ClockDriftBound(t)
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Check whether `ll.lease` is safely exclusive at `now_tick` under `clock_drift_bound`:
+/// `now_tick >= issued_at` and `now_tick + clock_drift_bound < issued_at + ttl`.
+pub fn lease_exclusive_at(ll: LeaderLease, now_tick: Int) : Bool {
+  if ll.clock_drift_bound < 0 {
+    return false
+  }
+  let active = lease_is_active(ll.lease, now_tick)
+  let drift_safe = (now_tick + ll.clock_drift_bound) < (ll.lease.issued_at + ll.lease.ttl)
+  return active && drift_safe
+}
+
+/// Check that two `LeaderLease`s are mutually exclusive even under worst-case clock drift.
+pub fn leases_disjoint_under_drift(a: LeaderLease, b: LeaderLease) : Bool {
+  let max_drift = max(a.clock_drift_bound, b.clock_drift_bound)
+  let ra = time_range_new(a.lease.issued_at, a.lease.issued_at + a.lease.ttl + max_drift)
+  let rb = time_range_new(b.lease.issued_at, b.lease.issued_at + b.lease.ttl + max_drift)
+  return !time_range_overlaps(ra, rb)
+}
+
+/// Validate a leadership transition: term advances, fencing token strictly increases, and ballot accepted.
+pub fn leader_transition_valid(tr: LeaderTransition) : Bool {
+  let term_ok = tr.new_term > tr.prev_term
+  let fence_ok = tr.new_fence > tr.prev_fence
+  let ballot_ok = ballot_is_accepted(tr.election_ballot) && !ballot_is_rejected(tr.election_ballot)
+  return term_ok && fence_ok && ballot_ok
+}
+
+/// Check step-down safety: if `role` is `Leader`, it must not have seen a higher term
+/// and its lease must still be valid under `clock_drift_bound` at `now_tick`.
+pub fn step_down_safety_valid(chk: StepDownCheck) : Bool {
+  return match chk.role {
+    LeaderRole::Leader => {
+      let term_ok = chk.local_term >= chk.highest_seen_term
+      let lease_ok = lease_is_active(chk.lease, chk.now_tick)
+      && (chk.now_tick + chk.clock_drift_bound) < (chk.lease.issued_at + chk.lease.ttl)
+      term_ok && lease_ok
+    },
+    _ => true,
+  }
+}
+
+/// Validate a monotonically increasing sequence of fencing tokens.
+pub fn fencing_tokens_strictly_increasing(tokens: List<Int>) : Bool {
+  let n = tokens.len()
+  if n <= 1 {
+    return true
+  }
+  let ok = true
+  for i in 1..n {
+    if tokens[i] <= tokens[i - 1] {
+      let ok = false
+    }
+  }
+  return ok
+}

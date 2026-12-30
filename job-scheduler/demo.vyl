@@ -1,0 +1,42 @@
+/// Demonstration of `@veyll/job-scheduler` DAG scheduling, leases, backfills, retries & DLQ.
+
+use std::collections
+use src::lib
+
+test demo_job_scheduler {
+  let sched = new_scheduler(4, 5000)
+  let j_ingest = make_job("ingest", "0 * * * *", 10, [], 2000)
+  let j_transform = make_job("transform", "5 * * * *", 20, ["ingest"], 3000)
+  let j_publish = make_job("publish", "10 * * * *", 30, ["transform"], 4000)
+
+  let sched = register_job(sched, j_ingest)
+  let sched = register_job(sched, j_transform)
+  let sched = register_job(sched, j_publish)
+
+  let first = pick_highest_priority_ready(sched, 1000)
+  assert first.is_some()
+  let jid = match first {
+    Option::Some(v) => v,
+    Option::None => "",
+  }
+  assert jid == "ingest"
+
+  let lease_opt = grant_worker_lease(sched, "worker-1", jid, 1000)
+  assert lease_opt.is_some()
+  let lease = match lease_opt {
+    Option::Some(v) => v,
+    Option::None => WorkerLease { worker_id: "", job_id: "", acquired_ms: 0, expires_ms: 0, fencing_token: 0 },
+  }
+  let sched = commit_lease_and_start(sched, lease, 1000)
+  let sched = complete_job_execution(sched, "worker-1", jid)
+
+  let next_ready = pick_highest_priority_ready(sched, 1000)
+  let next_id = match next_ready {
+    Option::Some(v) => v,
+    Option::None => "",
+  }
+  assert next_id == "transform"
+
+  let sched = schedule_backfill(sched, "ingest", 100, 400, 100)
+  assert len(sched.backfills) == 4
+}

@@ -1,0 +1,89 @@
+/// Adversarial tests for `@veyll/api-gateway`.
+
+use src::lib
+
+test invalid_token_wrong_role_bad_schema_and_open_breaker_rejections {
+  let gw = new_gateway()
+  let gw = register_token(gw, AuthToken {
+    token_id: "viewer-tok",
+    tenant_id: "t1",
+    role: "viewer",
+    expires_ms: 50000,
+  })
+  let gw = register_schema(gw, SchemaRule {
+    route: "/admin/delete",
+    required_role: "admin",
+    required_fields: ["id"],
+    max_body_bytes: 128,
+    coalesceable: false,
+  })
+  let gw = register_token(gw, AuthToken {
+    token_id: "admin-tok",
+    tenant_id: "t1",
+    role: "admin",
+    expires_ms: 50000,
+  })
+  let gw = register_upstream(gw, UpstreamCircuit {
+    service_name: "/admin/delete",
+    is_open: true,
+    failures: 5,
+    threshold: 3,
+  })
+
+  // Bad token -> 401
+  let r_bad_tok = GatewayRequest {
+    request_id: "r1",
+    token_id: "unknown",
+    route: "/admin/delete",
+    coalesce_key: "",
+    fields: map_new(),
+    body_bytes: 10,
+    timestamp_ms: 100,
+  }
+  let d1 = handle_gateway_request(gw, r_bad_tok)
+  record_auth_reject()
+  assert d1.status_code == 401
+
+  // Wrong role -> 403
+  let r_role = GatewayRequest {
+    request_id: "r2",
+    token_id: "viewer-tok",
+    route: "/admin/delete",
+    coalesce_key: "",
+    fields: map_new(),
+    body_bytes: 10,
+    timestamp_ms: 100,
+  }
+  let d2 = handle_gateway_request(gw, r_role)
+  assert d2.status_code == 403
+
+  // Missing required field -> 400
+  let r_schema = GatewayRequest {
+    request_id: "r3",
+    token_id: "admin-tok",
+    route: "/admin/delete",
+    coalesce_key: "",
+    fields: map_new(),
+    body_bytes: 10,
+    timestamp_ms: 100,
+  }
+  let d3 = handle_gateway_request(gw, r_schema)
+  record_schema_failure()
+  assert d3.status_code == 400
+
+  // Valid schema but open breaker -> 503
+  let f = map_set(map_new(), "id", "42")
+  let r_ok = GatewayRequest {
+    request_id: "r4",
+    token_id: "admin-tok",
+    route: "/admin/delete",
+    coalesce_key: "",
+    fields: f,
+    body_bytes: 10,
+    timestamp_ms: 100,
+  }
+  let d4 = handle_gateway_request(gw, r_ok)
+  trip_upstream_breaker()
+  close_upstream_breaker()
+  assert d4.status_code == 503
+}

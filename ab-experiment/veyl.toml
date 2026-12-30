@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/ab-experiment"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Deterministic A/B experimentation platform: hash bucketing, CUPED variance reduction, sequential SPRT, Bonferroni & Benjamini-Hochberg FDR, SRM detection, and power calculators."
+license = "MIT OR Apache-2.0"
+keywords = ["ab-testing", "experimentation", "cuped", "sprt", "fdr", "srm", "power-analysis"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/ml-fairness" = { version = "1.0.0", path = "../ml-fairness" }
+
+[constraints]
+NonNegativeAssignments = "forall t: TotalAssignments(t) >= 0"
+SrmHealthy = "forall t: SrmMismatchDetected(t) == 0"
+FdrLevelValid = "forall t: FdrAlphaBps(t) >= 1 && FdrAlphaBps(t) <= 5000"
+MinGroupSampleSizeMet = "forall t: MinArmCount(t) >= RequiredArmCount(t)"

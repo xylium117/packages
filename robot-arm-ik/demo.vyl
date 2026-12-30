@@ -1,0 +1,46 @@
+/// End-to-end demonstration of `@veyll/robot-arm-ik`.
+
+use src::lib
+
+fn make_6dof_arm() : List<DhLink> {
+  let pi = 3.141592653589793
+  return [
+  DhLink { a: 0.0, alpha: pi * 0.5, d: 0.35, theta_offset: 0.0, q_min: -3.14, q_max: 3.14, max_torque_nm: 150.0 },
+  DhLink { a: 0.45, alpha: 0.0, d: 0.0, theta_offset: 0.0, q_min: -2.5, q_max: 2.5, max_torque_nm: 150.0 },
+  DhLink { a: 0.40, alpha: 0.0, d: 0.0, theta_offset: 0.0, q_min: -2.5, q_max: 2.5, max_torque_nm: 120.0 },
+  DhLink { a: 0.0, alpha: pi * 0.5, d: 0.12, theta_offset: 0.0, q_min: -3.14, q_max: 3.14, max_torque_nm: 60.0 },
+  DhLink { a: 0.0, alpha: -pi * 0.5, d: 0.12, theta_offset: 0.0, q_min: -2.2, q_max: 2.2, max_torque_nm: 60.0 },
+  DhLink { a: 0.0, alpha: 0.0, d: 0.08, theta_offset: 0.0, q_min: -3.14, q_max: 3.14, max_torque_nm: 40.0 },
+  ]
+}
+
+fn run_robot_arm_demo() : Bool {
+  let arm = make_6dof_arm()
+  let q0 = [0.2, 0.4, -0.5, 0.1, 0.6, -0.2]
+  let target = Vec3 { x: 0.55, y: 0.25, z: 0.45 }
+
+  let ik = solve_ik_dls(arm, q0, target, 0.05, 80, 0.002)
+  let ik_ok = match ik {
+    Option::Some(r) => r.converged && r.pos_error <= 0.002,
+    Option::None => false,
+  }
+
+  let obs = [SphereObstacle { center: Vec3 { x: 0.0, y: 0.0, z: 1.5 }, radius: 0.2 }]
+  let rrt = plan_rrt_star(arm, q0, [0.5, 0.2, -0.3, 0.0, 0.4, 0.1], obs, 0.5, 60)
+  let rrt_ok = match rrt {
+    Option::Some(p) => p.goal_reached && p.waypoints.len() >= 2,
+    Option::None => false,
+  }
+
+  let tau = check_static_torques(arm, q0, [0.0, 0.0, -25.0, 0.0, 0.0, 0.0])
+  let tau_ok = match tau {
+    Option::Some(t) => t.within_limits && t.peak_torque_nm > 0.0,
+    Option::None => false,
+  }
+
+  return ik_ok && rrt_ok && tau_ok
+}
+
+test demo_6dof_ik_rrt_and_torque {
+  assert run_robot_arm_demo()
+}

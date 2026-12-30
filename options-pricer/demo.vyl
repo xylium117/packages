@@ -1,0 +1,33 @@
+/// Runnable example for `@veyll/options-pricer` — BSM, Binomial, Trinomial, PDE & Heston MC.
+
+use src::lib
+
+fn main() : Int {
+  let call_opt = OptionContract {
+    spot: 100.0,
+    strike: 100.0,
+    rate: 0.05,
+    div_yield: 0.0,
+    vol: 0.20,
+    maturity: 1.0,
+    kind: OptionKind::Call,
+    style: ExerciseStyle::European,
+  }
+  let g = match bsm_price_and_greeks(call_opt) {
+    Option::Some(x) => x,
+    Option::None => Greeks { price: 0.0, delta: 0.0, gamma: 0.0, vega: 0.0, theta: 0.0, rho: 0.0 },
+  }
+  let bin = match binomial_crr_price(call_opt, 50) {
+    Option::Some(x) => x,
+    Option::None => 0.0,
+  }
+  let hp = HestonParams { v0: 0.04, kappa: 2.0, theta_v: 0.04, sigma_v: 0.25, rho: -0.5 }
+  let hest = match heston_mc_price(call_opt, hp, 50, 20, 42) {
+    Option::Some(x) => x,
+    Option::None => 0.0,
+  }
+  assert g.price > 9.0
+  assert bin > 9.0
+  assert hest > 0.0
+  return 0
+}

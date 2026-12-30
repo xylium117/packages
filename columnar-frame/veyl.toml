@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/columnar-frame"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic columnar batch format (dictionary, RLE, delta-of-delta, bitpacking encodings) with zone-map predicate pushdown."
+license = "MIT OR Apache-2.0"
+keywords = ["columnar", "dictionary", "rle", "delta-of-delta", "bitpacking", "pushdown", "analytics"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: BatchTick(t) >= 0"
+NonNegativeRows = "forall t: RowCount(t) >= 0"
+NonNegativeCols = "forall t: ColumnCount(t) >= 0"
+ValidFrame = "forall t: FrameValid(t) == 1"

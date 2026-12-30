@@ -1,0 +1,18 @@
+[package]
+name = "@veyll/leader-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "At-most-one leader per term, monotonically increasing fencing tokens, lease exclusivity under clock-drift bounds, and step-down safety."
+license = "MIT OR Apache-2.0"
+keywords = ["leader-election", "fencing-tokens", "leases", "clock-drift", "distributed-systems"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+AtMostOneLeaderPerTerm = "forall t: LeadersInTerm(t) <= 1 && LeadersInTerm(t) >= 0"
+FencingTokenMonotonic = "forall t: CurrentFenceToken(t) >= PrevFenceToken(t)"
+LeaseExclusivityUnderDrift = "forall t: OverlappingLeases(t) == 0 && LeaseDriftMargin(t) >= 0"
+StepDownOnHigherTerm = "forall t: LeaderTerm(t) >= HighestSeenTerm(t)"
+ActiveLeaderHasValidLease = "forall t: LeaderActive(t) == 0 || LeaseRemaining(t) > ClockDriftBound(t)"

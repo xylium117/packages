@@ -1,0 +1,56 @@
+/// Integration tests (● VERIFIED) for `@veyll/card-issuer`.
+
+use src::lib
+
+test integration_auth_capture_settlement_and_chargeback {
+  let e0 = issuer_new(3600)
+  let e1 = match issue_card(e0, 1, 200000, 100000, [7995, 5999]) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  // Authorize 30000, partial capture 25000
+  let e2 = match authorize_tx(e1, 10, 1, 88, 5812, 30000, 1000) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  assert card_available_balance(e2.cards[0]) == 170000
+  let e3 = match capture_tx(e2, 10, 25000) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  assert e3.cards[0].active_holds == 0
+  assert e3.cards[0].account_balance == 175000
+
+  let e4 = run_settlement_batch(e3, 500, 200)
+  assert len(e4.settlements) == 1
+  assert e4.settlements[0].net_amount == 24500
+
+  let e5 = match process_chargeback(e4, 10) {
+    Option::Some(e) => e,
+    Option::None => e4
+  }
+  assert e5.cards[0].account_balance == 200000
+}
+
+test integration_reversal_and_velocity_window_reset {
+  let e0 = issuer_new(3600)
+  let e1 = match issue_card(e0, 1, 100000, 40000, []) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  let e2 = match authorize_tx(e1, 1, 1, 10, 5411, 35000, 100) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  let e3 = match reverse_tx(e2, 1) {
+    Option::Some(e) => e,
+    Option::None => e2
+  }
+  assert e3.cards[0].active_holds == 0
+  // After window expires (ts = 4000 >= 100 + 3600), velocity resets
+  let e4 = match authorize_tx(e3, 2, 1, 10, 5411, 35000, 4000) {
+    Option::Some(e) => e,
+    Option::None => e3
+  }
+  assert e4.cards[0].active_holds == 35000
+}

@@ -1,0 +1,732 @@
+/// `@veyll/crdt-sets` — State-based & Delta-state Counter and Set CRDTs (Strand).
+///
+/// Implements:
+/// - `GCounter` & `PNCounter` (state-based + delta-state)
+/// - `GSet` & `TwoPSet` (2-Phase Set)
+/// - `LWWElementSet` (Last-Writer-Wins Element Set with configurable add/remove bias)
+/// - `CausalContext` with contiguous version-vector compression + dot cloud
+/// - `ORSet` (Observed-Remove Set with explicit dot tombstones)
+/// - `AWORSet` (Add-Wins Observed-Remove Set with causal-context dot-kernel & delta-state)
+
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state MergeClock(t) : Int = 0
+state ActiveDots(t) : Int = 0
+state TombstoneDots(t) : Int = 0
+state CausalVersion(t) : Int = 1
+
+constraint NonNegativeMergeClock {
+  forall t: MergeClock(t) >= 0
+}
+
+constraint NonNegativeActiveDots {
+  forall t: ActiveDots(t) >= 0
+}
+
+constraint NonNegativeTombstoneDots {
+  forall t: TombstoneDots(t) >= 0
+}
+
+constraint PositiveCausalVersion {
+  forall t: CausalVersion(t) >= 1
+}
+
+branch bump_clock(delta: Int) {
+  commit ~> MergeClock(t + 1) = MergeClock(t) + delta
+  revert ~> MergeClock(t + 1) = MergeClock(t)
+}
+
+branch record_dot(add_dots: Int, rem_dots: Int) {
+  commit ~> ActiveDots(t + 1) = ActiveDots(t) + add_dots
+  commit ~> TombstoneDots(t + 1) = TombstoneDots(t) + rem_dots
+  commit ~> CausalVersion(t + 1) = CausalVersion(t) + 1
+  revert ~> ActiveDots(t + 1) = ActiveDots(t)
+  revert ~> TombstoneDots(t + 1) = TombstoneDots(t)
+  revert ~> CausalVersion(t + 1) = CausalVersion(t)
+}
+
+// ── GCounter (Grow-Only Counter) ───────────────────────────────────────────
+
+pub struct GCounter {
+  counts: Map<String, Int>,
+}
+
+pub fn gcounter_new() : GCounter {
+  return GCounter { counts: map_empty() }
+}
+
+pub fn gcounter_inc(c: GCounter, replica: String, delta: Int) : GCounter {
+  if delta <= 0 {
+    return c
+  }
+  let cur = map_get_or_int(c.counts, replica, 0)
+  return GCounter { counts: map_insert(c.counts, replica, cur + delta) }
+}
+
+pub fn gcounter_value(c: GCounter) : Int {
+  let keys = map_keys(c.counts)
+  let total = 0
+  let n = keys.len()
+  for i in 0..n {
+    let total = total + map_get_or_int(c.counts, keys[i], 0)
+  }
+  return total
+}
+
+pub fn gcounter_merge(a: GCounter, b: GCounter) : GCounter {
+  let out : Map<String, Int> = a.counts
+  let bkeys = map_keys(b.counts)
+  let n = bkeys.len()
+  for i in 0..n {
+    let k = bkeys[i]
+    let va = map_get_or_int(out, k, 0)
+    let vb = map_get_or_int(b.counts, k, 0)
+    if vb > va {
+      let out = map_insert(out, k, vb)
+    }
+  }
+  return GCounter { counts: out }
+}
+
+pub fn gcounter_delta(base: GCounter, next: GCounter) : GCounter {
+  let out : Map<String, Int> = map_empty()
+  let keys = map_keys(next.counts)
+  let n = keys.len()
+  for i in 0..n {
+    let k = keys[i]
+    let vb = map_get_or_int(base.counts, k, 0)
+    let vn = map_get_or_int(next.counts, k, 0)
+    if vn > vb {
+      let out = map_insert(out, k, vn)
+    }
+  }
+  return GCounter { counts: out }
+}
+
+pub fn gcounter_apply_delta(c: GCounter, delta: GCounter) : GCounter {
+  return gcounter_merge(c, delta)
+}
+
+// ── PNCounter (Positive-Negative Counter) ──────────────────────────────────
+
+pub struct PNCounter {
+  pos: GCounter,
+  neg: GCounter,
+}
+
+pub fn pncounter_new() : PNCounter {
+  return PNCounter { pos: gcounter_new(), neg: gcounter_new() }
+}
+
+pub fn pncounter_inc(c: PNCounter, replica: String, delta: Int) : PNCounter {
+  return PNCounter { pos: gcounter_inc(c.pos, replica, delta), neg: c.neg }
+}
+
+pub fn pncounter_dec(c: PNCounter, replica: String, delta: Int) : PNCounter {
+  return PNCounter { pos: c.pos, neg: gcounter_inc(c.neg, replica, delta) }
+}
+
+pub fn pncounter_value(c: PNCounter) : Int {
+  return gcounter_value(c.pos) - gcounter_value(c.neg)
+}
+
+pub fn pncounter_merge(a: PNCounter, b: PNCounter) : PNCounter {
+  return PNCounter {
+    pos: gcounter_merge(a.pos, b.pos),
+    neg: gcounter_merge(a.neg, b.neg),
+  }
+}
+
+pub fn pncounter_delta(base: PNCounter, next: PNCounter) : PNCounter {
+  return PNCounter {
+    pos: gcounter_delta(base.pos, next.pos),
+    neg: gcounter_delta(base.neg, next.neg),
+  }
+}
+
+// ── GSet (Grow-Only Set) ───────────────────────────────────────────────────
+
+pub struct GSet {
+  items: List<String>,
+}
+
+fn str_list_dedup_sorted(xs: List<String>) : List<String> {
+  let sorted = list_sort_str(xs)
+  let out : List<String> = []
+  let n = sorted.len()
+  for i in 0..n {
+    if i == 0 {
+      let out = list_push(out, sorted[i])
+    } else {
+      if sorted[i] != sorted[i - 1] {
+        let out = list_push(out, sorted[i])
+      }
+    }
+  }
+  return out
+}
+
+pub fn gset_new() : GSet {
+  return GSet { items: [] }
+}
+
+pub fn gset_add(s: GSet, elem: String) : GSet {
+  if list_contains(s.items, elem) {
+    return s
+  }
+  return GSet { items: list_sort_str(list_push(s.items, elem)) }
+}
+
+pub fn gset_contains(s: GSet, elem: String) : Bool {
+  return list_contains(s.items, elem)
+}
+
+pub fn gset_elements(s: GSet) : List<String> {
+  return s.items
+}
+
+pub fn gset_merge(a: GSet, b: GSet) : GSet {
+  return GSet { items: str_list_dedup_sorted(list_concat(a.items, b.items)) }
+}
+
+pub fn gset_delta(base: GSet, next: GSet) : GSet {
+  let out : List<String> = []
+  let n = next.items.len()
+  for i in 0..n {
+    let e = next.items[i]
+    if !gset_contains(base, e) {
+      let out = list_push(out, e)
+    }
+  }
+  return GSet { items: out }
+}
+
+// ── TwoPSet (2-Phase Set) ──────────────────────────────────────────────────
+
+pub struct TwoPSet {
+  added: GSet,
+  removed: GSet,
+}
+
+pub fn twopset_new() : TwoPSet {
+  return TwoPSet { added: gset_new(), removed: gset_new() }
+}
+
+pub fn twopset_add(s: TwoPSet, elem: String) : TwoPSet {
+  return TwoPSet { added: gset_add(s.added, elem), removed: s.removed }
+}
+
+pub fn twopset_remove(s: TwoPSet, elem: String) : TwoPSet {
+  if !gset_contains(s.added, elem) {
+    return s
+  }
+  return TwoPSet { added: s.added, removed: gset_add(s.removed, elem) }
+}
+
+pub fn twopset_contains(s: TwoPSet, elem: String) : Bool {
+  if !gset_contains(s.added, elem) {
+    return false
+  }
+  return !gset_contains(s.removed, elem)
+}
+
+pub fn twopset_elements(s: TwoPSet) : List<String> {
+  let out : List<String> = []
+  let n = s.added.items.len()
+  for i in 0..n {
+    let e = s.added.items[i]
+    if !gset_contains(s.removed, e) {
+      let out = list_push(out, e)
+    }
+  }
+  return out
+}
+
+pub fn twopset_merge(a: TwoPSet, b: TwoPSet) : TwoPSet {
+  return TwoPSet {
+    added: gset_merge(a.added, b.added),
+    removed: gset_merge(a.removed, b.removed),
+  }
+}
+
+// ── LWWElementSet (Last-Writer-Wins Element Set) ───────────────────────────
+
+pub struct LWWElementSet {
+  add_ts: Map<String, Int>,
+  rem_ts: Map<String, Int>,
+  bias_add: Bool,
+}
+
+pub fn lwwset_new(bias_add: Bool) : LWWElementSet {
+  return LWWElementSet {
+    add_ts: map_empty(),
+    rem_ts: map_empty(),
+    bias_add: bias_add,
+  }
+}
+
+pub fn lwwset_add(s: LWWElementSet, elem: String, ts: Int) : LWWElementSet {
+  let cur = map_get_or_int(s.add_ts, elem, -1)
+  if ts > cur {
+    return LWWElementSet {
+      add_ts: map_insert(s.add_ts, elem, ts),
+      rem_ts: s.rem_ts,
+      bias_add: s.bias_add,
+    }
+  }
+  return s
+}
+
+pub fn lwwset_remove(s: LWWElementSet, elem: String, ts: Int) : LWWElementSet {
+  let cur = map_get_or_int(s.rem_ts, elem, -1)
+  if ts > cur {
+    return LWWElementSet {
+      add_ts: s.add_ts,
+      rem_ts: map_insert(s.rem_ts, elem, ts),
+      bias_add: s.bias_add,
+    }
+  }
+  return s
+}
+
+pub fn lwwset_contains(s: LWWElementSet, elem: String) : Bool {
+  if !map_has_key(s.add_ts, elem) {
+    return false
+  }
+  let ta = map_get_or_int(s.add_ts, elem, -1)
+  if !map_has_key(s.rem_ts, elem) {
+    return true
+  }
+  let tr = map_get_or_int(s.rem_ts, elem, -1)
+  if ta > tr {
+    return true
+  }
+  if ta < tr {
+    return false
+  }
+  return s.bias_add
+}
+
+pub fn lwwset_elements(s: LWWElementSet) : List<String> {
+  let keys = map_keys(s.add_ts)
+  let out : List<String> = []
+  let n = keys.len()
+  for i in 0..n {
+    if lwwset_contains(s, keys[i]) {
+      let out = list_push(out, keys[i])
+    }
+  }
+  return out
+}
+
+fn merge_ts_maps(a: Map<String, Int>, b: Map<String, Int>) : Map<String, Int> {
+  let out = a
+  let keys = map_keys(b)
+  let n = keys.len()
+  for i in 0..n {
+    let k = keys[i]
+    let vb = map_get_or_int(b, k, -1)
+    if !map_has_key(out, k) {
+      let out = map_insert(out, k, vb)
+    } else {
+      let va = map_get_or_int(out, k, -1)
+      if vb > va {
+        let out = map_insert(out, k, vb)
+      }
+    }
+  }
+  return out
+}
+
+pub fn lwwset_merge(a: LWWElementSet, b: LWWElementSet) : LWWElementSet {
+  return LWWElementSet {
+    add_ts: merge_ts_maps(a.add_ts, b.add_ts),
+    rem_ts: merge_ts_maps(a.rem_ts, b.rem_ts),
+    bias_add: a.bias_add || b.bias_add,
+  }
+}
+
+// ── CausalContext with Contiguous Version-Vector Compression ───────────────
+
+pub struct Dot {
+  replica: String,
+  seq: Int,
+}
+
+pub struct CausalContext {
+  compact_vv: Map<String, Int>,
+  dot_cloud: List<Dot>,
+}
+
+pub fn cc_new() : CausalContext {
+  return CausalContext { compact_vv: map_empty(), dot_cloud: [] }
+}
+
+fn dot_eq(a: Dot, b: Dot) : Bool {
+  if a.replica != b.replica {
+    return false
+  }
+  return a.seq == b.seq
+}
+
+fn dot_list_contains(xs: List<Dot>, d: Dot) : Bool {
+  let n = xs.len()
+  for i in 0..n {
+    if dot_eq(xs[i], d) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn cc_contains(cc: CausalContext, d: Dot) : Bool {
+  let base = map_get_or_int(cc.compact_vv, d.replica, 0)
+  if d.seq <= base {
+    return d.seq >= 1
+  }
+  return dot_list_contains(cc.dot_cloud, d)
+}
+
+/// Compress contiguous dots from `dot_cloud` into `compact_vv`.
+pub fn cc_compress(cc: CausalContext) : CausalContext {
+  let vv = cc.compact_vv
+  let cloud = cc.dot_cloud
+  let changed = true
+  for iter in 0..1000 {
+    if changed {
+      let changed = false
+      let next_cloud : List<Dot> = []
+      let n = cloud.len()
+      for i in 0..n {
+        let d = cloud[i]
+        let cur = map_get_or_int(vv, d.replica, 0)
+        if d.seq == cur + 1 {
+          let vv = map_insert(vv, d.replica, cur + 1)
+          let changed = true
+        } else {
+          if d.seq > cur + 1 {
+            if !dot_list_contains(next_cloud, d) {
+              let next_cloud = list_push(next_cloud, d)
+            }
+          }
+        }
+      }
+      let cloud = next_cloud
+    }
+  }
+  return CausalContext { compact_vv: vv, dot_cloud: cloud }
+}
+
+pub fn cc_insert(cc: CausalContext, d: Dot) : CausalContext {
+  if d.seq < 1 || cc_contains(cc, d) {
+    return cc
+  }
+  let raw = CausalContext {
+    compact_vv: cc.compact_vv,
+    dot_cloud: list_push(cc.dot_cloud, d),
+  }
+  return cc_compress(raw)
+}
+
+pub fn cc_max_seq(cc: CausalContext, replica: String) : Int {
+  let m = map_get_or_int(cc.compact_vv, replica, 0)
+  let n = cc.dot_cloud.len()
+  for i in 0..n {
+    let d = cc.dot_cloud[i]
+    if d.replica == replica {
+      if d.seq > m {
+        let m = d.seq
+      }
+    }
+  }
+  return m
+}
+
+pub fn cc_next_dot(cc: CausalContext, replica: String) : (CausalContext, Dot) {
+  let next_seq = cc_max_seq(cc, replica) + 1
+  let d = Dot { replica: replica, seq: next_seq }
+  return (cc_insert(cc, d), d)
+}
+
+pub fn cc_merge(a: CausalContext, b: CausalContext) : CausalContext {
+  let vv = a.compact_vv
+  let bkeys = map_keys(b.compact_vv)
+  let nb = bkeys.len()
+  for i in 0..nb {
+    let k = bkeys[i]
+    let va = map_get_or_int(vv, k, 0)
+    let vb = map_get_or_int(b.compact_vv, k, 0)
+    if vb > va {
+      let vv = map_insert(vv, k, vb)
+    }
+  }
+  let cloud : List<Dot> = []
+  let na = a.dot_cloud.len()
+  for i in 0..na {
+    let d = a.dot_cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !dot_list_contains(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  let nc = b.dot_cloud.len()
+  for i in 0..nc {
+    let d = b.dot_cloud[i]
+    if d.seq > map_get_or_int(vv, d.replica, 0) {
+      if !dot_list_contains(cloud, d) {
+        let cloud = list_push(cloud, d)
+      }
+    }
+  }
+  return cc_compress(CausalContext { compact_vv: vv, dot_cloud: cloud })
+}
+
+// ── ORSet (Observed-Remove Set with Explicit Tombstones) ───────────────────
+
+pub struct ORSet {
+  entries: Map<String, List<Dot>>,
+  tombstones: List<Dot>,
+  next_seq: Map<String, Int>,
+}
+
+pub fn orset_new() : ORSet {
+  return ORSet {
+    entries: map_empty(),
+    tombstones: [],
+    next_seq: map_empty(),
+  }
+}
+
+pub fn orset_add(s: ORSet, replica: String, elem: String) : ORSet {
+  let seq = map_get_or_int(s.next_seq, replica, 0) + 1
+  let d = Dot { replica: replica, seq: seq }
+  let existing = match map_lookup(s.entries, elem) {
+    Option::Some(ds) => ds,
+    Option::None => [],
+  }
+  let next_entries = map_insert(s.entries, elem, list_push(existing, d))
+  return ORSet {
+    entries: next_entries,
+    tombstones: s.tombstones,
+    next_seq: map_insert(s.next_seq, replica, seq),
+  }
+}
+
+pub fn orset_remove(s: ORSet, elem: String) : ORSet {
+  let existing = match map_lookup(s.entries, elem) {
+    Option::Some(ds) => ds,
+    Option::None => [],
+  }
+  if existing.len() == 0 {
+    return s
+  }
+  let tombs = s.tombstones
+  let n = existing.len()
+  for i in 0..n {
+    if !dot_list_contains(tombs, existing[i]) {
+      let tombs = list_push(tombs, existing[i])
+    }
+  }
+  return ORSet {
+    entries: map_remove(s.entries, elem),
+    tombstones: tombs,
+    next_seq: s.next_seq,
+  }
+}
+
+pub fn orset_contains(s: ORSet, elem: String) : Bool {
+  let existing = match map_lookup(s.entries, elem) {
+    Option::Some(ds) => ds,
+    Option::None => [],
+  }
+  let n = existing.len()
+  for i in 0..n {
+    if !dot_list_contains(s.tombstones, existing[i]) {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn orset_elements(s: ORSet) : List<String> {
+  let keys = map_keys(s.entries)
+  let out : List<String> = []
+  let n = keys.len()
+  for i in 0..n {
+    if orset_contains(s, keys[i]) {
+      let out = list_push(out, keys[i])
+    }
+  }
+  return out
+}
+
+pub fn orset_merge(a: ORSet, b: ORSet) : ORSet {
+  let tombs = a.tombstones
+  let nb = b.tombstones.len()
+  for i in 0..nb {
+    if !dot_list_contains(tombs, b.tombstones[i]) {
+      let tombs = list_push(tombs, b.tombstones[i])
+    }
+  }
+  let all_keys = str_list_dedup_sorted(list_concat(map_keys(a.entries), map_keys(b.entries)))
+  let merged_entries : Map<String, List<Dot>> = map_empty()
+  let nk = all_keys.len()
+  for i in 0..nk {
+    let k = all_keys[i]
+    let da = match map_lookup(a.entries, k) { Option::Some(ds) => ds, Option::None => [] }
+    let db = match map_lookup(b.entries, k) { Option::Some(ds) => ds, Option::None => [] }
+    let live : List<Dot> = []
+    let na = da.len()
+    for j in 0..na {
+      let d = da[j]
+      if !dot_list_contains(tombs, d) {
+        if !dot_list_contains(live, d) {
+          let live = list_push(live, d)
+        }
+      }
+    }
+    let ndb = db.len()
+    for j in 0..ndb {
+      let d = db[j]
+      if !dot_list_contains(tombs, d) {
+        if !dot_list_contains(live, d) {
+          let live = list_push(live, d)
+        }
+      }
+    }
+    if live.len() > 0 {
+      let merged_entries = map_insert(merged_entries, k, live)
+    }
+  }
+  return ORSet {
+    entries: merged_entries,
+    tombstones: tombs,
+    next_seq: merge_ts_maps(a.next_seq, b.next_seq),
+  }
+}
+
+// ── AWORSet (Add-Wins Observed-Remove Set with Dot-Kernel & Delta-State) ───
+
+pub struct AWORSet {
+  entries: Map<String, List<Dot>>,
+  ctx: CausalContext,
+}
+
+pub fn aworset_new() : AWORSet {
+  return AWORSet { entries: map_empty(), ctx: cc_new() }
+}
+
+pub fn aworset_add(s: AWORSet, replica: String, elem: String) : AWORSet {
+  let step = cc_next_dot(s.ctx, replica)
+  let next_ctx = step[0]
+  let d = step[1]
+  let next_entries = map_insert(s.entries, elem, [d])
+  return AWORSet { entries: next_entries, ctx: next_ctx }
+}
+
+pub fn aworset_remove(s: AWORSet, elem: String) : AWORSet {
+  return AWORSet {
+    entries: map_remove(s.entries, elem),
+    ctx: s.ctx,
+  }
+}
+
+pub fn aworset_contains(s: AWORSet, elem: String) : Bool {
+  let ds = match map_lookup(s.entries, elem) {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+  return ds.len() > 0
+}
+
+pub fn aworset_elements(s: AWORSet) : List<String> {
+  let keys = map_keys(s.entries)
+  let out : List<String> = []
+  let n = keys.len()
+  for i in 0..n {
+    if aworset_contains(s, keys[i]) {
+      let out = list_push(out, keys[i])
+    }
+  }
+  return out
+}
+
+pub fn aworset_merge(a: AWORSet, b: AWORSet) : AWORSet {
+  let all_keys = str_list_dedup_sorted(list_concat(map_keys(a.entries), map_keys(b.entries)))
+  let merged : Map<String, List<Dot>> = map_empty()
+  let nk = all_keys.len()
+  for i in 0..nk {
+    let k = all_keys[i]
+    let da = match map_lookup(a.entries, k) { Option::Some(v) => v, Option::None => [] }
+    let db = match map_lookup(b.entries, k) { Option::Some(v) => v, Option::None => [] }
+    let keep : List<Dot> = []
+    let na = da.len()
+    for j in 0..na {
+      let d = da[j]
+      if dot_list_contains(db, d) || !cc_contains(b.ctx, d) {
+        if !dot_list_contains(keep, d) {
+          let keep = list_push(keep, d)
+        }
+      }
+    }
+    let nb = db.len()
+    for j in 0..nb {
+      let d = db[j]
+      if !cc_contains(a.ctx, d) {
+        if !dot_list_contains(keep, d) {
+          let keep = list_push(keep, d)
+        }
+      }
+    }
+    if keep.len() > 0 {
+      let merged = map_insert(merged, k, keep)
+    }
+  }
+  return AWORSet {
+    entries: merged,
+    ctx: cc_merge(a.ctx, b.ctx),
+  }
+}
+
+/// Produce a delta-state for adding `elem` at `replica` (mutator returns delta only).
+pub fn aworset_delta_add(s: AWORSet, replica: String, elem: String) : AWORSet {
+  let next_seq = cc_max_seq(s.ctx, replica) + 1
+  let d = Dot { replica: replica, seq: next_seq }
+  let d_ctx = cc_insert(cc_new(), d)
+  let prev_dots = match map_lookup(s.entries, elem) {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+  let np = prev_dots.len()
+  for i in 0..np {
+    let d_ctx = cc_insert(d_ctx, prev_dots[i])
+  }
+  return AWORSet {
+    entries: map_insert(map_empty(), elem, [d]),
+    ctx: d_ctx,
+  }
+}
+
+/// Produce a delta-state for removing `elem` (records observed dots in delta's causal context).
+pub fn aworset_delta_remove(s: AWORSet, elem: String) : AWORSet {
+  let prev_dots = match map_lookup(s.entries, elem) {
+    Option::Some(v) => v,
+    Option::None => [],
+  }
+  let d_ctx = cc_new()
+  let np = prev_dots.len()
+  for i in 0..np {
+    let d_ctx = cc_insert(d_ctx, prev_dots[i])
+  }
+  return AWORSet {
+    entries: map_empty(),
+    ctx: d_ctx,
+  }
+}
+
+pub fn aworset_apply_delta(s: AWORSet, delta: AWORSet) : AWORSet {
+  return aworset_merge(s, delta)
+}

@@ -1,0 +1,60 @@
+use src::lib
+
+test property_wildcard_trie_routes_with_priority {
+  let r = new_router()
+  let r = subscribe(r, "sub_catchall", ["sensors", "#"], QoS::AtMostOnce, 1)
+  let r = subscribe(r, "sub_plus", ["sensors", "+", "temp"], QoS::AtLeastOnce, 5)
+  let r = subscribe(r, "sub_star", ["sensors", "*", "temp"], QoS::ExactlyOnce, 10)
+
+  let matches = match_topic(r, ["sensors", "room1", "temp"], QoS::ExactlyOnce)
+  assert matches.len() == 3
+  assert matches[0].sub_id == "sub_star"
+  assert matches[0].priority == 10
+  assert matches[0].effective_qos == 2
+  assert matches[1].sub_id == "sub_plus"
+  assert matches[2].sub_id == "sub_catchall"
+}
+
+test property_overlapping_subs_deduplicate_by_priority {
+  let r = new_router()
+  let r = subscribe(r, "client_a", ["orders", "#"], QoS::AtMostOnce, 2)
+  let r = subscribe(r, "client_a", ["orders", "+", "paid"], QoS::ExactlyOnce, 20)
+
+  let matches = match_topic(r, ["orders", "us", "paid"], QoS::ExactlyOnce)
+  assert matches.len() == 1
+  assert matches[0].priority == 20
+  assert matches[0].effective_qos == 2
+}
+
+test property_retained_messages_and_qos2_handshake {
+  let r = new_router()
+  let r = subscribe(r, "audit", ["alerts", "#"], QoS::ExactlyOnce, 10)
+  let pub_res = publish(r, ["alerts", "disk"], "95%", QoS::ExactlyOnce, true, 1000)
+  let r2 = pub_res[0]
+  let matches = pub_res[1]
+  assert matches.len() == 1
+  assert r2.retained.len() == 1
+  assert r2.inflight.len() == 1
+
+  let msg_id = r2.inflight[0].msg_id
+  let r3 = advance_qos_strand(r2, msg_id)
+  let r4 = advance_qos_strand(r3, msg_id)
+  assert match r4.inflight[0].phase {
+    QoSPhase::PubCompDone => true,
+    _ => false,
+  }
+
+  let ret = match_retained_for_pattern(r4, ["alerts", "+"])
+  assert ret.len() == 1
+  assert ret[0].payload == "95%"
+}
+
+test witness_reversible_router_branches {
+  add_subscription(2)
+  store_retained()
+  allocate_msg_id()
+  assert NodeCount(3) == 3
+  assert SubscriptionCount(3) == 1
+  assert RetainedCount(3) == 1
+  assert NextMsgId(3) == 2
+}

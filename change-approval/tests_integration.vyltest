@@ -1,0 +1,33 @@
+/// Integration & Replay Verification Suite for `@veyll/change-approval`.
+
+use src::lib
+
+fn unwrap_ce_int(opt: Option<ChangeEngine>, fb: ChangeEngine) : ChangeEngine {
+  return match opt {
+    Option::Some(e) => e,
+    Option::None => fb,
+  }
+}
+
+fn check_freeze_and_break_glass() : Bool {
+  let fw = FreezeWindow { window_id: "holiday", start_ms: 2000, end_ms: 4000, reason: "Holiday Freeze" }
+  let e0 = change_engine_new(2, ["a1", "a2"], ["vp-eng"], [fw])
+  let e1 = unwrap_ce_int(submit_change(e0, "CHG-9", "auth", "v9", "v8", "dev", 2100), e0)
+  let e2 = unwrap_ce_int(approve_change(e1, "CHG-9", "a1", 2200), e1)
+  let e3 = unwrap_ce_int(approve_change(e2, "CHG-9", "a2", 2300), e2)
+
+  let blocked = execute_deploy(e3, "CHG-9", "ci", 2500)
+  let bg = break_glass_deploy(e3, "CHG-9", "vp-eng", "SEV-1 security hotfix", 2600)
+  if bg.is_none() { return false }
+  let e4 = unwrap_ce_int(bg, e3)
+
+  let is_bg_flagged = match map_get(e4.requests, "CHG-9") {
+    Option::Some(r) => r.break_glass_used,
+    Option::None => false,
+  }
+  return blocked.is_none() && is_bg_flagged && verify_change_audit(e4)
+}
+
+test integration_freeze_window_and_break_glass {
+  assert check_freeze_and_break_glass()
+}

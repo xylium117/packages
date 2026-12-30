@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/event-store"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Production CQRS event store with optimistic concurrency, projection runners, schema upcasters, snapshots, and GDPR crypto-shredding."
+license = "MIT OR Apache-2.0"
+keywords = ["cqrs", "event-sourcing", "optimistic-concurrency", "projection", "upcaster", "gdpr", "crypto-shredding"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/compacted-log" = { version = "1.0.0", path = "../compacted-log" }
+"@veyll/replay-cursor" = { version = "1.0.0", path = "../replay-cursor" }
+
+[constraints]
+NonNegativeGlobalSeq = "forall t: GlobalSequence(t) >= 0"
+NonNegativeSnapshots = "forall t: SnapshotCount(t) >= 0"
+NonNegativeShreddedKeys = "forall t: ShreddedKeys(t) >= 0"
+NonNegativeProjOffset = "forall t: ProjectionOffset(t) >= 0"

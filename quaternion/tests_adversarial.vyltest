@@ -1,0 +1,30 @@
+use src::lib
+
+test pruned_negative_kinematic_step {
+  advance_kinematics(-2, 1, 1)
+  assert KinematicSteps(1) == 0
+}
+
+test adversarial_antipodal_slerp_shortest_arc {
+  let q0 = q_identity()
+  let q1 = q_scale(q_identity(), -1.0)
+  let mid = q_slerp(q0, q1, 0.5)
+  assert abs(q_norm(mid) - 1.0) < 0.000000000001
+  assert abs(q_dot(mid, q0)) > 0.99
+}
+
+test adversarial_gimbal_lock_and_zero_twist {
+  let half_pi = 1.5707963267948966
+  let q_gimbal = q_from_euler(EulerAngles { roll: 0.4, pitch: half_pi, yaw: 0.2 })
+  let e_out = q_to_euler(q_gimbal)
+  assert abs(e_out.pitch - half_pi) < 0.000001
+
+  let zero_tw = Twist { omega: v3_zero(), vel: v3_new(2.0, -1.0, 0.5) }
+  let pose = se3_exp(zero_tw, 1.0)
+  let tw_back = se3_log(pose)
+  assert v3_norm(tw_back.omega) < 0.000000000001
+  assert v3_norm(v3_sub(tw_back.vel, zero_tw.vel)) < 0.000000000001
+
+  let qz = q_normalize(q_new(0.0, 0.0, 0.0, 0.0))
+  assert abs(qz.w - 1.0) < 0.000000000001
+}

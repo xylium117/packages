@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/leader-lease"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Single-leader election and lease-renewal strand integrating std::sync::Ballot, pre-vote optimization, and check-quorum step-down."
+license = "MIT OR Apache-2.0"
+keywords = ["leader", "election", "raft", "prevote", "quorum", "lease"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTerm = "forall t: Term(t) >= 0"
+AtMostOneLeader = "forall t: LeaderCount(t) <= 1"
+NonNegativeLeader = "forall t: LeaderCount(t) >= 0"
+ValidQuorumSize = "forall t: QuorumSize(t) >= 1"
+LeaseRequiresLeader = "forall t: LeaseActive(t) <= LeaderCount(t)"
+NonNegativeStepDowns = "forall t: StepDownCount(t) >= 0"

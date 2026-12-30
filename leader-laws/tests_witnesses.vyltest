@@ -1,0 +1,81 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/leader-laws`.
+
+use std::sync
+use std::time
+use src::lib
+
+branch elect_new_leader(next_term: Int, next_fence: Int, rem_lease: Int) {
+  commit ~> LeadersInTerm(t + 1) = 1
+  commit ~> PrevFenceToken(t + 1) = CurrentFenceToken(t)
+  commit ~> CurrentFenceToken(t + 1) = next_fence
+  commit ~> LeaderTerm(t + 1) = next_term
+  commit ~> HighestSeenTerm(t + 1) = next_term
+  commit ~> LeaderActive(t + 1) = 1
+  commit ~> LeaseRemaining(t + 1) = rem_lease
+  revert ~> LeadersInTerm(t + 1) = LeadersInTerm(t)
+  revert ~> PrevFenceToken(t + 1) = PrevFenceToken(t)
+  revert ~> CurrentFenceToken(t + 1) = CurrentFenceToken(t)
+  revert ~> LeaderTerm(t + 1) = LeaderTerm(t)
+  revert ~> HighestSeenTerm(t + 1) = HighestSeenTerm(t)
+  revert ~> LeaderActive(t + 1) = LeaderActive(t)
+  revert ~> LeaseRemaining(t + 1) = LeaseRemaining(t)
+}
+
+branch leader_step_down_safely(higher_term: Int) {
+  commit ~> LeaderActive(t + 1) = 0
+  commit ~> LeaderTerm(t + 1) = higher_term
+  commit ~> HighestSeenTerm(t + 1) = higher_term
+  revert ~> LeaderActive(t + 1) = LeaderActive(t)
+  revert ~> LeaderTerm(t + 1) = LeaderTerm(t)
+  revert ~> HighestSeenTerm(t + 1) = HighestSeenTerm(t)
+}
+
+test witness_temporal_leader_transitions {
+  elect_new_leader(2, 2, 10)
+  assert CurrentFenceToken(1) == 2
+  assert LeaderActive(1) == 1
+
+  leader_step_down_safely(3)
+  assert LeaderActive(2) == 0
+  assert LeaderTerm(2) == 3
+}
+
+test witness_leases_fencing_and_step_down {
+  let l1 = LeaderLease {
+    node_id: "node-1",
+    term: 1,
+    fence_token: 10,
+    lease: lease_new("node-1", 0, 20),
+    clock_drift_bound: 2,
+  }
+  assert lease_exclusive_at(l1, 15)
+
+  let l2 = LeaderLease {
+    node_id: "node-2",
+    term: 2,
+    fence_token: 11,
+    lease: lease_new("node-2", 25, 20),
+    clock_drift_bound: 2,
+  }
+  assert leases_disjoint_under_drift(l1, l2)
+
+  let b = ballot_vote_yes(ballot_vote_yes(ballot_new(2, "node-2", 2)))
+  assert leader_transition_valid(LeaderTransition {
+    prev_term: 1,
+    new_term: 2,
+    prev_fence: 10,
+    new_fence: 11,
+    election_ballot: b,
+  })
+
+  assert fencing_tokens_strictly_increasing([1, 2, 5, 11])
+
+  assert step_down_safety_valid(StepDownCheck {
+    role: LeaderRole::Leader,
+    local_term: 2,
+    highest_seen_term: 2,
+    now_tick: 10,
+    lease: l1.lease,
+    clock_drift_bound: 2,
+  })
+}

@@ -1,0 +1,58 @@
+use src::lib
+
+test branch_rbac_grant_and_deny {
+  grant_role_branch(0)
+  assert StaticSodConflict(1) == 0
+  assert AllowDecision(1) == 1
+  deny_override_branch(1)
+  assert ExplicitDeny(2) == 1
+  assert AllowDecision(2) == 0
+}
+
+test integration_hierarchy_temporal_grant_and_diff {
+  let p0 = new_rbac_policy()
+  let r1 = add_role(p0, "reader", [perm_key("doc", "read")], [])
+  let p1 = r1.policy
+  let r2 = add_role(p1, "editor", [perm_key("doc", "write")], ["reader"])
+  let p2 = r2.policy
+
+  let g1 = grant_role(p2, "bob", "editor", 1000, 5000)
+  assert g1.ok
+  let p3 = g1.policy
+
+  let d_valid = evaluate_access(p3, "bob", [], "doc", "read", 2000)
+  assert d_valid.allowed
+  assert d_valid.matched_perm == "doc:read"
+
+  let d_expired = evaluate_access(p3, "bob", [], "doc", "read", 6000)
+  assert !d_expired.allowed
+  assert d_expired.reason == "no_active_grants"
+
+  let diff = diff_policies(p1, p3)
+  assert diff.added_roles.len() == 1
+  assert diff.added_roles[0] == "editor"
+  assert diff.added_grants == 1
+}
+
+test integration_dynamic_sod_and_explicit_deny {
+  let p = new_rbac_policy()
+  let p = add_role(p, "requester", [perm_key("po", "create")], []).policy
+  let p = add_role(p, "approver", [perm_key("po", "approve")], []).policy
+  let p = add_sod_rule(p, "requester", "approver", true)
+
+  let p = grant_role(p, "carol", "requester", 0, -1).policy
+  let p = grant_role(p, "carol", "approver", 0, -1).policy
+
+  let ok_single = evaluate_access(p, "carol", ["approver"], "po", "approve", 100)
+  assert ok_single.allowed
+
+  let bad_both = evaluate_access(p, "carol", ["requester", "approver"], "po", "approve", 100)
+  assert !bad_both.allowed
+  assert bad_both.reason == "dynamic_sod_violation"
+  assert bad_both.sod_violations.len() == 1
+
+  let p = add_deny_rule(p, "carol", "po", "approve")
+  let denied = evaluate_access(p, "carol", ["approver"], "po", "approve", 100)
+  assert !denied.allowed
+  assert denied.reason == "explicit_deny_override"
+}

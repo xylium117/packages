@@ -1,0 +1,32 @@
+use src::lib
+
+test pruned_negative_enclosure_branch {
+  subdivide_step(-3)
+  assert VerifiedEnclosures(1) == 0
+}
+
+test adversarial_division_by_zero_straddling {
+  let a = iv_new(1.0, 2.0)
+  let b = iv_new(-1.0, 1.0)
+  let res = iv_div(a, b)
+  assert !res[0]
+}
+
+test adversarial_sqrt_negative_interval {
+  let neg = iv_new(-4.0, -1.0)
+  let res = iv_sqrt(neg)
+  assert !res[0]
+}
+
+test adversarial_disjoint_intersection {
+  let a = iv_new(0.0, 1.0)
+  let b = iv_new(2.0, 3.0)
+  let res = iv_intersect(a, b)
+  assert !res[0]
+}
+
+test adversarial_no_roots_positive_poly {
+  let coeffs = [1.0, 0.0, 1.0]
+  let roots = verify_all_roots_poly(coeffs, iv_new(-10.0, 10.0), 0.000000010, 30)
+  assert roots.len() == 0
+}

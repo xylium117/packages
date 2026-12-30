@@ -1,0 +1,30 @@
+use src::lib
+
+test pruned_negative_fft_size {
+  record_fft_run(1, -16, 1)
+  assert LastFftSize(1) == 0
+}
+
+test adversarial_empty_and_length_one_transforms {
+  let empty_r : List<Float> = []
+  assert rfft(empty_r).len() == 0
+  assert dct_ii(empty_r).len() == 0
+  assert convolve_ola(empty_r, [1.0], 4).len() == 0
+
+  let one_c = [cpx_new(3.5, -1.2)]
+  let i1 = ifft(fft(one_c))
+  assert cpx_mag(cpx_sub(i1[0], one_c[0])) < 0.000000000001
+}
+
+test adversarial_dc_impulse_and_window_endpoints {
+  let dc = [2.0, 2.0, 2.0, 2.0]
+  let spec = rfft(dc)
+  assert abs(spec[0].re - 8.0) < 0.000000000001
+  assert cpx_mag(spec[1]) < 0.000000000001
+  assert cpx_mag(spec[2]) < 0.000000000001
+
+  let hann = make_window(5, WindowKind::Hann)
+  assert abs(hann[0]) < 0.000000000001
+  assert abs(hann[4]) < 0.000000000001
+  assert abs(hann[2] - 1.0) < 0.000000000001
+}

@@ -1,0 +1,88 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/escrow-laws`.
+
+use std::temporal
+use std::graph
+use std::collections
+use src::lib
+
+branch adversarial_unconserved_release(amt: Int) {
+  commit ~> EscrowReleased(t + 1) = EscrowReleased(t) + amt
+  revert ~> EscrowReleased(t + 1) = EscrowReleased(t)
+}
+
+branch adversarial_insufficient_quorum(q: Int) {
+  commit ~> ReleaseApprovals(t + 1) = q
+  revert ~> ReleaseApprovals(t + 1) = ReleaseApprovals(t)
+}
+
+branch adversarial_dispute_freeze_bypass(amt: Int) {
+  commit ~> DisputeFrozen(t + 1) = 1
+  commit ~> ReleaseDelta(t + 1) = amt
+  revert ~> DisputeFrozen(t + 1) = DisputeFrozen(t)
+  revert ~> ReleaseDelta(t + 1) = ReleaseDelta(t)
+}
+
+test pruned_escrow_temporal_violations {
+  adversarial_unconserved_release(2500)
+  assert EscrowReleased(1) == 0
+  adversarial_insufficient_quorum(1)
+  assert ReleaseApprovals(2) == 2
+  adversarial_dispute_freeze_bypass(500)
+  assert DisputeFrozen(3) == 0 && ReleaseDelta(3) == 0
+}
+
+test counterexamples_quorum_and_conservation {
+  // Duplicate voter IDs must be rejected
+  let dup_votes = [
+    QuorumVote { voter_id: 1, role: PartyRole::Buyer, approved: true },
+    QuorumVote { voter_id: 1, role: PartyRole::Buyer, approved: true },
+  ]
+  assert !quorum_satisfied(dup_votes, 2, 3)
+
+  // Below quorum
+  let low_votes = [
+    QuorumVote { voter_id: 1, role: PartyRole::Buyer, approved: true },
+    QuorumVote { voter_id: 2, role: PartyRole::Seller, approved: false },
+  ]
+  assert !quorum_satisfied(low_votes, 2, 3)
+
+  // Unconserved partial releases
+  for k in 1..21 {
+    assert !partial_release_conserved(10000, 0, 3000, 7000 + k, 3000)
+    assert !partial_release_conserved(10000, 0, 10000 + k, 0, 10000 + k)
+  }
+}
+
+test counterexamples_milestone_dag_cycles_and_arbitration {
+  let m1 = Milestone { id: "a", amount_cents: 5000, completed: false }
+  let m2 = Milestone { id: "b", amount_cents: 5000, completed: false }
+  let g_cycle = graph_add_edge(graph_add_edge(graph_new(), "a", "b"), "b", "a")
+  assert !milestone_dag_valid([m1, m2], g_cycle, 10000)
+
+  // Sum mismatch
+  let g_ok = graph_add_edge(graph_new(), "a", "b")
+  assert !milestone_dag_valid([m1, m2], g_ok, 12000)
+
+  // Arbitration mismatches
+  for k in 1..21 {
+    let bad_split = ArbitrationDecision {
+      ruling: ArbitrationRuling::SplitAward,
+      award_buyer_cents: 3000 + k,
+      award_seller_cents: 7000,
+      arbiter_approvals: 2,
+      required_arbiter_quorum: 2,
+    }
+    assert !arbitration_ruling_valid(bad_split, 10000)
+  }
+  let bad_quorum_arb = ArbitrationDecision {
+    ruling: ArbitrationRuling::ReleaseToSeller,
+    award_buyer_cents: 0,
+    award_seller_cents: 10000,
+    arbiter_approvals: 1,
+    required_arbiter_quorum: 2,
+  }
+  assert !arbitration_ruling_valid(bad_quorum_arb, 10000)
+
+  // Non-monotonic trajectory
+  assert !escrow_trajectory_valid([10000, 6000, 7000], [0, 4000, 3000], 10000)
+}

@@ -1,0 +1,49 @@
+/// Integration tests (● VERIFIED) for `@veyll/insurance-actuary`.
+
+use src::lib
+
+test integration_underwriting_claims_and_reinsurance {
+  let b0 = book_new()
+  let b1 = match underwrite_policy(b0, 1, 10, LineOfBusiness::Auto, 100000, 5000, 9000, 10000, 202601, 202612) {
+    Option::Some(b) => b,
+    Option::None => b0
+  }
+  assert len(b1.policies) == 1
+  assert b1.total_written_premium > 0
+
+  let b2 = match add_treaty(b1, 1, 2500, 30000, 50000) {
+    Option::Some(b) => b,
+    Option::None => b1
+  }
+
+  // Gross loss 65000 - 5000 deductible = 60000 * 90% coinsurance = 54000 payout
+  // Quota share 25% = 13500, retained = 40500, XoL excess over 30000 = 10500 -> ceded = 24000
+  let b3 = match adjudicate_claim(b2, 10, 1, 202606, 0, 65000) {
+    Option::Some(b) => b,
+    Option::None => b2
+  }
+  assert b3.total_paid_claims == 54000
+  assert b3.total_ceded_claims == 24000
+  assert b3.total_ceded_claims <= b3.total_paid_claims
+}
+
+test integration_chain_ladder_and_bornhuetter_ferguson {
+  let b0 = book_new()
+  let tri = [
+    [1000, 1500, 1800],
+    [1100, 1650],
+    [1300]
+  ]
+  let b1 = match set_triangle_data(b0, tri, [3000, 3300, 3600], [6000, 6000, 6000]) {
+    Option::Some(b) => b,
+    Option::None => b0
+  }
+  let rows = run_reserve_valuation(b1)
+  assert len(rows) == 3
+  assert rows[0].ibnr_chain_ladder == 0
+  assert rows[1].ibnr_chain_ladder > 0
+  assert rows[2].ibnr_chain_ladder > rows[1].ibnr_chain_ladder
+  assert rows[2].ibnr_bf > 0
+  assert total_ibnr_from_rows(rows, false) > 0
+  assert total_ibnr_from_rows(rows, true) > 0
+}

@@ -1,0 +1,271 @@
+/// `@veyll/quorum-rules` — Formal Quorum & Consensus Intersection Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::sync`.
+/// Covers:
+/// - Crash-Fault Tolerance (CFT): `N >= 2f + 1` and majority intersection `2Q > N`
+/// - Byzantine Fault Tolerance (BFT): `N >= 3f + 1`, `Q >= 2f + 1`, `Q1 + Q2 >= N + f + 1`
+/// - Flexible & Grid Quorums: `R + W > N` and `2W > N`, row/column grid intersection
+/// - Weighted Voting Quorums: weight-sum bounds and strict majority/supermajority thresholds
+/// - Epoch Reconfiguration Safety: monotonic epochs and joint-consensus dual-quorum overlap
+/// - Single-Commit-Per-Term: at most one committed proposal per consensus term
+
+use std::sync
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum FaultModel {
+  CrashFault,
+  Byzantine,
+  FlexibleReadWrite,
+  GridQuorum,
+  Weighted,
+}
+
+pub struct CrashQuorumConfig {
+  cluster_size: Int,
+  fault_bound: Int,
+  quorum_size: Int,
+}
+
+pub struct BftQuorumConfig {
+  cluster_size: Int,
+  fault_bound: Int,
+  quorum_size: Int,
+}
+
+pub struct FlexibleQuorumConfig {
+  total_nodes: Int,
+  read_quorum: Int,
+  write_quorum: Int,
+}
+
+pub struct GridQuorumConfig {
+  rows: Int,
+  cols: Int,
+  read_rows: Int,
+  read_cols: Int,
+  write_rows: Int,
+  write_cols: Int,
+}
+
+pub struct WeightedQuorum {
+  weights: List<Int>,
+  approvals: List<Bool>,
+  threshold: Int,
+}
+
+pub struct EpochConfig {
+  prev_epoch: Int,
+  new_epoch: Int,
+  old_quorum: Quorum,
+  new_quorum: Quorum,
+}
+
+pub struct TermCommitRecord {
+  term: Int,
+  ballot: Ballot,
+  committed_value_ids: List<Int>,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state CrashQuorumSize(t) : Int = 2
+state CrashClusterSize(t) : Int = 3
+state BftQuorumSize(t) : Int = 3
+state BftClusterSize(t) : Int = 4
+state BftFaultBound(t) : Int = 1
+state ReadQuorumWeight(t) : Int = 2
+state WriteQuorumWeight(t) : Int = 2
+state TotalClusterWeight(t) : Int = 3
+state EpochNumber(t) : Int = 1
+state PrevEpochNumber(t) : Int = 1
+state JointOldApprovals(t) : Int = 2
+state JointOldThreshold(t) : Int = 2
+state JointNewApprovals(t) : Int = 2
+state JointNewThreshold(t) : Int = 2
+state CommitsInTerm(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Any two crash-fault quorums must intersect in at least one node (`2Q > N`).
+constraint CrashFaultIntersection {
+  forall t: 2 * CrashQuorumSize(t) > CrashClusterSize(t)
+}
+
+/// Byzantine fault-tolerant clusters require `N >= 3f + 1` and `Q >= 2f + 1`.
+constraint ByzantineFaultTolerance {
+  forall t: BftClusterSize(t) >= 3 * BftFaultBound(t) + 1 && BftQuorumSize(t) >= 2 * BftFaultBound(t) + 1
+}
+
+/// Flexible read/write quorums must satisfy `R + W > N` and `2W > N`.
+constraint FlexibleQuorumOverlap {
+  forall t: ReadQuorumWeight(t) + WriteQuorumWeight(t) > TotalClusterWeight(t) && 2 * WriteQuorumWeight(t) > TotalClusterWeight(t)
+}
+
+/// Configuration epoch numbers must be monotonically non-decreasing.
+constraint EpochMonotonicity {
+  forall t: EpochNumber(t) >= PrevEpochNumber(t)
+}
+
+/// Joint-consensus reconfiguration requires both old and new quorums to approve.
+constraint JointReconfigSafety {
+  forall t: JointOldApprovals(t) >= JointOldThreshold(t) && JointNewApprovals(t) >= JointNewThreshold(t)
+}
+
+/// At most one value may be committed in any single consensus term.
+constraint SingleCommitPerTerm {
+  forall t: CommitsInTerm(t) <= 1 && CommitsInTerm(t) >= 0
+}
+
+// ── Pure Calculators & Validators ──────────────────────────────────────────
+
+/// Minimum crash-fault quorum size (`floor(N / 2) + 1`).
+pub fn cft_majority_threshold(cluster_size: Int) : Int {
+  return (cluster_size / 2) + 1
+}
+
+/// Minimum Byzantine quorum size (`2f + 1`) for a given fault bound `f >= 0`.
+pub fn bft_quorum_threshold(fault_bound: Int) : Int {
+  return 2 * max(0, fault_bound) + 1
+}
+
+/// Validate a crash-fault quorum configuration (`N >= 2f + 1` and `2Q > N`, `Q <= N`).
+pub fn cft_config_valid(cfg: CrashQuorumConfig) : Bool {
+  if cfg.fault_bound < 0 || cfg.cluster_size < 1 {
+    return false
+  }
+  let has_capacity = cfg.cluster_size >= 2 * cfg.fault_bound + 1
+  let intersects = 2 * cfg.quorum_size > cfg.cluster_size
+  let bounded = cfg.quorum_size <= cfg.cluster_size && cfg.quorum_size >= 1
+  return has_capacity && intersects && bounded
+}
+
+/// Validate a BFT quorum configuration (`N >= 3f + 1`, `Q >= 2f + 1`, `Q <= N`).
+pub fn bft_config_valid(cfg: BftQuorumConfig) : Bool {
+  if cfg.fault_bound < 0 || cfg.cluster_size < 1 {
+    return false
+  }
+  let has_capacity = cfg.cluster_size >= 3 * cfg.fault_bound + 1
+  let safe_quorum = cfg.quorum_size >= 2 * cfg.fault_bound + 1
+  let bounded = cfg.quorum_size <= cfg.cluster_size
+  return has_capacity && safe_quorum && bounded
+}
+
+/// Check that two BFT quorums intersect in at least `f + 1` nodes (at least 1 honest node).
+pub fn bft_quorums_intersect_honestly(n: Int, f: Int, q1: Int, q2: Int) : Bool {
+  if f < 0 || n < 3 * f + 1 {
+    return false
+  }
+  return (q1 + q2 - n) >= (f + 1)
+}
+
+/// Validate a flexible read/write quorum configuration (`R + W > N`, `2W > N`, `1 <= R, W <= N`).
+pub fn flexible_quorum_valid(cfg: FlexibleQuorumConfig) : Bool {
+  if cfg.total_nodes < 1 || cfg.read_quorum < 1 || cfg.write_quorum < 1 {
+    return false
+  }
+  if cfg.read_quorum > cfg.total_nodes || cfg.write_quorum > cfg.total_nodes {
+    return false
+  }
+  let rw_overlap = (cfg.read_quorum + cfg.write_quorum) > cfg.total_nodes
+  let ww_overlap = (2 * cfg.write_quorum) > cfg.total_nodes
+  return rw_overlap && ww_overlap
+}
+
+/// Validate a 2D grid quorum where writes cover full columns/rows intersecting every read.
+pub fn grid_quorum_valid(cfg: GridQuorumConfig) : Bool {
+  if cfg.rows < 1 || cfg.cols < 1 {
+    return false
+  }
+  if cfg.read_rows < 1 || cfg.read_cols < 1 || cfg.write_rows < 1 || cfg.write_cols < 1 {
+    return false
+  }
+  if cfg.read_rows > cfg.rows || cfg.write_rows > cfg.rows {
+    return false
+  }
+  if cfg.read_cols > cfg.cols || cfg.write_cols > cfg.cols {
+    return false
+  }
+  // A write quorum intersects every read quorum if either row-sets overlap or col-sets overlap
+  // (e.g., write covers at least one full row while read covers at least one node per row,
+  // or standard Cheung-Ammar-Ahamad grid: R_rows + W_rows > rows && R_cols + W_cols > cols).
+  let row_overlap = (cfg.read_rows + cfg.write_rows) > cfg.rows
+  let col_overlap = (cfg.read_cols + cfg.write_cols) > cfg.cols
+  let ww_row = (2 * cfg.write_rows) > cfg.rows
+  let ww_col = (2 * cfg.write_cols) > cfg.cols
+  return row_overlap && col_overlap && (ww_row || ww_col)
+}
+
+/// Compute total weight across all nodes in a `WeightedQuorum`.
+pub fn weighted_total(wq: WeightedQuorum) : Int {
+  let acc = 0
+  let n = wq.weights.len()
+  for i in 0..n {
+    let acc = acc + wq.weights[i]
+  }
+  return acc
+}
+
+/// Compute sum of weights of approving nodes.
+pub fn weighted_approved_sum(wq: WeightedQuorum) : Int {
+  let n = min(wq.weights.len(), wq.approvals.len())
+  let acc = 0
+  for i in 0..n {
+    if wq.approvals[i] {
+      let acc = acc + wq.weights[i]
+    }
+  }
+  return acc
+}
+
+/// Validate a weighted quorum: all weights > 0, strict majority threshold `2*T > total`, and reached.
+pub fn weighted_quorum_valid_and_reached(wq: WeightedQuorum) : Bool {
+  if wq.weights.len() == 0 || wq.weights.len() != wq.approvals.len() {
+    return false
+  }
+  let n = wq.weights.len()
+  let all_pos = true
+  for i in 0..n {
+    if wq.weights[i] <= 0 {
+      let all_pos = false
+    }
+  }
+  if !all_pos {
+    return false
+  }
+  let total = weighted_total(wq)
+  let strict_majority = (2 * wq.threshold) > total && wq.threshold <= total
+  let reached = weighted_approved_sum(wq) >= wq.threshold
+  return strict_majority && reached
+}
+
+/// Validate a `std::sync::Quorum` instance for CFT intersection and reachability.
+pub fn sync_quorum_cft_reached(q: Quorum) : Bool {
+  let valid_threshold = (2 * q.threshold) > q.total && q.threshold <= q.total
+  return valid_threshold && quorum_is_reached(q) && !quorum_is_impossible(q)
+}
+
+/// Validate epoch reconfiguration: strictly increasing epoch and both joint quorums reached.
+pub fn epoch_reconfig_safe(cfg: EpochConfig) : Bool {
+  if cfg.new_epoch <= cfg.prev_epoch {
+    return false
+  }
+  let old_ok = (2 * cfg.old_quorum.threshold) > cfg.old_quorum.total && quorum_is_reached(cfg.old_quorum)
+  let new_ok = (2 * cfg.new_quorum.threshold) > cfg.new_quorum.total && quorum_is_reached(cfg.new_quorum)
+  return old_ok && new_ok
+}
+
+/// Validate single-commit-per-term: at most 1 distinct value committed, and if committed, ballot is accepted.
+pub fn single_commit_per_term_valid(rec: TermCommitRecord) : Bool {
+  if rec.term < 0 {
+    return false
+  }
+  let count = rec.committed_value_ids.len()
+  if count == 0 {
+    return true
+  }
+  if count > 1 {
+    return false
+  }
+  return ballot_is_accepted(rec.ballot) && !ballot_is_rejected(rec.ballot)
+}

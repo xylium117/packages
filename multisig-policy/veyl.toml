@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/multisig-policy"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "M-of-N threshold approval, timelock, spending-tier, and delegation governance engine with full proof receipts."
+license = "MIT OR Apache-2.0"
+keywords = ["multisig", "quorum", "timelock", "spending-tier", "delegation", "governance", "proof-receipt"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[dependencies]
+"@veyll/quorum-rules" = { version = "1.0.0", path = "../quorum-rules" }
+"@veyll/deadline-rules" = { version = "1.0.0", path = "../deadline-rules" }
+
+[constraints]
+NonNegativePending = "forall t: PendingProposals(t) >= 0"
+NonNegativeExecuted = "forall t: ExecutedProposals(t) >= 0"
+NonNegativeRejected = "forall t: RejectedProposals(t) >= 0"
+NonNegativeDelegations = "forall t: ActiveDelegations(t) >= 0"

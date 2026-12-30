@@ -1,0 +1,46 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/saga-laws`.
+
+use std::io
+use std::graph
+use src::lib
+
+branch valid_saga_abort_rollback(steps_applied: Int) {
+  commit ~> SagaAborted(t + 1) = 1
+  commit ~> SagaCommitted(t + 1) = 0
+  commit ~> AppliedBeforeAbort(t + 1) = steps_applied
+  commit ~> CompensatedSteps(t + 1) = steps_applied
+  commit ~> ReverseOrderViolations(t + 1) = 0
+  commit ~> DirtyReadLeaks(t + 1) = 0
+  revert ~> SagaAborted(t + 1) = SagaAborted(t)
+  revert ~> SagaCommitted(t + 1) = SagaCommitted(t)
+  revert ~> AppliedBeforeAbort(t + 1) = AppliedBeforeAbort(t)
+  revert ~> CompensatedSteps(t + 1) = CompensatedSteps(t)
+  revert ~> ReverseOrderViolations(t + 1) = ReverseOrderViolations(t)
+  revert ~> DirtyReadLeaks(t + 1) = DirtyReadLeaks(t)
+}
+
+test witness_temporal_saga_rollback {
+  valid_saga_abort_rollback(3)
+  assert SagaAborted(1) == 1
+  assert CompensatedSteps(1) == 3
+  assert ReverseOrderViolations(1) == 0
+}
+
+test witness_pivot_boundary_lifo_and_dag {
+  let steps = [
+    SagaStep { name: "reserve_inv", kind: StepKind::Compensatable, applied: true, compensated: false, semantic_locked: true },
+    SagaStep { name: "charge_card", kind: StepKind::Pivot, applied: true, compensated: false, semantic_locked: true },
+    SagaStep { name: "send_receipt", kind: StepKind::Retryable, applied: true, compensated: false, semantic_locked: true },
+  ]
+  assert saga_pivot_boundary_valid(steps)
+  assert semantic_isolation_valid(steps, false)
+
+  let a1 = saga_action_new("reserve_inv", "lock:sku1", "unlock:sku1")
+  let a2 = saga_action_new("hold_funds", "hold:100", "release:100")
+  let log = saga_log_apply(saga_log_apply(saga_log_new(), a1), a2)
+  assert saga_log_applied_count(log) == 2
+  assert saga_reverse_compensation_complete(log, ["release:100", "unlock:sku1"])
+
+  let g = graph_add_edge(graph_add_edge(graph_new(), "reserve_inv", "charge_card"), "charge_card", "send_receipt")
+  assert saga_dag_acyclic(g)
+}

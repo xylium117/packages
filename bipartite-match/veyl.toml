@@ -1,0 +1,15 @@
+[package]
+name = "@veyll/bipartite-match"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Hopcroft-Karp, Hungarian linear sum assignment, Gale-Shapley stable matching, and weighted matroid intersection"
+license = "MIT OR Apache-2.0"
+keywords = ["bipartite", "matching", "hopcroft-karp", "hungarian", "gale-shapley", "matroid"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+ValidMatchCardinality = "forall t: MatchCardinality(t) >= 0"
+ValidStableCount = "forall t: StablePairsCount(t) >= 0"

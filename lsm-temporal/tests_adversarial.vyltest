@@ -1,0 +1,29 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/lsm-temporal`.
+
+use src::lib
+
+test pruned_invalid_flush_and_negative_memtable {
+  // Flushing 3 entries when MemtableCount is 0 violates NonNegativeMemtable -> pruned, revert survives
+  flush_sst(3)
+  assert MemtableCount(1) == 0
+  assert SstCount(1) == 0
+
+  // Negative SST delta from 0 violates NonNegativeSst -> pruned, revert survives
+  compact_level(-1)
+  assert SstCount(2) == 0
+}
+
+test adversarial_backward_tick_and_bloom_negative_lookup {
+  let t0 = lsm_new(2, 2)
+  let t5 = match lsm_put_at(t0, "x", 100, 5) { Option::Some(v) => v, Option::None => t0 }
+  let t6 = match lsm_put_at(t5, "y", 200, 6) { Option::Some(v) => v, Option::None => t5 }
+
+  // Backward tick rejected
+  assert lsm_put_at(t6, "x", 999, 4).is_none()
+  assert lsm_delete_at(t6, "x", 3).is_none()
+
+  // Missing key returns None even after flush
+  assert lsm_get_at(t6, "missing_key", 6).is_none()
+  assert lsm_get_at(t6, "x", -1).is_none()
+  assert lsm_range_scan_at(t6, "z", "a", 6).len() == 0
+}

@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/insurance-actuary"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Insurance underwriting, chain-ladder and Bornhuetter-Ferguson reserve triangles, claims adjudication, and quota-share/XoL reinsurance."
+license = "MIT OR Apache-2.0"
+keywords = ["insurance", "actuary", "reserves", "chain-ladder", "bornhuetter-ferguson", "claims", "reinsurance"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@core/bitemporal-log" = { version = "1.0.0", path = "../bitemporal-log" }
+"@veyll/ledger" = { version = "1.0.0", path = "../ledger" }
+
+[constraints]
+NonNegativeReserves = "forall t: ActuaryTotalReserves(t) >= 0"
+NonNegativeWrittenPremium = "forall t: ActuaryWrittenPremium(t) >= 0"
+SolvencyCapitalHolds = "forall t: ActuarySurplusCapital(t) + ActuaryWrittenPremium(t) >= ActuaryTotalReserves(t)"
+ClaimsWithinPolicyLimits = "forall t: ActuaryIncurredClaims(t) >= ActuaryPaidClaims(t)"
+ReinsuranceCessionBounded = "forall t: ActuaryCededClaims(t) <= ActuaryIncurredClaims(t)"
+MonotonicActuaryTick = "forall t: ActuaryTick(t) >= 0"

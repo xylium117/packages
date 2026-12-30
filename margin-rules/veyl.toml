@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/margin-rules"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Portfolio margin, SPAN-style scenario matrices, cross-margin offsets, initial/maintenance tiers, intraday call deadlines, and liquidation cascades."
+license = "MIT OR Apache-2.0"
+keywords = ["margin", "span", "portfolio-margin", "cross-margin", "liquidation", "clearing"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+EquityAboveMaintenance = "forall t: AccountEquity(t) >= MaintenanceMargin(t)"
+InitialMarginOnOpen = "forall t: NewTradeMarginRequired(t) <= AvailableExcessMargin(t)"
+MaintenanceBelowInitial = "forall t: MaintenanceMargin(t) <= InitialMargin(t)"
+CrossMarginOffsetBounded = "forall t: CrossMarginOffset(t) <= MaxOffsetCap(t)"
+SpanWorstLossCovered = "forall t: AccountEquity(t) >= SpanWorstCaseLoss(t)"
+IntradayCallDeadlineRespected = "forall t: MarginCallAgeTicks(t) <= MaxCallGraceTicks(t)"
+LiquidationStepBounded = "forall t: LiquidatedNotional(t) <= MaxLiquidationPerTick(t)"
+PostLiquidationSolvent = "forall t: PostLiquidationEquity(t) >= 0"
+LeverageCeilingRespected = "forall t: GrossNotional(t) <= AccountEquity(t) * MaxLeverageFactor(t)"
+ConcentrationAddOnCovered = "forall t: TotalMarginRequired(t) >= BaseMargin(t) + ConcentrationAddOn(t)"

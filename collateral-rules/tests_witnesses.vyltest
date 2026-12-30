@@ -1,0 +1,53 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/collateral-rules`.
+
+use std::decimal
+use std::stats
+use src::lib
+
+branch top_up_collateral(add_mv: Int, add_eff: Int, new_ltv: Int) {
+  commit ~> CollateralMarketValue(t + 1) = CollateralMarketValue(t) + add_mv
+  commit ~> EffectiveCollateral(t + 1) = EffectiveCollateral(t) + add_eff
+  commit ~> CurrentLtvBps(t + 1) = new_ltv
+  revert ~> CollateralMarketValue(t + 1) = CollateralMarketValue(t)
+  revert ~> EffectiveCollateral(t + 1) = EffectiveCollateral(t)
+  revert ~> CurrentLtvBps(t + 1) = CurrentLtvBps(t)
+}
+
+test witness_temporal_collateral_top_up {
+  top_up_collateral(5000, 4500, 5000)
+  assert CollateralMarketValue(1) == 20000
+  assert EffectiveCollateral(1) == 18000
+  assert CurrentLtvBps(1) == 5000
+}
+
+test witness_haircuts_oc_and_ltv {
+  let hc = dynamic_haircut_bps(500, [0.01, -0.01, 0.02, -0.02], 2.0)
+  assert hc >= 500 && hc <= 9500
+
+  let pos = CollateralPosition {
+    tier: CollateralTier::InvestmentGradeBond,
+    market_value: decimal_cents(200000),
+    haircut_bps: 500,
+    debt_notional: decimal_cents(100000),
+    min_oc_bps: 12500,
+    max_ltv_bps: 8000,
+    wrong_way_corr_bps: 2000,
+    rehypothecated: decimal_cents(100000),
+  }
+  assert over_collateralization_ok(pos)
+  assert ltv_bps(pos.debt_notional, pos.market_value) == 5000
+  let st_ok = match liquidation_status(pos) {
+    LiquidationState::Healthy => true,
+    LiquidationState::MarginCall => false,
+    LiquidationState::Liquidatable => false,
+  }
+  assert st_ok
+  assert wrong_way_risk_ok(decimal_cents(20000), decimal_cents(200000), 1500, 2000)
+  assert rehypothecation_legal(decimal_cents(200000), decimal_cents(200000), 14000)
+  assert substitution_legal(
+    decimal_cents(100000),
+    CollateralTier::EquityLargeCap,
+    decimal_cents(100000),
+    CollateralTier::SovereignCash,
+  )
+}

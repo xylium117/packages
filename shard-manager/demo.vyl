@@ -1,0 +1,25 @@
+/// Demonstration of `@veyll/shard-manager` splitting, merging, hot-key isolation & rack-aware placement.
+
+use std::collections
+use src::lib
+
+test demo_shard_manager {
+  let c = new_shard_cluster(3, 5000)
+  let c = add_storage_node(c, StorageNode { node_id: "n1", rack_id: "rack-a", capacity_gb: 1000, used_gb: 200, qps_load: 1200 })
+  let c = add_storage_node(c, StorageNode { node_id: "n2", rack_id: "rack-b", capacity_gb: 1000, used_gb: 150, qps_load: 300 })
+  let c = add_storage_node(c, StorageNode { node_id: "n3", rack_id: "rack-c", capacity_gb: 1000, used_gb: 100, qps_load: 200 })
+
+  let reps = plan_rack_aware_replicas(c, 0)
+  assert len(reps) == 3
+  let c = add_shard(c, ShardRange {
+    shard_id: "s0",
+    start_key: 0,
+    end_key: 1000,
+    qps: 8000,
+    size_gb: 40,
+    replicas: reps,
+    hot_isolated: false,
+  })
+  let c = mitigate_hot_key(c, 420)
+  assert len(c.shards) == 3
+}

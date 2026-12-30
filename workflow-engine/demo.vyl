@@ -1,0 +1,22 @@
+/// Demonstration of `@veyll/workflow-engine` durable sagas, timers, signals & replay.
+
+use std::collections
+use src::lib
+
+test demo_workflow_engine {
+  let wf = new_workflow("order-saga-42")
+  let wf = add_saga_step(wf, "reserve-inv", "ReserveInventory", "ReleaseInventory", [])
+  let wf = add_saga_step(wf, "charge-card", "ChargePayment", "RefundPayment", ["reserve-inv"])
+  let wf = add_saga_step(wf, "ship-order", "CreateShipment", "CancelShipment", ["charge-card"])
+
+  let wf = execute_next_step(wf, 100)
+  let wf = execute_next_step(wf, 200)
+  let wf = register_timer(wf, "fraud-hold", 500, 250)
+  let wf = poll_due_timers(wf, 550)
+  let wf = trigger_compensation(wf, "carrier-unavailable", 600)
+
+  let ok = replay_history_deterministic(wf.history)
+  assert ok
+  assert wf.phase == "compensated"
+  assert len(wf.history) == 6
+}

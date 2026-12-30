@@ -1,0 +1,29 @@
+/// Runnable example for `@veyll/risk-var` — Parametric, Monte Carlo VaR/ES & factor stress.
+
+use src::lib
+
+fn main() : Int {
+  let weights = [0.6, 0.4]
+  let cov = [
+  [0.0004, 0.0001],
+  [0.0001, 0.000225],
+  ]
+  let p_var = match parametric_var_es(1000000.0, weights, cov, true) {
+    Option::Some(r) => r,
+    Option::None => RiskMetrics { var_loss: 0.0, es_loss: 0.0, confidence: 0.99, sample_count: 0 },
+  }
+  assert p_var.es_loss >= p_var.var_loss
+
+  let mc = match monte_carlo_var_es(1000000.0, 0.05, 0.20, 10, 200, 42, 0.95) {
+    Option::Some(r) => r,
+    Option::None => RiskMetrics { var_loss: 0.0, es_loss: 0.0, confidence: 0.95, sample_count: 0 },
+  }
+  assert mc.es_loss >= mc.var_loss
+
+  let stress = match run_factor_stress(1, 1000000.0, [0.8, 0.3], [-0.15, -0.10]) {
+    Option::Some(s) => s,
+    Option::None => StressResult { scenario_id: 0, portfolio_pnl: 0.0, loss_pct: 0.0 },
+  }
+  assert stress.portfolio_pnl < 0.0
+  return 0
+}

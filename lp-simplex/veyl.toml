@@ -1,0 +1,15 @@
+[package]
+name = "@veyll/lp-simplex"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic two-phase and revised Simplex LP solver with Bland's anti-cycling rule and duality certificates"
+license = "MIT OR Apache-2.0"
+keywords = ["linear-programming", "simplex", "revised-simplex", "blands-rule", "duality"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NonNegativePivots = "forall t: SimplexPivots(t) >= 0"
+ValidPhase = "forall t: SimplexPhase(t) >= 1 && SimplexPhase(t) <= 2"

@@ -1,0 +1,93 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/conservation`.
+
+use std::decimal
+use std::temporal
+use src::lib
+
+branch valid_closed_transfer(amt: Int) {
+  commit ~> Inflow(t + 1) = Inflow(t) + amt
+  commit ~> Outflow(t + 1) = Outflow(t) + amt
+  commit ~> TickDelta(t + 1) = amt
+  revert ~> Inflow(t + 1) = Inflow(t)
+  revert ~> Outflow(t + 1) = Outflow(t)
+  revert ~> TickDelta(t + 1) = TickDelta(t)
+}
+
+branch valid_mint_op(amt: Int) {
+  commit ~> OpenSupplyPrev(t + 1) = OpenSupply(t)
+  commit ~> Minted(t + 1) = amt
+  commit ~> Burned(t + 1) = 0
+  commit ~> OpenSupply(t + 1) = OpenSupply(t) + amt
+  revert ~> OpenSupplyPrev(t + 1) = OpenSupplyPrev(t)
+  revert ~> Minted(t + 1) = 0
+  revert ~> Burned(t + 1) = 0
+  revert ~> OpenSupply(t + 1) = OpenSupply(t)
+}
+
+test witness_temporal_conservation_and_mint {
+  valid_closed_transfer(200)
+  assert Inflow(1) == Outflow(1) + RetainedDelta(1)
+  assert TickDelta(1) <= MaxTickDelta(1)
+
+  valid_mint_op(1500)
+  assert OpenSupply(2) == OpenSupplyPrev(2) + Minted(2) - Burned(2)
+  assert Minted(2) <= MaxMintCap(2)
+}
+
+test witness_closed_and_open_flows {
+  let before = [decimal_cents(50000), decimal_cents(30000), decimal_cents(20000)]
+  let after = [decimal_cents(45000), decimal_cents(35000), decimal_cents(20000)]
+  assert closed_flow_conserved(before, after)
+
+  assert open_flow_conserved(
+    decimal_cents(100000),
+    decimal_cents(25000),
+    decimal_cents(10000),
+    decimal_cents(115000),
+  )
+}
+
+test witness_multi_asset_and_mint_burn {
+  let b = [
+    AssetLeg { asset_id: 1, balance: decimal_cents(60000) },
+    AssetLeg { asset_id: 2, balance: decimal_cents(40000) },
+  ]
+  let a = [
+    AssetLeg { asset_id: 1, balance: decimal_cents(25000) },
+    AssetLeg { asset_id: 1, balance: decimal_cents(35000) },
+    AssetLeg { asset_id: 2, balance: decimal_cents(40000) },
+  ]
+  assert multi_asset_supply_valid(b, a, 1)
+  assert multi_asset_supply_valid(b, a, 2)
+
+  let op = MintBurnOp {
+    role: AuthRole::Treasury,
+    prev_supply: decimal_cents(100000),
+    mint_amount: decimal_cents(20000),
+    burn_amount: decimal_cents(5000),
+    max_mint_cap: decimal_cents(50000),
+    next_supply: decimal_cents(115000),
+  }
+  assert mint_burn_authorized(op)
+}
+
+test witness_slippage_dust_and_continuity {
+  let q = SlippageQuote {
+    expected_amount: decimal_cents(100000),
+    actual_amount: decimal_cents(99600),
+    max_slippage_bps: 50,
+  }
+  assert slippage_within_envelope(q)
+
+  assert split_conserves_exact(decimal_cents(10000), 3)
+  let dist = DustDistribution {
+    total: decimal_cents(10000),
+    allocations: [decimal_cents(3333), decimal_cents(3333), decimal_cents(3333)],
+    max_dust_mantissa: 1,
+  }
+  assert dust_envelope_valid(dist)
+
+  assert tick_delta_continuous([100, 140, 120, 150, 180], 50)
+  assert paired_supply_conserved([600, 550, 700], [400, 450, 300], 1000)
+  assert window_flow_bounded([10, -20, 15, -5, 30], 0, 3, 50)
+}

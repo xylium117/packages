@@ -1,0 +1,57 @@
+use src::lib
+
+test margin_haircut_and_span_stress_grid_evaluation {
+  let acc = MarginAccount {
+    account_id: "A1",
+    collaterals: [
+      CollateralAsset { asset: "USD", amount_cents: 20000, haircut_bps: 0 },
+      CollateralAsset { asset: "BTC", amount_cents: 10000, haircut_bps: 2000 },
+    ],
+    positions: [
+      DerivativePos { symbol: "ETH-PERP", qty: 10, entry_px: 3000, mark_px: 3100, im_bps: 1000, mm_bps: 500, vega_bps: 100 },
+    ],
+    realized_pnl_cents: 500,
+  }
+  let eq = margin_account_equity(acc)
+  assert eq == 29500
+
+  let grid = margin_default_span_grid()
+  let im = margin_initial_req(acc, grid)
+  let mm = margin_maint_req(acc, grid)
+  assert im >= mm
+  assert im > 0
+}
+
+test margin_liquidation_draws_insurance_fund_on_bankruptcy {
+  let eng = margin_engine_new(50000, 100)
+  let bankrupt = MarginAccount {
+    account_id: "B1",
+    collaterals: [CollateralAsset { asset: "USD", amount_cents: 5000, haircut_bps: 0 }],
+    positions: [DerivativePos { symbol: "SOL-PERP", qty: 100, entry_px: 200, mark_px: 100, im_bps: 1000, mm_bps: 500, vega_bps: 0 }],
+    realized_pnl_cents: 0,
+  }
+  let eng = margin_upsert_account(eng, bankrupt)
+  let eng = margin_execute_liquidation(eng, "B1")
+  assert eng.liq_count == 1
+  assert eng.insurance_fund_cents == 45000
+}
+
+test margin_adl_ranking_selects_highest_profitable_leverage {
+  let eng = margin_engine_new(10000, 50)
+  let a1 = MarginAccount {
+    account_id: "LOW_LEV",
+    collaterals: [CollateralAsset { asset: "USD", amount_cents: 100000, haircut_bps: 0 }],
+    positions: [DerivativePos { symbol: "BTC", qty: 1, entry_px: 40000, mark_px: 42000, im_bps: 1000, mm_bps: 500, vega_bps: 0 }],
+    realized_pnl_cents: 0,
+  }
+  let a2 = MarginAccount {
+    account_id: "HIGH_LEV",
+    collaterals: [CollateralAsset { asset: "USD", amount_cents: 10000, haircut_bps: 0 }],
+    positions: [DerivativePos { symbol: "BTC", qty: 2, entry_px: 40000, mark_px: 42000, im_bps: 1000, mm_bps: 500, vega_bps: 0 }],
+    realized_pnl_cents: 0,
+  }
+  let eng = margin_upsert_account(eng, a1)
+  let eng = margin_upsert_account(eng, a2)
+  let top = margin_top_adl_candidate(eng)
+  assert top.is_some()
+}

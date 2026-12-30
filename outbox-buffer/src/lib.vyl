@@ -1,0 +1,379 @@
+/// `@veyll/outbox-buffer` — Transactional Outbox Dispatcher (Strand).
+///
+/// Implements append-only transactional outbox buffering with strict per-partition
+/// ordering, bounded batch draining, exponential retry backoff, ack/nack tracking,
+/// dead-lettering, and monotonic replay checkpoints.
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state OutboxPending(t) : Int = 0
+state OutboxAcked(t) : Int = 0
+state OutboxDeadLetter(t) : Int = 0
+state ReplayCheckpoint(t) : Int = 0
+
+constraint NonNegativePending {
+  forall t: OutboxPending(t) >= 0
+}
+
+constraint NonNegativeAcked {
+  forall t: OutboxAcked(t) >= 0
+}
+
+constraint NonNegativeDeadLetter {
+  forall t: OutboxDeadLetter(t) >= 0
+}
+
+constraint MonotonicCheckpoint {
+  forall t: ReplayCheckpoint(t) >= 0
+}
+
+branch enqueue_outbox(count: Int) {
+  commit ~> OutboxPending(t + 1) = OutboxPending(t) + count
+  revert ~> OutboxPending(t + 1) = OutboxPending(t)
+}
+
+branch ack_outbox(count: Int, next_seq: Int) {
+  commit ~> OutboxPending(t + 1) = OutboxPending(t) - count
+  commit ~> OutboxAcked(t + 1) = OutboxAcked(t) + count
+  commit ~> ReplayCheckpoint(t + 1) = next_seq
+  revert ~> OutboxPending(t + 1) = OutboxPending(t)
+  revert ~> OutboxAcked(t + 1) = OutboxAcked(t)
+  revert ~> ReplayCheckpoint(t + 1) = ReplayCheckpoint(t)
+}
+
+branch dead_letter_outbox(count: Int) {
+  commit ~> OutboxPending(t + 1) = OutboxPending(t) - count
+  commit ~> OutboxDeadLetter(t + 1) = OutboxDeadLetter(t) + count
+  revert ~> OutboxPending(t + 1) = OutboxPending(t)
+  revert ~> OutboxDeadLetter(t + 1) = OutboxDeadLetter(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum RecordStatus {
+  Pending,
+  InFlight,
+  Acked,
+  DeadLetter,
+}
+
+pub struct OutboxRecord {
+  seq: Int,
+  partition_key: String,
+  payload_hash: String,
+  status: RecordStatus,
+  attempts: Int,
+  next_retry_tick: Int,
+  created_tick: Int,
+}
+
+pub struct OutboxBuffer {
+  records: List<OutboxRecord>,
+  next_seq: Int,
+  max_attempts: Int,
+  base_backoff: Int,
+  max_backoff: Int,
+  checkpoint_seq: Int,
+  acked_count: Int,
+  dlq_count: Int,
+}
+
+// ── Core Outbox Operations ─────────────────────────────────────────────────
+
+/// Construct a new empty `OutboxBuffer`.
+pub fn outbox_new(max_attempts: Int, base_backoff: Int, max_backoff: Int) : OutboxBuffer {
+  let safe_base = max(1, base_backoff)
+  return OutboxBuffer {
+    records: [],
+    next_seq: 1,
+    max_attempts: max(1, max_attempts),
+    base_backoff: safe_base,
+    max_backoff: max(safe_base, max_backoff),
+    checkpoint_seq: 0,
+    acked_count: 0,
+    dlq_count: 0,
+  }
+}
+
+/// Append a new record to the transactional outbox, returning `(next_buffer, assigned_seq)`.
+pub fn outbox_append(
+ob: OutboxBuffer,
+partition_key: String,
+payload: String,
+tick: Int
+) : (OutboxBuffer, Int) {
+  let seq = ob.next_seq
+  let rec = OutboxRecord {
+    seq: seq,
+    partition_key: partition_key,
+    payload_hash: blake3_str(payload),
+    status: RecordStatus::Pending,
+    attempts: 0,
+    next_retry_tick: max(0, tick),
+    created_tick: max(0, tick),
+  }
+  let next_ob = OutboxBuffer {
+    records: list_push(ob.records, rec),
+    next_seq: seq + 1,
+    max_attempts: ob.max_attempts,
+    base_backoff: ob.base_backoff,
+    max_backoff: ob.max_backoff,
+    checkpoint_seq: ob.checkpoint_seq,
+    acked_count: ob.acked_count,
+    dlq_count: ob.dlq_count,
+  }
+  return (next_ob, seq)
+}
+
+fn is_terminal_status(st: RecordStatus) : Bool {
+  return match st {
+    RecordStatus::Acked => true,
+    RecordStatus::DeadLetter => true,
+    _ => false,
+  }
+}
+
+fn compute_checkpoint(records: List<OutboxRecord>, current_cp: Int) : Int {
+  let cp = current_cp
+  let n = records.len()
+  let contiguous = true
+  for i in 0..n {
+    if contiguous {
+      let rec = records[i]
+      if is_terminal_status(rec.status) {
+        if rec.seq > cp {
+          let cp = rec.seq
+        }
+      } else {
+        let contiguous = false
+      }
+    }
+  }
+  return cp
+}
+
+/// Drain up to `batch_size` eligible records at `now_tick`, preserving strict per-partition ordering.
+/// Any partition with an earlier `Pending` or `InFlight` record blocks later records in that partition.
+pub fn outbox_drain_batch(
+ob: OutboxBuffer,
+batch_size: Int,
+now_tick: Int
+) : (OutboxBuffer, List<OutboxRecord>) {
+  let cap = max(0, batch_size)
+  let blocked = strset_new()
+  let next_records : List<OutboxRecord> = []
+  let batch : List<OutboxRecord> = []
+  let n = ob.records.len()
+
+  for i in 0..n {
+    let rec = ob.records[i]
+    let is_pending = match rec.status {
+      RecordStatus::Pending => true,
+      _ => false,
+    }
+    let is_inflight = match rec.status {
+      RecordStatus::InFlight => true,
+      _ => false,
+    }
+
+    if is_inflight {
+      let blocked = strset_insert(blocked, rec.partition_key)
+      let next_records = list_push(next_records, rec)
+    } else {
+      if is_pending {
+        let key_blocked = strset_contains(blocked, rec.partition_key)
+        let ready = rec.next_retry_tick <= now_tick
+        if !key_blocked && ready && batch.len() < cap {
+          let updated = OutboxRecord {
+            seq: rec.seq,
+            partition_key: rec.partition_key,
+            payload_hash: rec.payload_hash,
+            status: RecordStatus::InFlight,
+            attempts: rec.attempts + 1,
+            next_retry_tick: rec.next_retry_tick,
+            created_tick: rec.created_tick,
+          }
+          let batch = list_push(batch, updated)
+          let next_records = list_push(next_records, updated)
+          let blocked = strset_insert(blocked, rec.partition_key)
+        } else {
+          let blocked = strset_insert(blocked, rec.partition_key)
+          let next_records = list_push(next_records, rec)
+        }
+      } else {
+        let next_records = list_push(next_records, rec)
+      }
+    }
+  }
+
+  let next_ob = OutboxBuffer {
+    records: next_records,
+    next_seq: ob.next_seq,
+    max_attempts: ob.max_attempts,
+    base_backoff: ob.base_backoff,
+    max_backoff: ob.max_backoff,
+    checkpoint_seq: ob.checkpoint_seq,
+    acked_count: ob.acked_count,
+    dlq_count: ob.dlq_count,
+  }
+  return (next_ob, batch)
+}
+
+/// Acknowledge an `InFlight` record by `seq`, advancing the contiguous replay checkpoint.
+pub fn outbox_ack(ob: OutboxBuffer, seq: Int) : (OutboxBuffer, Bool) {
+  let n = ob.records.len()
+  let next_records : List<OutboxRecord> = []
+  let acked = false
+  for i in 0..n {
+    let rec = ob.records[i]
+    if rec.seq == seq {
+      let inflight = match rec.status {
+        RecordStatus::InFlight => true,
+        _ => false,
+      }
+      if inflight {
+        let updated = OutboxRecord {
+          seq: rec.seq,
+          partition_key: rec.partition_key,
+          payload_hash: rec.payload_hash,
+          status: RecordStatus::Acked,
+          attempts: rec.attempts,
+          next_retry_tick: rec.next_retry_tick,
+          created_tick: rec.created_tick,
+        }
+        let next_records = list_push(next_records, updated)
+        let acked = true
+      } else {
+        let next_records = list_push(next_records, rec)
+      }
+    } else {
+      let next_records = list_push(next_records, rec)
+    }
+  }
+
+  if !acked {
+    return (ob, false)
+  }
+
+  let next_cp = compute_checkpoint(next_records, ob.checkpoint_seq)
+  let next_ob = OutboxBuffer {
+    records: next_records,
+    next_seq: ob.next_seq,
+    max_attempts: ob.max_attempts,
+    base_backoff: ob.base_backoff,
+    max_backoff: ob.max_backoff,
+    checkpoint_seq: next_cp,
+    acked_count: ob.acked_count + 1,
+    dlq_count: ob.dlq_count,
+  }
+  return (next_ob, true)
+}
+
+/// Negative-acknowledge an `InFlight` record: schedules exponential retry or moves to `DeadLetter`.
+pub fn outbox_nack(ob: OutboxBuffer, seq: Int, now_tick: Int) : (OutboxBuffer, RecordStatus) {
+  let n = ob.records.len()
+  let next_records : List<OutboxRecord> = []
+  let found = false
+  let result_status = RecordStatus::Pending
+  let dlq_inc = 0
+
+  for i in 0..n {
+    let rec = ob.records[i]
+    if rec.seq == seq {
+      let inflight = match rec.status {
+        RecordStatus::InFlight => true,
+        _ => false,
+      }
+      if inflight {
+        let found = true
+        if rec.attempts >= ob.max_attempts {
+          let updated = OutboxRecord {
+            seq: rec.seq,
+            partition_key: rec.partition_key,
+            payload_hash: rec.payload_hash,
+            status: RecordStatus::DeadLetter,
+            attempts: rec.attempts,
+            next_retry_tick: rec.next_retry_tick,
+            created_tick: rec.created_tick,
+          }
+          let next_records = list_push(next_records, updated)
+          let result_status = RecordStatus::DeadLetter
+          let dlq_inc = 1
+        } else {
+          let exp_shift = min(max(0, rec.attempts - 1), 16)
+          let backoff = min(ob.max_backoff, saturating_mul(ob.base_backoff, pow_int(2, exp_shift)))
+          let updated = OutboxRecord {
+            seq: rec.seq,
+            partition_key: rec.partition_key,
+            payload_hash: rec.payload_hash,
+            status: RecordStatus::Pending,
+            attempts: rec.attempts,
+            next_retry_tick: max(0, now_tick) + backoff,
+            created_tick: rec.created_tick,
+          }
+          let next_records = list_push(next_records, updated)
+          let result_status = RecordStatus::Pending
+        }
+      } else {
+        let next_records = list_push(next_records, rec)
+      }
+    } else {
+      let next_records = list_push(next_records, rec)
+    }
+  }
+
+  if !found {
+    return (ob, RecordStatus::Pending)
+  }
+
+  let next_cp = compute_checkpoint(next_records, ob.checkpoint_seq)
+  let next_ob = OutboxBuffer {
+    records: next_records,
+    next_seq: ob.next_seq,
+    max_attempts: ob.max_attempts,
+    base_backoff: ob.base_backoff,
+    max_backoff: ob.max_backoff,
+    checkpoint_seq: next_cp,
+    acked_count: ob.acked_count,
+    dlq_count: ob.dlq_count + dlq_inc,
+  }
+  return (next_ob, result_status)
+}
+
+/// Return all records with `seq > from_seq` for replay recovery.
+pub fn outbox_replay_from(ob: OutboxBuffer, from_seq: Int) : List<OutboxRecord> {
+  let out : List<OutboxRecord> = []
+  let n = ob.records.len()
+  for i in 0..n {
+    if ob.records[i].seq > from_seq {
+      let out = list_push(out, ob.records[i])
+    }
+  }
+  return out
+}
+
+/// Verify structural invariants of `OutboxBuffer`.
+pub fn outbox_invariants_hold(ob: OutboxBuffer) : Bool {
+  if ob.next_seq < 1 || ob.checkpoint_seq < 0 || ob.checkpoint_seq >= ob.next_seq {
+    return false
+  }
+  if ob.acked_count < 0 || ob.dlq_count < 0 {
+    return false
+  }
+  let n = ob.records.len()
+  for i in 0..n {
+    if ob.records[i].seq < 1 || ob.records[i].attempts < 0 {
+      return false
+    }
+    if i > 0 {
+      if ob.records[i].seq <= ob.records[i - 1].seq {
+        return false
+      }
+    }
+  }
+  return true
+}

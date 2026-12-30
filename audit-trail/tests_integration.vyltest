@@ -1,0 +1,53 @@
+/// Integration tests for `@veyll/audit-trail`.
+
+use src::lib
+
+test legal_hold_blocks_retention_sweep_until_released {
+  let a0 = audit_new()
+  let ap1 = match audit_append(a0, "bob", "WRITE", "case-101/doc", 0, 10, 50) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a0, 0),
+  }
+  let a1 = ap1[0]
+  let s1 = ap1[1]
+  let ap2 = match audit_append(a1, "bob", "WRITE", "temp/log", s1, 20, 50) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a1, 0),
+  }
+  let a2 = ap2[0]
+  let a3 = match audit_place_hold(a2, "hold-101", "case-101/", "Litigation") {
+    Result::Ok(t) => t,
+    Result::Err(_) => a2,
+  }
+  let sw1 = audit_sweep_retention(a3, 100)
+  let a4 = sw1[0]
+  let swept1 = sw1[1]
+  assert swept1 == 1
+  assert !a4.entries[0].purged
+  assert a4.entries[1].purged
+
+  let a5 = match audit_release_hold(a4, "hold-101") {
+    Result::Ok(t) => t,
+    Result::Err(_) => a4,
+  }
+  let sw2 = audit_sweep_retention(a5, 100)
+  let a6 = sw2[0]
+  let swept2 = sw2[1]
+  assert swept2 == 1
+  assert a6.entries[0].purged
+  assert audit_invariants_hold(a6)
+}
+
+test regulator_export_bundle_verified {
+  let a0 = audit_new()
+  let ap = match audit_append(a0, "sys", "BOOT", "node-1", 0, 1, 1000) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a0, 0),
+  }
+  let a1 = ap[0]
+  let b = match audit_export_bundle(a1, "bundle-01") {
+    Result::Ok(x) => x.verified && x.entry_count == 1,
+    Result::Err(_) => false,
+  }
+  assert b
+}

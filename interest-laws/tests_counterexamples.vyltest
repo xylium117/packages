@@ -1,0 +1,57 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/interest-laws`.
+
+use std::decimal
+use std::time
+use src::lib
+
+branch adversarial_usury_rate(extra: Int) {
+  commit ~> NominalRateBps(t + 1) = MaxUsuryRateBps(t) + extra
+  revert ~> NominalRateBps(t + 1) = NominalRateBps(t)
+}
+
+branch adversarial_negative_amortization(shortfall: Int) {
+  commit ~> ScheduledPayment(t + 1) = AccruedInterest(t) - shortfall
+  revert ~> ScheduledPayment(t + 1) = ScheduledPayment(t)
+}
+
+branch adversarial_principal_leak(leak: Int) {
+  commit ~> RemainingPrincipal(t + 1) = RemainingPrincipal(t) + leak
+  revert ~> RemainingPrincipal(t + 1) = RemainingPrincipal(t)
+}
+
+test pruned_interest_violations {
+  adversarial_usury_rate(200)
+  assert NominalRateBps(1) == 500
+  adversarial_negative_amortization(100)
+  assert ScheduledPayment(2) == 2000
+  adversarial_principal_leak(500)
+  assert RemainingPrincipal(3) == 100000
+}
+
+test counterexamples_rate_caps_and_day_count_40 {
+  let spec = RateCapSpec { min_negative_bps: -50, max_usury_bps: 3600 }
+  for k in 1..21 {
+    assert !rate_within_bounds(-50 - k, spec)
+    assert !rate_within_bounds(3600 + k, spec)
+  }
+  let s = DateYMD { year: 2026, month: 6, day: 1 }
+  let e = DateYMD { year: 2026, month: 1, day: 1 }
+  let back = day_count_pair(DayCountConvention::ACT_360, s, e)
+  assert back[0] == 0
+}
+
+test counterexamples_broken_amortization_40 {
+  for k in 1..41 {
+    let bad_rows = [
+      AmortizationRow {
+        period_index: 1,
+        beginning_balance: decimal_cents(100000),
+        scheduled_payment: decimal_cents(52000),
+        interest_component: decimal_cents(2000),
+        principal_component: decimal_cents(50000),
+        ending_balance: decimal_cents(50000 + k),
+      },
+    ]
+    assert !amortization_schedule_valid(decimal_cents(100000), bad_rows)
+  }
+}

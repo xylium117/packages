@@ -1,0 +1,70 @@
+use src::lib
+
+fn corrupt_last_record(log: CompactedLog) : CompactedLog {
+  let seg_idx = log.active_idx
+  let seg = log.segments[seg_idx]
+  let n = seg.records.len()
+  let last = seg.records[n - 1]
+  let bad = LogRecord {
+    offset: last.offset,
+    key: last.key,
+    value: "tampered_payload",
+    kind: last.kind,
+    timestamp_ms: last.timestamp_ms,
+    checksum: last.checksum,
+  }
+  let next_recs = list_set(seg.records, n - 1, bad)
+  let bad_seg = Segment {
+    id: seg.id,
+    base_offset: seg.base_offset,
+    max_bytes: seg.max_bytes,
+    byte_size: seg.byte_size,
+    records: next_recs,
+    sparse_index: seg.sparse_index,
+    index_interval_bytes: seg.index_interval_bytes,
+    bytes_since_index: seg.bytes_since_index,
+    sealed: seg.sealed,
+  }
+  let next_segs = list_set(log.segments, seg_idx, bad_seg)
+  return CompactedLog {
+    segments: next_segs,
+    active_idx: log.active_idx,
+    next_offset: log.next_offset,
+    max_segment_bytes: log.max_segment_bytes,
+    index_interval_bytes: log.index_interval_bytes,
+    tombstone_retention_ms: log.tombstone_retention_ms,
+    total_bytes: log.total_bytes,
+    corrupt_tail_trimmed: log.corrupt_tail_trimmed,
+  }
+}
+
+test pruned_negative_bytes_and_offset {
+  append_record(-50)
+  assert TotalBytes(1) == 0
+}
+
+test adversarial_crash_recovery_trims_corrupt_tail {
+  let log = new_compacted_log(512, 64, 5000)
+  let log = append_kv(log, "a", "1", 100)
+  let log = append_kv(log, "b", "2", 200)
+  let log = append_kv(log, "c", "3", 300)
+
+  let corrupted = corrupt_last_record(log)
+  let recovered = recover_log(corrupted)
+  assert recovered.corrupt_tail_trimmed == 1
+  assert recovered.next_offset == 2
+  assert lookup_key(recovered, "c").is_none()
+  assert lookup_key(recovered, "b").is_some()
+}
+
+test adversarial_out_of_range_and_empty_compaction {
+  let log = new_compacted_log(256, 32, 1000)
+  let res = compact(log, 5000)
+  let compacted = res[0]
+  let stats = res[1]
+  assert stats.records_before == 0
+  assert stats.records_after == 0
+  assert compacted.total_bytes == 0
+  assert lookup_offset(log, -1).is_none()
+  assert lookup_offset(log, 99).is_none()
+}

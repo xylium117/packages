@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x7ba4ce2f7a8728c7fb5c3380befe4c27b229c482296610d8aac713cea0e302f1",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "BackwardPasses",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xea336a45841cbf891b0ce46b6e12bbd383c680e22212c28d4252d891a7a620a1",
+  "proof": {
+    "key": "BackwardPasses",
+    "siblings": [
+      [
+        true,
+        1,
+        [
+          106,
+          157,
+          26,
+          211,
+          181,
+          144,
+          3,
+          77,
+          123,
+          56,
+          18,
+          197,
+          227,
+          48,
+          10,
+          181,
+          155,
+          90,
+          173,
+          17,
+          133,
+          106,
+          229,
+          14,
+          31,
+          81,
+          43,
+          208,
+          36,
+          89,
+          70,
+          223
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x1f2a737ae60654a6a3bdfcc2452f92ac8b52011750a327534bb300dd53a208fc"
+}

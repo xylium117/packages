@@ -1,0 +1,36 @@
+/// Adversarial & Pruning Suite (✕ PRUNED) for `@veyll/risk-var`.
+
+use src::lib
+
+test pruned_incoherent_es_and_basel_floor_breach {
+  // ES < VaR violates EsDominatesVar -> pruned
+  record_risk_measure(400, 300)
+  assert RiskTick(1) == 0
+  assert VarBps(1) == 0
+
+  // Basel multiplier < 3.0x (30000 bps) violates BaselFloorEnforced -> pruned
+  record_backtest_result(1, 25000)
+  assert BaselMultiplierBps(2) == 30000
+}
+
+test adversarial_invalid_inputs_and_red_zone_backtest {
+  // Too few samples or out-of-range confidence rejected
+  assert historical_var_es([10.0], 0.95).is_none()
+  assert historical_var_es([10.0, -10.0], 1.05).is_none()
+
+  // Non-square covariance matrix rejected
+  assert parametric_var_es(100000.0, [0.5, 0.5], [[0.01]], false).is_none()
+
+  // Too few MC paths rejected
+  assert monte_carlo_var_es(100000.0, 0.05, 0.2, 10, 5, 1, 0.95).is_none()
+
+  // 100% exceptions -> Red zone with 4.0x multiplier
+  let bad_pnl = [-50.0, -50.0, -50.0, -50.0, -50.0]
+  let tiny_var = [10.0, 10.0, 10.0, 10.0, 10.0]
+  let bt = match backtest_var_basel(bad_pnl, tiny_var) {
+    Option::Some(r) => r,
+    Option::None => BacktestReport { observations: 0, exceptions: 0, exception_rate: 0.0, zone: BaselZone::Green, multiplier: 0.0 },
+  }
+  assert bt.exceptions == 5
+  assert bt.multiplier == 4.0
+}

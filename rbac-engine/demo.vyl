@@ -1,0 +1,25 @@
+use src::lib
+
+pub fn run_demo() : Int {
+  let pol = new_rbac_policy()
+  let r1 = add_role(pol, "viewer", [perm_key("ledger", "read")], [])
+  let pol = r1.policy
+  let r2 = add_role(pol, "auditor", [perm_key("audit", "export")], ["viewer"])
+  let pol = r2.policy
+  let r3 = add_role(pol, "treasurer", [perm_key("ledger", "transfer")], [])
+  let pol = r3.policy
+
+  let pol = add_sod_rule(pol, "auditor", "treasurer", false)
+  let g1 = grant_role(pol, "alice", "auditor", 1000, 50000)
+  let pol = g1.policy
+
+  let d1 = evaluate_access(pol, "alice", [], "ledger", "read", 2000)
+  if d1.allowed {
+    return 1
+  }
+  return 0
+}
+
+test demo_rbac_engine {
+  assert run_demo() == 1
+}

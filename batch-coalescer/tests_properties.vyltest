@@ -1,0 +1,75 @@
+use src::lib
+
+test property_dual_trigger_byte_and_count_flush {
+  let cfg = new_coalescer_config(2, 4, 100, 50, 6, 8)
+  let c = new_coalescer(cfg)
+
+  let r1 = enqueue(c, 0, 30, "m0", 10)
+  assert r1[1].is_none()
+  let r2 = enqueue(r1[0], 1, 30, "m1", 11)
+  assert r2[1].is_none()
+  let r3 = enqueue(r2[0], 2, 30, "m2", 12)
+  assert r3[1].is_some()
+
+  let r4 = enqueue(r3[0], 3, 120, "m3_big", 15)
+  assert match r4[1] {
+    Option::Some(batch) => {
+      let is_byte = match batch.reason {
+        FlushReason::ByteLimit => true,
+        _ => false,
+      }
+      batch.total_bytes == 120 && is_byte
+    },
+    Option::None => false,
+  }
+
+  assert verify_flush_ordering(r4[0].flushed_history)
+}
+
+test property_tick_deadline_flushes_and_adapts_down {
+  let cfg = new_coalescer_config(2, 6, 1024, 20, 8, 10)
+  let c0 = new_coalescer(cfg)
+  let initial_target = c0.current_target_count
+
+  let r1 = enqueue(c0, 0, 10, "a", 100)
+  assert r1[1].is_none()
+
+  let t1 = tick(r1[0], 119)
+  assert t1[1].is_none()
+
+  let t2 = tick(t1[0], 120)
+  assert match t2[1] {
+    Option::Some(batch) => {
+      let is_tick = match batch.reason {
+        FlushReason::TickDeadline => true,
+        _ => false,
+      }
+      batch.items.len() == 1 && is_tick
+    },
+    Option::None => false,
+  }
+  assert t2[0].current_target_count < initial_target
+}
+
+test property_backpressure_transitions {
+  let cfg = new_coalescer_config(4, 10, 10000, 100, 3, 5)
+  let c0 = new_coalescer(cfg)
+  let r1 = enqueue(c0, 0, 10, "1", 1)
+  let r2 = enqueue(r1[0], 1, 10, "2", 2)
+  let r3 = enqueue(r2[0], 2, 10, "3", 3)
+
+  let bp1 = r1[2]
+  let bp2 = r2[2]
+  let bp3 = r3[2]
+  assert match bp1 { BackpressureSignal::Open => true, BackpressureSignal::SoftThrottle => false, BackpressureSignal::HardPause => false }
+  assert match bp2 { BackpressureSignal::Open => true, BackpressureSignal::SoftThrottle => false, BackpressureSignal::HardPause => false }
+  assert match bp3 { BackpressureSignal::Open => false, BackpressureSignal::SoftThrottle => true, BackpressureSignal::HardPause => false }
+}
+
+test witness_reversible_coalescer_branches {
+  enqueue_item(64)
+  flush_batch(1, 64)
+  assert PendingCount(2) == 0
+  assert PendingBytes(2) == 0
+  assert NextBatchId(2) == 1
+}

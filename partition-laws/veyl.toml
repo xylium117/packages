@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/partition-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Network partition laws: split-brain impossibility, minority read-only degradation, asymmetric-partition detection, fencing isolation, and quorum-heal convergence."
+license = "MIT OR Apache-2.0"
+keywords = ["partition", "split-brain", "quorum", "fencing", "lease", "distributed"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NoSplitBrainWriters = "forall t: PrimaryWritable(t) <= 1"
+MinorityReadOnly = "forall t: MinorityWrites(t) == 0"
+QuorumIntersectionNonEmpty = "forall t: (2 * QuorumThreshold(t)) > TotalNodes(t)"
+FencingTokenMonotonic = "forall t: ActiveFenceToken(t) > StaleFenceToken(t)"
+AtMostOneActiveLease = "forall t: ActiveLeaseCount(t) <= 1"
+QuorumHealConverged = "forall t: DivergentReplicasAfterHeal(t) == 0"

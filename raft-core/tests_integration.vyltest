@@ -1,0 +1,45 @@
+/// Integration tests (● VERIFIED) for `@veyll/raft-core`.
+
+use src::lib
+
+test integration_prevote_election_replication_and_snapshot {
+  let n0 = raft_node_new(1, [1, 2, 3, 4, 5])
+  let n1 = start_pre_vote(n0)
+  let n2 = receive_pre_vote(n1, 2, true)
+  let n3 = receive_pre_vote(n2, 3, true)
+  assert n3.current_term == 1
+
+  let n4 = receive_vote(n3, 2, 1, true)
+  let n5 = receive_vote(n4, 3, 1, true)
+  let is_ldr = match n5.role { NodeRole::Leader => true, _ => false }
+  assert is_ldr
+
+  let n6 = match leader_append(n5, 10, false) { Option::Some(x) => x, Option::None => n5 }
+  let n7 = match leader_append(n6, 20, false) { Option::Some(x) => x, Option::None => n6 }
+  let n8 = match leader_advance_commit(n7, [1, 2, 3], 2) { Option::Some(x) => x, Option::None => n7 }
+  assert n8.commit_index == 2
+
+  let n9 = match compact_log_to_snapshot(n8, 1) { Option::Some(x) => x, Option::None => n8 }
+  assert n9.snapshot_index == 1
+  assert len(n9.log) == 1
+}
+
+test integration_joint_consensus_and_read_index {
+  let n0 = raft_node_new(1, [1, 2, 3])
+  let n1 = start_pre_vote(n0)
+  let n2 = receive_pre_vote(n1, 2, true)
+  let n3 = receive_vote(n2, 2, 1, true)
+
+  // Enter C_old,new with new cluster [3, 4, 5, 6, 7]
+  let n4 = match begin_joint_reconfig(n3, [3, 4, 5, 6, 7]) { Option::Some(x) => x, Option::None => n3 }
+  let n5 = match leader_append(n4, 99, true) { Option::Some(x) => x, Option::None => n4 }
+  // Needs majority in BOTH old [1,2,3] and new [3,4,5,6,7]
+  assert leader_advance_commit(n5, [1, 2, 3], 1).is_none()
+  let n6 = match leader_advance_commit(n5, [1, 2, 3, 4, 5], 1) { Option::Some(x) => x, Option::None => n5 }
+  assert n6.commit_index == 1
+
+  let n7 = match finalize_joint_reconfig(n6) { Option::Some(x) => x, Option::None => n6 }
+  assert !n7.config.in_joint
+  let r = read_index_linearizable(n7, [3, 4, 5])
+  assert r.is_some()
+}

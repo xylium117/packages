@@ -1,0 +1,32 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/symplectic`.
+
+use src::lib
+
+test pruned_excessive_energy_drift_or_invalid_step {
+  // Energy drift exceeding MaxDriftMicro (10000) violates SymplecticDriftBounded -> pruned
+  record_integration_step(10, 1000, 50000, 0)
+  assert IntegrationSteps(1) == 0
+
+  // Zero step size violates PositiveStepSize -> pruned
+  record_integration_step(10, 0, 10, 0)
+  assert IntegrationSteps(2) == 0
+
+  // Negative step delta violates NonNegativeSteps -> pruned
+  record_integration_step(-5, 1000, 10, 0)
+  assert IntegrationSteps(3) == 0
+
+  // Phase volume error exceeding MaxVolumeErrorMicro (500) violates JacobianDetPreserved -> pruned
+  record_integration_step(10, 1000, 10, 1000)
+  assert IntegrationSteps(4) == 0
+}
+
+test adversarial_invalid_integration_inputs {
+  // Dimension mismatch for Kepler2D (expects 2D)
+  assert integrate_trajectory(HamiltonianSystem::Kepler2D, IntegratorKind::VelocityVerlet, [1.0], [0.0], 1.0, 0.01, 10).is_none()
+  // Dimension mismatch for 1D HarmonicOscillator (expects 1D)
+  assert integrate_trajectory(HamiltonianSystem::HarmonicOscillator, IntegratorKind::VelocityVerlet, [1.0, 0.0], [0.0, 0.0], 1.0, 0.01, 10).is_none()
+  // Non-positive mass, dt, or steps
+  assert integrate_trajectory(HamiltonianSystem::HarmonicOscillator, IntegratorKind::Leapfrog, [1.0], [0.0], 0.0, 0.01, 10).is_none()
+  assert integrate_trajectory(HamiltonianSystem::HarmonicOscillator, IntegratorKind::Leapfrog, [1.0], [0.0], 1.0, -0.01, 10).is_none()
+  assert integrate_trajectory(HamiltonianSystem::HarmonicOscillator, IntegratorKind::Leapfrog, [1.0], [0.0], 1.0, 0.01, 0).is_none()
+}

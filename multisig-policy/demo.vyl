@@ -1,0 +1,38 @@
+/// Demonstration of `@veyll/multisig-policy` spending tiers, timelocks, delegation, and proof receipts.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let tiers = [
+  SpendingTier { name: "ops", max_amount: 1000, required_m: 2, timelock_ticks: 10 },
+  SpendingTier { name: "treasury", max_amount: 100000, required_m: 3, timelock_ticks: 50 },
+  ]
+  let e0 = ms_new(["alice", "bob", "carol"], tiers)
+  let e1 = match ms_submit_proposal(e0, "tx-1", 500, 100, 200) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e0,
+  }
+  let e2 = match ms_approve(e1, "tx-1", "alice", 101) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e1,
+  }
+  let e3 = match ms_approve(e2, "tx-1", "bob", 102) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e2,
+  }
+  let ep = match ms_execute(e3, "tx-1", 115) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (e3, ProofReceipt { prop_id: "", amount: 0, tier_name: "", executed_at: 0, signer_count: 0, receipt_hash: "" }),
+  }
+  let e4 = ep[0]
+  let rcpt = ep[1]
+  return rcpt.signer_count == 2 && ms_invariants_hold(e4)
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_multisig_policy {
+  assert run_demo()
+}

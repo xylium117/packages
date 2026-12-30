@@ -1,0 +1,42 @@
+/// Adversarial tests for `@veyll/job-scheduler`.
+
+use src::lib
+
+test lease_capacity_exhaustion_and_expiry_reaping {
+  let sched = new_scheduler(1, 1000)
+  let j1 = make_job("a", "* * * * *", 1, [], 5000)
+  let j2 = make_job("b", "* * * * *", 1, [], 5000)
+  let sched = register_job(sched, j1)
+  let sched = register_job(sched, j2)
+
+  let l1 = match grant_worker_lease(sched, "w1", "a", 100) {
+    Option::Some(v) => v,
+    Option::None => WorkerLease { worker_id: "", job_id: "", acquired_ms: 0, expires_ms: 0, fencing_token: 0 },
+  }
+  let sched = commit_lease_and_start(sched, l1, 100)
+
+  // Second worker cannot acquire a lease when max_leases == 1
+  let denied = grant_worker_lease(sched, "w2", "b", 200)
+  assert !denied.is_some()
+
+  // Reap expired lease at t=1200 -> job "a" returns to queued
+  let sched = reap_expired_leases(sched, 1200)
+  assert len(sched.lease_workers) == 0
+  let l2 = grant_worker_lease(sched, "w2", "a", 1200)
+  assert l2.is_some()
+}
+
+test zero_or_negative_backfill_step_is_ignored_safely {
+  let sched = new_scheduler(2, 1000)
+  let sched = schedule_backfill(sched, "j", 0, 100, 0)
+  let sched = schedule_backfill(sched, "j", 0, 100, -10)
+  assert len(sched.backfills) == 0
+}
+
+test missing_dag_dependency_blocks_dispatch {
+  let sched = new_scheduler(2, 1000)
+  let j = make_job("orphan", "0 * * * *", 99, ["nonexistent"], 1000)
+  let sched = register_job(sched, j)
+  let picked = pick_highest_priority_ready(sched, 0)
+  assert !picked.is_some()
+}

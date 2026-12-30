@@ -1,0 +1,105 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/access-policy`.
+
+use std::collections
+use std::graph
+use src::lib
+
+branch valid_permit_within_bounds() {
+  commit ~> ExplicitDeny(t + 1) = 0
+  commit ~> AllowDecision(t + 1) = 1
+  commit ~> GrantedPerms(t + 1) = 2
+  commit ~> RequiredPerms(t + 1) = 3
+  commit ~> DelegationDepth(t + 1) = 2
+  revert ~> ExplicitDeny(t + 1) = 0
+  revert ~> AllowDecision(t + 1) = 0
+  revert ~> GrantedPerms(t + 1) = GrantedPerms(t)
+  revert ~> RequiredPerms(t + 1) = RequiredPerms(t)
+  revert ~> DelegationDepth(t + 1) = DelegationDepth(t)
+}
+
+branch valid_explicit_deny() {
+  commit ~> ExplicitDeny(t + 1) = 1
+  commit ~> AllowDecision(t + 1) = 0
+  revert ~> ExplicitDeny(t + 1) = 0
+  revert ~> AllowDecision(t + 1) = 0
+}
+
+test witness_temporal_policy_states {
+  valid_permit_within_bounds()
+  assert ExplicitDeny(1) * AllowDecision(1) == 0
+  assert GrantedPerms(1) <= RequiredPerms(1)
+  assert DelegationDepth(1) <= MaxDelegationDepth(1)
+  valid_explicit_deny()
+  assert ExplicitDeny(2) * AllowDecision(2) == 0
+}
+
+test witness_rbac_abac_deny_overrides {
+  let roles = strset_insert(strset_insert(strset_new(), "engineer"), "viewer")
+  let ctx = AccessContext {
+    subject: "alice",
+    roles: roles,
+    action: "read",
+    resource: "repo:core",
+    clearance: 3,
+    env: "prod",
+  }
+  let allow_rule = PolicyRule {
+    rule_id: "r1",
+    effect: Effect::Allow,
+    subject_role: "engineer",
+    action: "read",
+    resource: "repo:core",
+    required_clearance: 2,
+    required_env: "prod",
+  }
+  let res = evaluate_policy([allow_rule], ctx)
+  let ok = match res {
+    Decision::Permit => true,
+    _ => false,
+  }
+  assert ok
+}
+
+test witness_least_privilege_and_sod {
+  let req = strset_insert(strset_insert(strset_new(), "read"), "list")
+  let granted = strset_insert(strset_new(), "read")
+  assert check_least_privilege(granted, req)
+  assert strset_len(excess_privileges(granted, req)) == 0
+
+  let assigned = strset_insert(strset_insert(strset_new(), "author"), "viewer")
+  let mutex = [SodPair { role_a: "author", role_b: "auditor" }]
+  assert check_static_sod(assigned, mutex)
+  assert check_dynamic_sod(assigned, mutex)
+}
+
+test witness_dag_hierarchy_delegation_and_rebac {
+  let edges = [
+    RoleEdge { parent_role: "admin", child_role: "editor" },
+    RoleEdge { parent_role: "editor", child_role: "viewer" },
+  ]
+  assert role_hierarchy_acyclic(edges)
+
+  let g = build_role_graph(edges)
+  let rp0 : Map<String, StringSet> = map_empty()
+  let rp1 = map_insert(rp0, "admin", strset_insert(strset_new(), "delete"))
+  let rp2 = map_insert(rp1, "editor", strset_insert(strset_new(), "write"))
+  let rp3 = map_insert(rp2, "viewer", strset_insert(strset_new(), "read"))
+  let eff = effective_role_permissions(g, rp3, "admin")
+  assert strset_contains(eff, "read")
+  assert strset_contains(eff, "write")
+  assert strset_contains(eff, "delete")
+
+  let p_all = strset_insert(strset_insert(strset_new(), "read"), "write")
+  let p_sub = strset_insert(strset_new(), "read")
+  let chain = [
+    DelegationLink { delegator: "alice", delegatee: "bob", delegator_perms: p_all, delegated_perms: p_all },
+    DelegationLink { delegator: "bob", delegatee: "carol", delegator_perms: p_all, delegated_perms: p_sub },
+  ]
+  assert check_delegation_chain(chain, 2)
+  assert no_privilege_escalation(p_sub, p_all)
+
+  let rg0 = graph_new()
+  let rg1 = graph_add_edge(rg0, "user:alice", "group:eng")
+  let rg2 = graph_add_edge(rg1, "group:eng", "doc:spec")
+  assert check_rebac_access(rg2, "user:alice", "doc:spec", "group:eng")
+}

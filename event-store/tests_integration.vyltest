@@ -1,0 +1,58 @@
+/// Integration tests for `@veyll/event-store`.
+
+use src::lib
+
+test append_snapshot_upcast_and_projection {
+  let es0 = es_new()
+  let ap1 = match es_append(es0, "acct-1", 0, "Opened", 1, "owner=alice", "subj-a") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es0, 0),
+  }
+  let es1 = ap1[0]
+  let seq1 = ap1[1]
+  assert seq1 == 1
+  let ap2 = match es_append(es1, "acct-1", 1, "Credited", 1, "amt=50", "subj-a") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es1, 0),
+  }
+  let es2 = ap2[0]
+  let seq2 = ap2[1]
+  assert seq2 == 2
+
+  let es3 = es_save_snapshot(es2, "acct-1", 2, "bal=50")
+  assert es3.snapshots.len() == 1
+
+  let pr1 = es_run_projection(es3, "ledger")
+  let es4 = pr1[0]
+  let proc1 = pr1[1]
+  assert proc1 == 2
+  let pr2 = es_run_projection(es4, "ledger")
+  let es5 = pr2[0]
+  let proc2 = pr2[1]
+  assert proc2 == 0
+
+  let stream = es_read_stream(es5, "acct-1", 1)
+  assert stream.len() == 2
+  let up = match es_upcast_event(stream[0], 2) {
+    Result::Ok(ev) => ev.schema_ver == 2,
+    Result::Err(_) => false,
+  }
+  assert up
+}
+
+test gdpr_crypto_shredding_redacts_payload {
+  let es0 = es_new()
+  let ap = match es_append(es0, "user-9", 0, "SignedUp", 1, "email=a@b.com", "user-9") {
+    Result::Ok(p) => p,
+    Result::Err(_) => (es0, 0),
+  }
+  let es1 = ap[0]
+  let es2 = match es_crypto_shred(es1, "user-9") {
+    Result::Ok(s) => s,
+    Result::Err(_) => es1,
+  }
+  let stream = es_read_stream(es2, "user-9", 1)
+  assert stream.len() == 1
+  assert stream[0].shredded
+  assert stream[0].payload == "[SHREDDED]"
+}

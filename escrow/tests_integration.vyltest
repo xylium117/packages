@@ -1,0 +1,49 @@
+use src::lib
+
+test escrow_milestone_dag_dependency_and_quorum_release {
+  let e = escrow_new("ESC-1", "buyer", "seller", ["arb1"], 10000, 50)
+  let e = escrow_add_milestone(e, "M1", 4000, [], 2)
+  let e = escrow_add_milestone(e, "M2", 6000, ["M1"], 1)
+
+  let e = escrow_approve_milestone(e, "M2", "buyer")
+  let e = escrow_release_milestone(e, "M2")
+  assert e.released_cents == 0
+
+  let e = escrow_approve_milestone(e, "M1", "buyer")
+  let e = escrow_approve_milestone(e, "M1", "arb1")
+  let e = escrow_release_milestone(e, "M1")
+  assert e.released_cents == 4000
+
+  let e = escrow_release_milestone(e, "M2")
+  assert e.released_cents == 10000
+  assert e.locked_cents == 0
+  assert escrow_verify_invariants(e)
+}
+
+test escrow_dispute_arbitration_split_conservation {
+  let e = escrow_new("ESC-2", "b", "s", ["a1", "a2"], 50000, 100)
+  let e = escrow_open_dispute(e, "CASE-1", 50000, 20)
+  assert escrow_is_dispute_frozen(e)
+
+  let e = escrow_resolve_dispute(e, "CASE-1", ArbitrationOutcome::SplitAward, 15000, 35000, 2)
+  assert e.refunded_cents == 15000
+  assert e.released_cents == 35000
+  assert e.locked_cents == 0
+  assert escrow_verify_invariants(e)
+}
+
+test escrow_expiry_auto_refund_and_fx_leg {
+  let e = escrow_new("ESC-3", "b", "s", ["a1"], 25000, 30)
+  let e = escrow_advance_tick(e, 29)
+  let e = escrow_auto_refund_if_expired(e)
+  assert e.locked_cents == 25000
+
+  let e = escrow_advance_tick(e, 1)
+  let e = escrow_auto_refund_if_expired(e)
+  assert e.locked_cents == 0
+  assert e.refunded_cents == 25000
+
+  let fx = FxQuote { base_ccy: "USD", quote_ccy: "GBP", rate_bps: 8000, spread_bps: 50, valid_until_tick: 40 }
+  let res = escrow_apply_fx_leg(10000, fx, 30)
+  assert res.is_some()
+}

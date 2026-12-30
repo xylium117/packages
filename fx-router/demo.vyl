@@ -1,0 +1,31 @@
+/// Demo for `@veyll/fx-router`: multi-hop routing, venue splitting, and slippage guard.
+
+use src::lib
+
+test demo_fx_router {
+  let quotes: List<FxVenueQuote> = [
+  FxVenueQuote { venue_id: "LP-ALPHA", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 921000, fee_bps: 5, available_src: 60000, expiry_ms: 10000 },
+  FxVenueQuote { venue_id: "LP-BETA", src_ccy: "USD", dst_ccy: "EUR", rate_ppm: 919000, fee_bps: 4, available_src: 80000, expiry_ms: 10000 },
+  FxVenueQuote { venue_id: "LP-BRIDGE-1", src_ccy: "USD", dst_ccy: "GBP", rate_ppm: 790000, fee_bps: 2, available_src: 200000, expiry_ms: 10000 },
+  FxVenueQuote { venue_id: "LP-BRIDGE-2", src_ccy: "GBP", dst_ccy: "EUR", rate_ppm: 1170000, fee_bps: 2, available_src: 200000, expiry_ms: 10000 },
+  ]
+
+  let order = FxOrder {
+    order_id: "FX-1001",
+    src_ccy: "USD",
+    dst_ccy: "EUR",
+    amount_src: 100000,
+    benchmark_rate_ppm: 920000,
+    max_slippage_bps: 50,
+    now_ms: 5000,
+  }
+
+  let splits = split_order_across_venues(order, quotes)
+  assert splits.len() == 2
+  assert splits[0].venue_id == "LP-ALPHA"
+  assert splits[0].output_dst > 0
+
+  let multi = find_best_multi_hop_route(order, quotes, 3)
+  assert multi.total_output_dst > 0
+  assert multi.valid
+}

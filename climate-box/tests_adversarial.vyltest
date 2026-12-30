@@ -1,0 +1,18 @@
+use src::lib
+
+test adversarial_extreme_cooling_and_albedo_clamping {
+  let p = default_climate_params()
+  let alb_cold = ice_albedo(200.0, p)
+  let alb_hot = ice_albedo(350.0, p)
+  assert alb_cold == p.albedo_ice
+  assert alb_hot == p.albedo_ocean
+
+  let st0 = initial_climate_state(p)
+  let rep = run_climate_trajectory(st0, p, 0.0, 0.25, 10)
+  assert rep.albedo >= 0.0 && rep.albedo <= 1.0
+  assert rep.energy_drift_rel < 0.00001
+
+  record_climate_step(1, 150000, 200000, 5000, 6200)
+  assert TempSurfaceMilliK(1) >= 150000
+  assert EnergyDriftMicro(1) <= EnergyDriftTolMicro(1)
+}

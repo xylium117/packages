@@ -1,0 +1,78 @@
+use std::hash
+use src::lib
+
+fn build_sample_log() : CompactedLog {
+  let log = new_compacted_log(160, 48, 5000)
+  let log = append_kv(log, "user:1", "alice", 1000)
+  let log = append_kv(log, "user:2", "bob", 1100)
+  let log = append_kv(log, "user:1", "alice_v2", 1200)
+  let log = append_kv(log, "user:3", "carol", 1300)
+  let log = append_kv(log, "user:2", "bob_v2", 1400)
+  let log = append_kv(log, "user:4", "dave", 1500)
+  return log
+}
+
+fn verify_all_offsets_resolvable(log: CompactedLog) : Bool {
+  for i in 0..log.next_offset {
+    let found = lookup_offset(log, i)
+    let ok = match found {
+      Option::Some(rec) => rec.offset == i,
+      Option::None => false,
+    }
+    if !ok {
+      return false
+    }
+  }
+  return true
+}
+
+test property_segment_rotation_and_sparse_lookup {
+  let log = build_sample_log()
+  assert log.segments.len() >= 2
+  assert log.next_offset == 6
+  assert verify_all_offsets_resolvable(log)
+}
+
+test property_key_compaction_keeps_latest_values {
+  let log = build_sample_log()
+  let res = compact(log, 2000)
+  let compacted = res[0]
+  let stats = res[1]
+  assert stats.records_before == 6
+  assert stats.records_after == 4
+  assert stats.bytes_reclaimed > 0
+
+  assert match lookup_key(compacted, "user:1") {
+    Option::Some(rec) => rec.value == "alice_v2",
+    Option::None => false,
+  }
+  assert match lookup_key(compacted, "user:2") {
+    Option::Some(rec) => rec.value == "bob_v2",
+    Option::None => false,
+  }
+}
+
+test property_tombstone_retention_window {
+  let log = new_compacted_log(512, 64, 1000)
+  let log = append_kv(log, "k1", "v1", 100)
+  let log = append_tombstone(log, "k1", 200)
+  let log = append_kv(log, "k2", "v2", 1500)
+  let log = append_tombstone(log, "k2", 1800)
+
+  let res = compact(log, 2000)
+  let compacted = res[0]
+  let stats = res[1]
+  assert stats.tombstones_dropped == 1
+  assert stats.records_after == 1
+  assert lookup_key(compacted, "k1").is_none()
+  assert lookup_key(compacted, "k2").is_none()
+}
+
+test witness_reversible_log_branches {
+  append_record(64)
+  rotate_segment()
+  assert HeadOffset(2) == 1
+  assert TotalBytes(2) == 64
+  assert SegmentCount(2) == 2
+  assert ActiveSegment(2) == 1
+}

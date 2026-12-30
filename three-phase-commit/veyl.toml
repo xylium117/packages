@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/three-phase-commit"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Non-blocking 3PC protocol strand with pre-commit quorum timeouts, coordinator failover, and partition-heal reconciliation."
+license = "MIT OR Apache-2.0"
+keywords = ["3pc", "three-phase-commit", "non-blocking", "quorum", "failover", "partition-heal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+ValidThreePhaseStep = "forall t: ThreePhaseStep(t) >= 0 && ThreePhaseStep(t) <= 4"
+NonNegativePreCommitAcks = "forall t: PreCommitAcks(t) >= 0"
+PositiveCoordEpoch = "forall t: CoordinatorEpoch(t) >= 1"
+CommitRequiresPreCommit = "forall t: ThreePhaseStep(t) != 3 || PreCommitAcks(t) >= 1"

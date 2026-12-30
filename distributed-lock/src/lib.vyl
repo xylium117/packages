@@ -1,0 +1,564 @@
+/// `@veyll/distributed-lock` — Fencing-Token Lock & Semaphore Service (Weave).
+///
+/// Implements:
+/// - Strictly monotonic fencing-token issuance for linearizable storage guards
+/// - Exclusive mutex locks & bounded counting semaphores with lease TTL & renewal
+/// - FIFO wait queues with automatic promotion on release or lease expiration
+/// - Wait-for graph cycle detection (deadlock prevention before queuing)
+/// - Deterministic audit log & state reconstruction replay
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state HoldersInCritical(t) : Int = 0
+state SemaphoreUsed(t) : Int = 0
+state SemaphoreCapacity(t) : Int = 4
+state FencingToken(t) : Int = 0
+state PrevFencingToken(t) : Int = 0
+state WaitGraphCycles(t) : Int = 0
+
+constraint MutualExclusion {
+  forall t: HoldersInCritical(t) <= 1 && HoldersInCritical(t) >= 0
+}
+
+constraint SemaphoreBounded {
+  forall t: SemaphoreUsed(t) >= 0 && SemaphoreUsed(t) <= SemaphoreCapacity(t)
+}
+
+constraint FencingMonotonic {
+  forall t: FencingToken(t) >= PrevFencingToken(t)
+}
+
+constraint DeadlockFreedom {
+  forall t: WaitGraphCycles(t) == 0
+}
+
+branch acquire_mutex_branch(holders: Int, next_fence: Int) {
+  commit ~> HoldersInCritical(t + 1) = holders
+  commit ~> PrevFencingToken(t + 1) = FencingToken(t)
+  commit ~> FencingToken(t + 1) = next_fence
+  revert ~> HoldersInCritical(t + 1) = HoldersInCritical(t)
+  revert ~> PrevFencingToken(t + 1) = PrevFencingToken(t)
+  revert ~> FencingToken(t + 1) = FencingToken(t)
+}
+
+branch acquire_sem_branch(used: Int, cap: Int, next_fence: Int) {
+  commit ~> SemaphoreUsed(t + 1) = used
+  commit ~> SemaphoreCapacity(t + 1) = cap
+  commit ~> PrevFencingToken(t + 1) = FencingToken(t)
+  commit ~> FencingToken(t + 1) = next_fence
+  revert ~> SemaphoreUsed(t + 1) = SemaphoreUsed(t)
+  revert ~> SemaphoreCapacity(t + 1) = SemaphoreCapacity(t)
+  revert ~> PrevFencingToken(t + 1) = PrevFencingToken(t)
+  revert ~> FencingToken(t + 1) = FencingToken(t)
+}
+
+branch record_wait_graph(cycles: Int) {
+  commit ~> WaitGraphCycles(t + 1) = cycles
+  revert ~> WaitGraphCycles(t + 1) = WaitGraphCycles(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum AcquireStatus {
+  Granted,
+  Queued,
+  DeadlockRejected,
+  InvalidRequest,
+}
+
+pub enum AuditKind {
+  Acquired,
+  Renewed,
+  Released,
+  Expired,
+  Promoted,
+}
+
+pub struct LeaseHolder {
+  resource_id: String,
+  client_id: String,
+  fencing_token: Int,
+  expires_at: Int,
+}
+
+pub struct WaitEntry {
+  resource_id: String,
+  client_id: String,
+  ttl: Int,
+}
+
+pub struct AuditEvent {
+  seq: Int,
+  tick: Int,
+  kind: AuditKind,
+  resource_id: String,
+  client_id: String,
+  fencing_token: Int,
+  ttl: Int,
+}
+
+pub struct DeadlockReport {
+  has_cycle: Bool,
+  cycle_count: Int,
+  involved_clients: List<String>,
+}
+
+pub struct LockService {
+  tick: Int,
+  next_fence: Int,
+  next_seq: Int,
+  holders: List<LeaseHolder>,
+  wait_queue: List<WaitEntry>,
+  resource_caps: Map<String, Int>,
+  audit_log: List<AuditEvent>,
+}
+
+pub struct AcquireResult {
+  service: LockService,
+  status: AcquireStatus,
+  fencing_token: Int,
+}
+
+// ── Service Construction & Helpers ────────────────────────────────────────
+
+pub fn lock_service_new() : LockService {
+  return LockService {
+    tick: 0,
+    next_fence: 1,
+    next_seq: 1,
+    holders: [],
+    wait_queue: [],
+    resource_caps: map_empty(),
+    audit_log: [],
+  }
+}
+
+pub fn lock_register_resource(svc: LockService, resource_id: String, max_permits: Int) : Option<LockService> {
+  if resource_id == "" || max_permits <= 0 {
+    return Option::None
+  }
+  return Option::Some(LockService {
+    tick: svc.tick,
+    next_fence: svc.next_fence,
+    next_seq: svc.next_seq,
+    holders: svc.holders,
+    wait_queue: svc.wait_queue,
+    resource_caps: map_insert(svc.resource_caps, resource_id, max_permits),
+    audit_log: svc.audit_log,
+  })
+}
+
+fn get_resource_cap(svc: LockService, resource_id: String) : Int {
+  return match map_get(svc.resource_caps, resource_id) {
+    Option::Some(c) => c,
+    Option::None => 1,
+  }
+}
+
+fn count_resource_holders(holders: List<LeaseHolder>, resource_id: String) : Int {
+  let cnt = 0
+  let n = holders.len()
+  for i in 0..n {
+    if holders[i].resource_id == resource_id {
+      let cnt = cnt + 1
+    }
+  }
+  return cnt
+}
+
+fn is_client_holding(holders: List<LeaseHolder>, resource_id: String, client_id: String) : Bool {
+  let n = holders.len()
+  for i in 0..n {
+    if holders[i].resource_id == resource_id && holders[i].client_id == client_id {
+      return true
+    }
+  }
+  return false
+}
+
+// ── Wait-For Graph Deadlock Detection ─────────────────────────────────────
+
+fn index_of_str(xs: List<String>, target: String) : Int {
+  let n = xs.len()
+  for i in 0..n {
+    if xs[i] == target {
+      return i
+    }
+  }
+  return -1
+}
+
+fn collect_clients(holders: List<LeaseHolder>, waiters: List<WaitEntry>) : List<String> {
+  let nodes : List<String> = []
+  let nh = holders.len()
+  for i in 0..nh {
+    if index_of_str(nodes, holders[i].client_id) < 0 {
+      let nodes = list_push(nodes, holders[i].client_id)
+    }
+  }
+  let nw = waiters.len()
+  for i in 0..nw {
+    if index_of_str(nodes, waiters[i].client_id) < 0 {
+      let nodes = list_push(nodes, waiters[i].client_id)
+    }
+  }
+  return nodes
+}
+
+/// Detect cycles in wait-for graph (waiter -> current holder of that resource).
+pub fn detect_wait_cycles(holders: List<LeaseHolder>, waiters: List<WaitEntry>) : DeadlockReport {
+  let nodes = collect_clients(holders, waiters)
+  let n = nodes.len()
+  if n == 0 || waiters.len() == 0 {
+    return DeadlockReport { has_cycle: false, cycle_count: 0, involved_clients: [] }
+  }
+  // Build adjacency matrix/list of size n
+  let adj : List<List<Int>> = []
+  for _i in 0..n {
+    let row : List<Int> = []
+    let adj = list_push(adj, row)
+  }
+  let nw = waiters.len()
+  let nh = holders.len()
+  for wi in 0..nw {
+    let w = waiters[wi]
+    let u = index_of_str(nodes, w.client_id)
+    for hi in 0..nh {
+      let h = holders[hi]
+      if h.resource_id == w.resource_id && h.client_id != w.client_id {
+        let v = index_of_str(nodes, h.client_id)
+        if u >= 0 && v >= 0 {
+          let new_adj : List<List<Int>> = []
+          for k in 0..n {
+            if k == u {
+              let new_adj = list_push(new_adj, list_push(adj[k], v))
+            } else {
+              let new_adj = list_push(new_adj, adj[k])
+            }
+          }
+          let adj = new_adj
+        }
+      }
+    }
+  }
+
+  // Iterative reachability check for each node u: does u reach u?
+  let cycle_nodes : List<String> = []
+  for start in 0..n {
+    let visited : List<Bool> = []
+    for _k in 0..n {
+      let visited = list_push(visited, false)
+    }
+    let stack : List<Int> = adj[start]
+    let reaches_self = false
+    for _step in 0..(n * n + 1) {
+      if stack.len() > 0 && !reaches_self {
+        let top = stack[stack.len() - 1]
+        // Pop top
+        let next_stack : List<Int> = []
+        for s_i in 0..(stack.len() - 1) {
+          let next_stack = list_push(next_stack, stack[s_i])
+        }
+        let stack = next_stack
+        if top == start {
+          let reaches_self = true
+        } else {
+          if !visited[top] {
+            let next_vis : List<Bool> = []
+            for k in 0..n {
+              if k == top {
+                let next_vis = list_push(next_vis, true)
+              } else {
+                let next_vis = list_push(next_vis, visited[k])
+              }
+            }
+            let visited = next_vis
+            let nbrs = adj[top]
+            for j in 0..nbrs.len() {
+              let stack = list_push(stack, nbrs[j])
+            }
+          }
+        }
+      }
+    }
+    if reaches_self {
+      let cycle_nodes = list_push(cycle_nodes, nodes[start])
+    }
+  }
+
+  let cyc_cnt = cycle_nodes.len()
+  return DeadlockReport {
+    has_cycle: cyc_cnt > 0,
+    cycle_count: cyc_cnt,
+    involved_clients: cycle_nodes,
+  }
+}
+
+// ── Acquire, Renew, Release & Expiration ──────────────────────────────────
+
+pub fn lock_acquire(svc: LockService, resource_id: String, client_id: String, ttl: Int) : AcquireResult {
+  if resource_id == "" || client_id == "" || ttl <= 0 {
+    return AcquireResult { service: svc, status: AcquireStatus::InvalidRequest, fencing_token: 0 }
+  }
+  let cap = get_resource_cap(svc, resource_id)
+  let used = count_resource_holders(svc.holders, resource_id)
+
+  if used < cap && !is_client_holding(svc.holders, resource_id, client_id) {
+    let fence = svc.next_fence
+    let holder = LeaseHolder {
+      resource_id: resource_id,
+      client_id: client_id,
+      fencing_token: fence,
+      expires_at: svc.tick + ttl,
+    }
+    let ev = AuditEvent {
+      seq: svc.next_seq,
+      tick: svc.tick,
+      kind: AuditKind::Acquired,
+      resource_id: resource_id,
+      client_id: client_id,
+      fencing_token: fence,
+      ttl: ttl,
+    }
+    let next_holders = list_push(svc.holders, holder)
+    let ns = LockService {
+      tick: svc.tick,
+      next_fence: fence + 1,
+      next_seq: svc.next_seq + 1,
+      holders: next_holders,
+      wait_queue: svc.wait_queue,
+      resource_caps: svc.resource_caps,
+      audit_log: list_push(svc.audit_log, ev),
+    }
+    return AcquireResult { service: ns, status: AcquireStatus::Granted, fencing_token: fence }
+  }
+
+  // Otherwise check if queuing would create a wait-for cycle
+  let entry = WaitEntry { resource_id: resource_id, client_id: client_id, ttl: ttl }
+  let cand_waiters = list_push(svc.wait_queue, entry)
+  let dl = detect_wait_cycles(svc.holders, cand_waiters)
+  if dl.has_cycle {
+    return AcquireResult { service: svc, status: AcquireStatus::DeadlockRejected, fencing_token: 0 }
+  }
+  let ns = LockService {
+    tick: svc.tick,
+    next_fence: svc.next_fence,
+    next_seq: svc.next_seq,
+    holders: svc.holders,
+    wait_queue: cand_waiters,
+    resource_caps: svc.resource_caps,
+    audit_log: svc.audit_log,
+  }
+  return AcquireResult { service: ns, status: AcquireStatus::Queued, fencing_token: 0 }
+}
+
+pub fn lock_renew(svc: LockService, resource_id: String, client_id: String, fencing_token: Int, extra_ttl: Int) : Option<LockService> {
+  if extra_ttl <= 0 {
+    return Option::None
+  }
+  let found = false
+  let next_holders : List<LeaseHolder> = []
+  let n = svc.holders.len()
+  for i in 0..n {
+    let h = svc.holders[i]
+    if h.resource_id == resource_id && h.client_id == client_id && h.fencing_token == fencing_token {
+      let found = true
+      let next_holders = list_push(next_holders, LeaseHolder {
+        resource_id: h.resource_id,
+        client_id: h.client_id,
+        fencing_token: h.fencing_token,
+        expires_at: svc.tick + extra_ttl,
+      })
+    } else {
+      let next_holders = list_push(next_holders, h)
+    }
+  }
+  if !found {
+    return Option::None
+  }
+  let ev = AuditEvent {
+    seq: svc.next_seq,
+    tick: svc.tick,
+    kind: AuditKind::Renewed,
+    resource_id: resource_id,
+    client_id: client_id,
+    fencing_token: fencing_token,
+    ttl: extra_ttl,
+  }
+  return Option::Some(LockService {
+    tick: svc.tick,
+    next_fence: svc.next_fence,
+    next_seq: svc.next_seq + 1,
+    holders: next_holders,
+    wait_queue: svc.wait_queue,
+    resource_caps: svc.resource_caps,
+    audit_log: list_push(svc.audit_log, ev),
+  })
+}
+
+fn promote_waiters(svc: LockService, resource_id: String) : LockService {
+  let cap = get_resource_cap(svc, resource_id)
+  let used = count_resource_holders(svc.holders, resource_id)
+  if used >= cap {
+    return svc
+  }
+  let promoted = false
+  let next_waiters : List<WaitEntry> = []
+  let next_holders = svc.holders
+  let next_fence = svc.next_fence
+  let next_seq = svc.next_seq
+  let next_log = svc.audit_log
+
+  let nw = svc.wait_queue.len()
+  for i in 0..nw {
+    let w = svc.wait_queue[i]
+    if !promoted && w.resource_id == resource_id {
+      let promoted = true
+      let nh = LeaseHolder {
+        resource_id: w.resource_id,
+        client_id: w.client_id,
+        fencing_token: next_fence,
+        expires_at: svc.tick + w.ttl,
+      }
+      let ev = AuditEvent {
+        seq: next_seq,
+        tick: svc.tick,
+        kind: AuditKind::Promoted,
+        resource_id: w.resource_id,
+        client_id: w.client_id,
+        fencing_token: next_fence,
+        ttl: w.ttl,
+      }
+      let next_holders = list_push(next_holders, nh)
+      let next_log = list_push(next_log, ev)
+      let next_fence = next_fence + 1
+      let next_seq = next_seq + 1
+    } else {
+      let next_waiters = list_push(next_waiters, w)
+    }
+  }
+  return LockService {
+    tick: svc.tick,
+    next_fence: next_fence,
+    next_seq: next_seq,
+    holders: next_holders,
+    wait_queue: next_waiters,
+    resource_caps: svc.resource_caps,
+    audit_log: next_log,
+  }
+}
+
+pub fn lock_release(svc: LockService, resource_id: String, client_id: String, fencing_token: Int) : Option<LockService> {
+  let found = false
+  let next_holders : List<LeaseHolder> = []
+  let n = svc.holders.len()
+  for i in 0..n {
+    let h = svc.holders[i]
+    if h.resource_id == resource_id && h.client_id == client_id && h.fencing_token == fencing_token {
+      let found = true
+    } else {
+      let next_holders = list_push(next_holders, h)
+    }
+  }
+  if !found {
+    return Option::None
+  }
+  let ev = AuditEvent {
+    seq: svc.next_seq,
+    tick: svc.tick,
+    kind: AuditKind::Released,
+    resource_id: resource_id,
+    client_id: client_id,
+    fencing_token: fencing_token,
+    ttl: 0,
+  }
+  let base = LockService {
+    tick: svc.tick,
+    next_fence: svc.next_fence,
+    next_seq: svc.next_seq + 1,
+    holders: next_holders,
+    wait_queue: svc.wait_queue,
+    resource_caps: svc.resource_caps,
+    audit_log: list_push(svc.audit_log, ev),
+  }
+  return Option::Some(promote_waiters(base, resource_id))
+}
+
+pub fn lock_advance_tick(svc: LockService, delta_ticks: Int) : Option<LockService> {
+  if delta_ticks < 0 {
+    return Option::None
+  }
+  let new_tick = svc.tick + delta_ticks
+  let kept_holders : List<LeaseHolder> = []
+  let expired_res : List<String> = []
+  let next_seq = svc.next_seq
+  let next_log = svc.audit_log
+  let n = svc.holders.len()
+  for i in 0..n {
+    let h = svc.holders[i]
+    if h.expires_at <= new_tick {
+      let ev = AuditEvent {
+        seq: next_seq,
+        tick: new_tick,
+        kind: AuditKind::Expired,
+        resource_id: h.resource_id,
+        client_id: h.client_id,
+        fencing_token: h.fencing_token,
+        ttl: 0,
+      }
+      let next_log = list_push(next_log, ev)
+      let next_seq = next_seq + 1
+      let expired_res = list_push(expired_res, h.resource_id)
+    } else {
+      let kept_holders = list_push(kept_holders, h)
+    }
+  }
+  let cur = LockService {
+    tick: new_tick,
+    next_fence: svc.next_fence,
+    next_seq: next_seq,
+    holders: kept_holders,
+    wait_queue: svc.wait_queue,
+    resource_caps: svc.resource_caps,
+    audit_log: next_log,
+  }
+  for j in 0..expired_res.len() {
+    let cur = promote_waiters(cur, expired_res[j])
+  }
+  return Option::Some(cur)
+}
+
+pub fn verify_fencing_token(svc: LockService, resource_id: String, token: Int) : Bool {
+  let n = svc.holders.len()
+  for i in 0..n {
+    let h = svc.holders[i]
+    if h.resource_id == resource_id && h.fencing_token == token && h.expires_at > svc.tick {
+      return true
+    }
+  }
+  return false
+}
+
+/// Deterministic audit replay: verifies strictly monotonic fencing tokens across all events.
+pub fn verify_audit_replay_monotonic(events: List<AuditEvent>) : Bool {
+  let last_fence = 0
+  let n = events.len()
+  for i in 0..n {
+    let ev = events[i]
+    let is_grant = match ev.kind {
+      AuditKind::Acquired => true,
+      AuditKind::Promoted => true,
+      _ => false,
+    }
+    if is_grant {
+      if ev.fencing_token <= last_fence {
+        return false
+      }
+      let last_fence = ev.fencing_token
+    }
+  }
+  return true
+}

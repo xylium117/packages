@@ -1,0 +1,85 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/privacy-laws`.
+
+use std::collections
+use std::time
+use src::lib
+
+branch adversarial_unconsented_process() {
+  commit ~> ProcessingWithoutConsent(t + 1) = 1
+  commit ~> UnconsentedPurposeCount(t + 1) = 1
+  revert ~> ProcessingWithoutConsent(t + 1) = 0
+  revert ~> UnconsentedPurposeCount(t + 1) = 0
+}
+
+branch adversarial_illegal_transfer_and_erasure() {
+  commit ~> IllegalTransferCount(t + 1) = 1
+  commit ~> ResidualErasedCopies(t + 1) = 2
+  revert ~> IllegalTransferCount(t + 1) = 0
+  revert ~> ResidualErasedCopies(t + 1) = 0
+}
+
+test pruned_adversarial_privacy_branches {
+  adversarial_unconsented_process()
+  assert ProcessingWithoutConsent(1) == 0
+  assert UnconsentedPurposeCount(1) == 0
+
+  adversarial_illegal_transfer_and_erasure()
+  assert IllegalTransferCount(2) == 0
+  assert ResidualErasedCopies(2) == 0
+}
+
+test counterexamples_minimization_and_consent_violations {
+  let req = strset_insert(strset_new(), "email")
+  let bloated = strset_insert(strset_insert(strset_new(), "email"), "ssn")
+  assert !check_data_minimization(bloated, req)
+  assert strset_contains(excessive_fields(bloated, req), "ssn")
+
+  let purposes = strset_insert(strset_new(), "billing")
+  assert !check_purpose_limitation("ad-targeting", purposes)
+
+  // Processing before consent
+  let c = ConsentRecord {
+    subject_id: "s1",
+    regime: PrivacyRegime::DPDP,
+    granted: true,
+    withdrawn: true,
+    consented_at: 100,
+    withdrawn_at: 200,
+    retention_until: 500,
+    consented_purposes: purposes,
+  }
+  assert !check_consent_before_process(c, 50)
+  // Processing after withdrawal
+  assert !check_consent_before_process(c, 200)
+  // Expired retention
+  assert !check_retention_bound(100, 100, 200)
+}
+
+test counterexamples_residency_and_erasure_failures {
+  let eu = strset_insert(strset_new(), "eu-west-1")
+  let illegal_tx = TransferRequest {
+    subject_jurisdiction: "EU",
+    target_region: "us-east-1",
+    has_adequacy_or_scc: false,
+    is_strictly_necessary: true,
+  }
+  assert !check_cross_border_residency(illegal_tx, eu)
+
+  let incomplete_erasure = ErasureProof {
+    subject_id: "s1",
+    requested_at: 100,
+    erased_at: 110,
+    residual_copies: 1,
+    backup_tombstoned: true,
+  }
+  assert !verify_erasure_proof(incomplete_erasure, 30)
+
+  let late_erasure = ErasureProof {
+    subject_id: "s1",
+    requested_at: 100,
+    erased_at: 200,
+    residual_copies: 0,
+    backup_tombstoned: true,
+  }
+  assert !verify_erasure_proof(late_erasure, 30)
+}

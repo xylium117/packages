@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/privacy-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "GDPR/CCPA/DPDP data-minimization, purpose-limitation, consent-before-process, cross-border residency bounds, and verifiable right-to-erasure proofs."
+license = "MIT OR Apache-2.0"
+keywords = ["gdpr", "ccpa", "dpdp", "privacy", "consent", "erasure", "residency"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+DataMinimizationEnforced = "forall t: ExcessiveFieldsCount(t) == 0"
+PurposeLimitationEnforced = "forall t: UnconsentedPurposeCount(t) == 0"
+ConsentBeforeProcess = "forall t: ProcessingWithoutConsent(t) == 0"
+RetentionBoundRespected = "forall t: ExpiredRetentionCount(t) == 0"
+CrossBorderResidencyValid = "forall t: IllegalTransferCount(t) == 0"
+RightToErasureVerified = "forall t: ResidualErasedCopies(t) == 0"

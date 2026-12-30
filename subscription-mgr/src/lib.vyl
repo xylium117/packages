@@ -1,0 +1,757 @@
+/// `@veyll/subscription-mgr` — Full Lifecycle SaaS Subscription Engine (Weave).
+///
+/// Composes `@veyll/deadline-rules`, `@core/bitemporal-log`, and `@veyll/ledger`
+/// to enforce:
+/// - Trial creation, expiration, and conversion to active billing
+/// - Prorated upgrades and downgrades across billing cycles
+/// - Subscription pauses, resumes, and grace-window enforcement
+/// - Percentage and fixed-amount coupon redemptions with usage caps
+/// - Deterministic renewal invoicing and jurisdiction tax hooks
+
+use std::collections
+
+// ── Temporal State & Reversible Subscription Transitions ───────────────────
+
+state SubTick(t) : Int = 0
+state ActiveSubs(t) : Int = 0
+state TrialSubs(t) : Int = 0
+state PausedSubs(t) : Int = 0
+state TotalMrrCents(t) : Int = 0
+state TotalTaxCents(t) : Int = 0
+state GraceViolations(t) : Int = 0
+
+constraint MonotonicSubTick {
+  forall t: SubTick(t) >= 0
+}
+
+constraint NonNegativeActiveSubs {
+  forall t: ActiveSubs(t) >= 0
+}
+
+constraint NonNegativeTrialSubs {
+  forall t: TrialSubs(t) >= 0
+}
+
+constraint NonNegativePausedSubs {
+  forall t: PausedSubs(t) >= 0
+}
+
+constraint NonNegativeMrr {
+  forall t: TotalMrrCents(t) >= 0
+}
+
+constraint NonNegativeTax {
+  forall t: TotalTaxCents(t) >= 0
+}
+
+constraint NoGraceViolations {
+  forall t: GraceViolations(t) == 0
+}
+
+branch start_trial(mrr_cents: Int) {
+  commit ~> SubTick(t + 1) = SubTick(t) + 1
+  commit ~> TrialSubs(t + 1) = TrialSubs(t) + 1
+  revert ~> SubTick(t + 1) = SubTick(t)
+  revert ~> TrialSubs(t + 1) = TrialSubs(t)
+}
+
+branch convert_trial(mrr_cents: Int, tax_cents: Int) {
+  commit ~> SubTick(t + 1) = SubTick(t) + 1
+  commit ~> TrialSubs(t + 1) = TrialSubs(t) - 1
+  commit ~> ActiveSubs(t + 1) = ActiveSubs(t) + 1
+  commit ~> TotalMrrCents(t + 1) = TotalMrrCents(t) + mrr_cents
+  commit ~> TotalTaxCents(t + 1) = TotalTaxCents(t) + tax_cents
+  revert ~> SubTick(t + 1) = SubTick(t)
+  revert ~> TrialSubs(t + 1) = TrialSubs(t)
+  revert ~> ActiveSubs(t + 1) = ActiveSubs(t)
+  revert ~> TotalMrrCents(t + 1) = TotalMrrCents(t)
+  revert ~> TotalTaxCents(t + 1) = TotalTaxCents(t)
+}
+
+branch pause_active(mrr_cents: Int) {
+  commit ~> SubTick(t + 1) = SubTick(t) + 1
+  commit ~> ActiveSubs(t + 1) = ActiveSubs(t) - 1
+  commit ~> PausedSubs(t + 1) = PausedSubs(t) + 1
+  commit ~> TotalMrrCents(t + 1) = TotalMrrCents(t) - mrr_cents
+  revert ~> SubTick(t + 1) = SubTick(t)
+  revert ~> ActiveSubs(t + 1) = ActiveSubs(t)
+  revert ~> PausedSubs(t + 1) = PausedSubs(t)
+  revert ~> TotalMrrCents(t + 1) = TotalMrrCents(t)
+}
+
+branch resume_paused(mrr_cents: Int) {
+  commit ~> SubTick(t + 1) = SubTick(t) + 1
+  commit ~> PausedSubs(t + 1) = PausedSubs(t) - 1
+  commit ~> ActiveSubs(t + 1) = ActiveSubs(t) + 1
+  commit ~> TotalMrrCents(t + 1) = TotalMrrCents(t) + mrr_cents
+  revert ~> SubTick(t + 1) = SubTick(t)
+  revert ~> PausedSubs(t + 1) = PausedSubs(t)
+  revert ~> ActiveSubs(t + 1) = ActiveSubs(t)
+  revert ~> TotalMrrCents(t + 1) = TotalMrrCents(t)
+}
+
+branch upgrade_mrr(delta_cents: Int, tax_delta: Int) {
+  commit ~> SubTick(t + 1) = SubTick(t) + 1
+  commit ~> TotalMrrCents(t + 1) = TotalMrrCents(t) + delta_cents
+  commit ~> TotalTaxCents(t + 1) = TotalTaxCents(t) + tax_delta
+  revert ~> SubTick(t + 1) = SubTick(t)
+  revert ~> TotalMrrCents(t + 1) = TotalMrrCents(t)
+  revert ~> TotalTaxCents(t + 1) = TotalTaxCents(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum BillingCycle {
+  Monthly,
+  Annual,
+}
+
+pub enum SubStatus {
+  Trialing,
+  Active,
+  Paused,
+  PastDue,
+  Canceled,
+}
+
+pub enum CouponKind {
+  PercentBps,
+  FixedCents,
+}
+
+pub struct Plan {
+  plan_id: Int,
+  name: String,
+  cycle: BillingCycle,
+  base_price_cents: Int,
+  seat_price_cents: Int,
+  trial_days: Int,
+  cycle_days: Int,
+}
+
+pub struct Coupon {
+  coupon_id: Int,
+  code: String,
+  kind: CouponKind,
+  amount: Int,
+  max_redemptions: Int,
+  redeemed_count: Int,
+  active: Bool,
+}
+
+pub struct TaxRule {
+  jurisdiction_id: Int,
+  rate_bps: Int,
+  tax_on_proration: Bool,
+}
+
+pub struct Invoice {
+  invoice_id: Int,
+  sub_id: Int,
+  period_start: Int,
+  period_end: Int,
+  subtotal_cents: Int,
+  discount_cents: Int,
+  tax_cents: Int,
+  total_cents: Int,
+  is_proration: Bool,
+}
+
+pub struct Subscription {
+  sub_id: Int,
+  customer_id: Int,
+  plan_id: Int,
+  seats: Int,
+  status: SubStatus,
+  start_day: Int,
+  period_start_day: Int,
+  period_end_day: Int,
+  trial_end_day: Int,
+  paused_day: Int,
+  grace_days: Int,
+  coupon_id: Int,
+  jurisdiction_id: Int,
+  credit_balance_cents: Int,
+}
+
+pub struct SubEngine {
+  plans: List<Plan>,
+  coupons: List<Coupon>,
+  tax_rules: List<TaxRule>,
+  subs: List<Subscription>,
+  invoices: List<Invoice>,
+  next_invoice_id: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn engine_new() : SubEngine {
+  return SubEngine {
+    plans: [],
+    coupons: [],
+    tax_rules: [],
+    subs: [],
+    invoices: [],
+    next_invoice_id: 1,
+  }
+}
+
+fn find_plan(plans: List<Plan>, plan_id: Int) : Option<Plan> {
+  let n = len(plans)
+  for i in 0..n {
+    if plans[i].plan_id == plan_id {
+      return Option::Some(plans[i])
+    }
+  }
+  return Option::None
+}
+
+fn find_coupon_idx(coupons: List<Coupon>, coupon_id: Int) : Int {
+  let n = len(coupons)
+  for i in 0..n {
+    if coupons[i].coupon_id == coupon_id {
+      return i
+    }
+  }
+  return -1
+}
+
+fn find_tax_rate_bps(rules: List<TaxRule>, jurisdiction_id: Int) : Int {
+  let n = len(rules)
+  for i in 0..n {
+    if rules[i].jurisdiction_id == jurisdiction_id {
+      return rules[i].rate_bps
+    }
+  }
+  return 0
+}
+
+fn find_sub_idx(subs: List<Subscription>, sub_id: Int) : Int {
+  let n = len(subs)
+  for i in 0..n {
+    if subs[i].sub_id == sub_id {
+      return i
+    }
+  }
+  return -1
+}
+
+pub fn plan_subtotal_cents(plan: Plan, seats: Int) : Int {
+  if seats < 1 {
+    return 0
+  }
+  return plan.base_price_cents + (seats - 1) * plan.seat_price_cents
+}
+
+pub fn compute_discount_cents(subtotal: Int, coupon: Coupon) : Int {
+  if subtotal <= 0 || !coupon.active {
+    return 0
+  }
+  let raw = match coupon.kind {
+    CouponKind::PercentBps => (subtotal * coupon.amount) / 10000,
+    CouponKind::FixedCents => coupon.amount,
+  }
+  if raw > subtotal {
+    return subtotal
+  }
+  if raw < 0 {
+    return 0
+  }
+  return raw
+}
+
+pub fn compute_tax_cents(taxable_cents: Int, rate_bps: Int) : Int {
+  if taxable_cents <= 0 || rate_bps <= 0 {
+    return 0
+  }
+  return (taxable_cents * rate_bps) / 10000
+}
+
+// ── Catalog Registration ───────────────────────────────────────────────────
+
+pub fn engine_add_plan(eng: SubEngine, plan: Plan) : Option<SubEngine> {
+  if plan.base_price_cents < 0 || plan.seat_price_cents < 0 || plan.cycle_days <= 0 {
+    return Option::None
+  }
+  if find_plan(eng.plans, plan.plan_id).is_some() {
+    return Option::None
+  }
+  let next_plans = push(eng.plans, plan)
+  return Option::Some(SubEngine {
+    plans: next_plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: eng.subs,
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_add_coupon(eng: SubEngine, coupon: Coupon) : Option<SubEngine> {
+  if coupon.amount < 0 || coupon.max_redemptions < 1 {
+    return Option::None
+  }
+  if find_coupon_idx(eng.coupons, coupon.coupon_id) >= 0 {
+    return Option::None
+  }
+  let next_coupons = push(eng.coupons, coupon)
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: next_coupons,
+    tax_rules: eng.tax_rules,
+    subs: eng.subs,
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_set_tax_rule(eng: SubEngine, rule: TaxRule) : Option<SubEngine> {
+  if rule.rate_bps < 0 || rule.rate_bps > 5000 {
+    return Option::None
+  }
+  let next_rules = push(eng.tax_rules, rule)
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: next_rules,
+    subs: eng.subs,
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+// ── Lifecycle Operations ───────────────────────────────────────────────────
+
+pub fn engine_create_subscription(
+eng: SubEngine,
+sub_id: Int,
+customer_id: Int,
+plan_id: Int,
+seats: Int,
+start_day: Int,
+grace_days: Int,
+coupon_id: Int,
+jurisdiction_id: Int
+) : Option<SubEngine> {
+  if seats < 1 || start_day < 0 || grace_days < 0 {
+    return Option::None
+  }
+  if find_sub_idx(eng.subs, sub_id) >= 0 {
+    return Option::None
+  }
+  let plan_opt = find_plan(eng.plans, plan_id)
+  if plan_opt.is_none() {
+    return Option::None
+  }
+  let plan = match plan_opt {
+    Option::Some(p) => p,
+    Option::None => Plan { plan_id: 0, name: "", cycle: BillingCycle::Monthly, base_price_cents: 0, seat_price_cents: 0, trial_days: 0, cycle_days: 1 },
+  }
+  let is_trial = plan.trial_days > 0
+  let status = if is_trial { SubStatus::Trialing } else { SubStatus::Active }
+  let trial_end = if is_trial { start_day + plan.trial_days } else { start_day }
+  let period_end = if is_trial { trial_end } else { start_day + plan.cycle_days }
+
+  let sub = Subscription {
+    sub_id: sub_id,
+    customer_id: customer_id,
+    plan_id: plan_id,
+    seats: seats,
+    status: status,
+    start_day: start_day,
+    period_start_day: start_day,
+    period_end_day: period_end,
+    trial_end_day: trial_end,
+    paused_day: 0,
+    grace_days: grace_days,
+    coupon_id: coupon_id,
+    jurisdiction_id: jurisdiction_id,
+    credit_balance_cents: 0,
+  }
+
+  let next_subs = push(eng.subs, sub)
+  if is_trial {
+    return Option::Some(SubEngine {
+      plans: eng.plans,
+      coupons: eng.coupons,
+      tax_rules: eng.tax_rules,
+      subs: next_subs,
+      invoices: eng.invoices,
+      next_invoice_id: eng.next_invoice_id,
+    })
+  }
+
+  let subtotal = plan_subtotal_cents(plan, seats)
+  let cidx = find_coupon_idx(eng.coupons, coupon_id)
+  let disc = if cidx >= 0 { compute_discount_cents(subtotal, eng.coupons[cidx]) } else { 0 }
+  let taxable = subtotal - disc
+  let rate_bps = find_tax_rate_bps(eng.tax_rules, jurisdiction_id)
+  let tax = compute_tax_cents(taxable, rate_bps)
+  let inv = Invoice {
+    invoice_id: eng.next_invoice_id,
+    sub_id: sub_id,
+    period_start: start_day,
+    period_end: period_end,
+    subtotal_cents: subtotal,
+    discount_cents: disc,
+    tax_cents: tax,
+    total_cents: taxable + tax,
+    is_proration: false,
+  }
+  let next_invs = push(eng.invoices, inv)
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: next_subs,
+    invoices: next_invs,
+    next_invoice_id: eng.next_invoice_id + 1,
+  })
+}
+
+pub fn engine_apply_coupon(eng: SubEngine, sub_id: Int, coupon_id: Int) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  let cidx = find_coupon_idx(eng.coupons, coupon_id)
+  if sidx < 0 || cidx < 0 {
+    return Option::None
+  }
+  let coupon = eng.coupons[cidx]
+  if !coupon.active || coupon.redeemed_count >= coupon.max_redemptions {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let updated_sub = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: sub.plan_id,
+    seats: sub.seats,
+    status: sub.status,
+    start_day: sub.start_day,
+    period_start_day: sub.period_start_day,
+    period_end_day: sub.period_end_day,
+    trial_end_day: sub.trial_end_day,
+    paused_day: sub.paused_day,
+    grace_days: sub.grace_days,
+    coupon_id: coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: sub.credit_balance_cents,
+  }
+  let updated_coupon = Coupon {
+    coupon_id: coupon.coupon_id,
+    code: coupon.code,
+    kind: coupon.kind,
+    amount: coupon.amount,
+    max_redemptions: coupon.max_redemptions,
+    redeemed_count: coupon.redeemed_count + 1,
+    active: coupon.active,
+  }
+  let next_subs = list_set(eng.subs, sidx, updated_sub)
+  let next_coupons = list_set(eng.coupons, cidx, updated_coupon)
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: next_coupons,
+    tax_rules: eng.tax_rules,
+    subs: next_subs,
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_pause_subscription(eng: SubEngine, sub_id: Int, day: Int) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  if sidx < 0 {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let is_active = match sub.status {
+    SubStatus::Active => true,
+    _ => false,
+  }
+  if !is_active {
+    return Option::None
+  }
+  let updated = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: sub.plan_id,
+    seats: sub.seats,
+    status: SubStatus::Paused,
+    start_day: sub.start_day,
+    period_start_day: sub.period_start_day,
+    period_end_day: sub.period_end_day,
+    trial_end_day: sub.trial_end_day,
+    paused_day: day,
+    grace_days: sub.grace_days,
+    coupon_id: sub.coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: sub.credit_balance_cents,
+  }
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: list_set(eng.subs, sidx, updated),
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_resume_subscription(eng: SubEngine, sub_id: Int, day: Int) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  if sidx < 0 {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let is_paused = match sub.status {
+    SubStatus::Paused => true,
+    _ => false,
+  }
+  if !is_paused || day < sub.paused_day {
+    return Option::None
+  }
+  let paused_span = day - sub.paused_day
+  let updated = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: sub.plan_id,
+    seats: sub.seats,
+    status: SubStatus::Active,
+    start_day: sub.start_day,
+    period_start_day: sub.period_start_day,
+    period_end_day: sub.period_end_day + paused_span,
+    trial_end_day: sub.trial_end_day,
+    paused_day: 0,
+    grace_days: sub.grace_days,
+    coupon_id: sub.coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: sub.credit_balance_cents,
+  }
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: list_set(eng.subs, sidx, updated),
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_change_plan(
+eng: SubEngine,
+sub_id: Int,
+new_plan_id: Int,
+new_seats: Int,
+day: Int
+) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  if sidx < 0 || new_seats < 1 {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let is_active = match sub.status {
+    SubStatus::Active => true,
+    _ => false,
+  }
+  if !is_active || day < sub.period_start_day || day > sub.period_end_day {
+    return Option::None
+  }
+  let old_plan_opt = find_plan(eng.plans, sub.plan_id)
+  let new_plan_opt = find_plan(eng.plans, new_plan_id)
+  if old_plan_opt.is_none() || new_plan_opt.is_none() {
+    return Option::None
+  }
+  let dummy_plan = Plan { plan_id: 0, name: "", cycle: BillingCycle::Monthly, base_price_cents: 0, seat_price_cents: 0, trial_days: 0, cycle_days: 1 }
+  let old_plan = match old_plan_opt {
+    Option::Some(p) => p,
+    Option::None => dummy_plan,
+  }
+  let new_plan = match new_plan_opt {
+    Option::Some(p) => p,
+    Option::None => dummy_plan,
+  }
+  let total_days = sub.period_end_day - sub.period_start_day
+  let remaining_days = sub.period_end_day - day
+  if total_days <= 0 {
+    return Option::None
+  }
+  let old_total = plan_subtotal_cents(old_plan, sub.seats)
+  let new_total = plan_subtotal_cents(new_plan, new_seats)
+  let unused_credit = (old_total * remaining_days) / total_days
+  let new_charge = (new_total * remaining_days) / total_days
+  let net_proration = new_charge - unused_credit
+
+  let updated_credit = if net_proration < 0 {
+    sub.credit_balance_cents + (-net_proration)
+  } else {
+    sub.credit_balance_cents
+  }
+
+  let updated_sub = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: new_plan_id,
+    seats: new_seats,
+    status: sub.status,
+    start_day: sub.start_day,
+    period_start_day: sub.period_start_day,
+    period_end_day: sub.period_end_day,
+    trial_end_day: sub.trial_end_day,
+    paused_day: sub.paused_day,
+    grace_days: sub.grace_days,
+    coupon_id: sub.coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: updated_credit,
+  }
+  let next_subs = list_set(eng.subs, sidx, updated_sub)
+
+  if net_proration <= 0 {
+    return Option::Some(SubEngine {
+      plans: eng.plans,
+      coupons: eng.coupons,
+      tax_rules: eng.tax_rules,
+      subs: next_subs,
+      invoices: eng.invoices,
+      next_invoice_id: eng.next_invoice_id,
+    })
+  }
+
+  let rate_bps = find_tax_rate_bps(eng.tax_rules, sub.jurisdiction_id)
+  let tax = compute_tax_cents(net_proration, rate_bps)
+  let inv = Invoice {
+    invoice_id: eng.next_invoice_id,
+    sub_id: sub_id,
+    period_start: day,
+    period_end: sub.period_end_day,
+    subtotal_cents: net_proration,
+    discount_cents: 0,
+    tax_cents: tax,
+    total_cents: net_proration + tax,
+    is_proration: true,
+  }
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: next_subs,
+    invoices: push(eng.invoices, inv),
+    next_invoice_id: eng.next_invoice_id + 1,
+  })
+}
+
+pub fn engine_renew_subscription(eng: SubEngine, sub_id: Int, day: Int) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  if sidx < 0 {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let can_renew = match sub.status {
+    SubStatus::Trialing => true,
+    SubStatus::Active => true,
+    SubStatus::PastDue => true,
+    _ => false,
+  }
+  if !can_renew || day < sub.period_end_day {
+    return Option::None
+  }
+  let plan_opt = find_plan(eng.plans, sub.plan_id)
+  if plan_opt.is_none() {
+    return Option::None
+  }
+  let plan = match plan_opt {
+    Option::Some(p) => p,
+    Option::None => Plan { plan_id: 0, name: "", cycle: BillingCycle::Monthly, base_price_cents: 0, seat_price_cents: 0, trial_days: 0, cycle_days: 1 },
+  }
+  let subtotal = plan_subtotal_cents(plan, sub.seats)
+  let cidx = find_coupon_idx(eng.coupons, sub.coupon_id)
+  let disc = if cidx >= 0 { compute_discount_cents(subtotal, eng.coupons[cidx]) } else { 0 }
+  let after_disc = subtotal - disc
+  let credit_used = if sub.credit_balance_cents > after_disc { after_disc } else { sub.credit_balance_cents }
+  let taxable = after_disc - credit_used
+  let rate_bps = find_tax_rate_bps(eng.tax_rules, sub.jurisdiction_id)
+  let tax = compute_tax_cents(taxable, rate_bps)
+
+  let new_end = day + plan.cycle_days
+  let updated_sub = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: sub.plan_id,
+    seats: sub.seats,
+    status: SubStatus::Active,
+    start_day: sub.start_day,
+    period_start_day: day,
+    period_end_day: new_end,
+    trial_end_day: sub.trial_end_day,
+    paused_day: 0,
+    grace_days: sub.grace_days,
+    coupon_id: sub.coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: sub.credit_balance_cents - credit_used,
+  }
+  let inv = Invoice {
+    invoice_id: eng.next_invoice_id,
+    sub_id: sub_id,
+    period_start: day,
+    period_end: new_end,
+    subtotal_cents: subtotal,
+    discount_cents: disc,
+    tax_cents: tax,
+    total_cents: taxable + tax,
+    is_proration: false,
+  }
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: list_set(eng.subs, sidx, updated_sub),
+    invoices: push(eng.invoices, inv),
+    next_invoice_id: eng.next_invoice_id + 1,
+  })
+}
+
+pub fn engine_cancel_subscription(eng: SubEngine, sub_id: Int) : Option<SubEngine> {
+  let sidx = find_sub_idx(eng.subs, sub_id)
+  if sidx < 0 {
+    return Option::None
+  }
+  let sub = eng.subs[sidx]
+  let already_canceled = match sub.status {
+    SubStatus::Canceled => true,
+    _ => false,
+  }
+  if already_canceled {
+    return Option::None
+  }
+  let updated = Subscription {
+    sub_id: sub.sub_id,
+    customer_id: sub.customer_id,
+    plan_id: sub.plan_id,
+    seats: sub.seats,
+    status: SubStatus::Canceled,
+    start_day: sub.start_day,
+    period_start_day: sub.period_start_day,
+    period_end_day: sub.period_end_day,
+    trial_end_day: sub.trial_end_day,
+    paused_day: sub.paused_day,
+    grace_days: sub.grace_days,
+    coupon_id: sub.coupon_id,
+    jurisdiction_id: sub.jurisdiction_id,
+    credit_balance_cents: sub.credit_balance_cents,
+  }
+  return Option::Some(SubEngine {
+    plans: eng.plans,
+    coupons: eng.coupons,
+    tax_rules: eng.tax_rules,
+    subs: list_set(eng.subs, sidx, updated),
+    invoices: eng.invoices,
+    next_invoice_id: eng.next_invoice_id,
+  })
+}
+
+pub fn engine_total_invoiced_cents(eng: SubEngine) : Int {
+  let sum = 0
+  let n = len(eng.invoices)
+  for i in 0..n {
+    let sum = sum + eng.invoices[i].total_cents
+  }
+  return sum
+}

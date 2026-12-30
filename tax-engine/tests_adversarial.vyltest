@@ -1,0 +1,41 @@
+/// Adversarial & Pruning tests (✕ PRUNED) for `@veyll/tax-engine`.
+
+use src::lib
+
+test pruned_tax_bounds_and_audit_violations {
+  // Tax > Base violates TaxBoundedByBase -> pruned
+  record_tax_invoice(1000, 1200, 0)
+  assert TaxTotalCollected(1) == 0
+
+  // Exempt > Base violates ExemptWithinBase -> pruned
+  record_tax_invoice(1000, 0, 1500)
+  assert TaxTotalExempt(2) == 0
+
+  // Invalidating audit violates AuditIntegrityValid -> pruned
+  invalidate_audit(0)
+  assert TaxAuditValid(3) == 1
+}
+
+test adversarial_invalid_rates_negative_lines_and_duplicate_invoice {
+  let e0 = tax_engine_new()
+  // Rate > 5000 bps rejected
+  assert register_jurisdiction(e0, 1, 840, TaxRegime::SalesTax, 6000, 100, 1000, 10, true).is_none()
+  // Reduced > Standard rejected
+  assert register_jurisdiction(e0, 1, 840, TaxRegime::SalesTax, 1000, 1500, 1000, 10, true).is_none()
+
+  let e1 = match register_jurisdiction(e0, 1, 840, TaxRegime::SalesTax, 1000, 500, 1000, 10, true) {
+    Option::Some(e) => e,
+    Option::None => e0
+  }
+  // Negative line amount rejected
+  let bad_lines = [InvoiceLine { line_id: 1, net_amount: -500, category: TaxCategory::Standard }]
+  assert determine_and_post_invoice(e1, 1, 10, 1, 202601, false, bad_lines).is_none()
+
+  // Duplicate invoice ID rejected
+  let ok_lines = [InvoiceLine { line_id: 1, net_amount: 5000, category: TaxCategory::Standard }]
+  let e2 = match determine_and_post_invoice(e1, 1, 10, 1, 202601, false, ok_lines) {
+    Option::Some(e) => e,
+    Option::None => e1
+  }
+  assert determine_and_post_invoice(e2, 1, 10, 1, 202601, false, ok_lines).is_none()
+}

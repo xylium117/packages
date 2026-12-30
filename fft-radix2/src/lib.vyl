@@ -1,0 +1,468 @@
+/// `@veyll/fft-radix2` — Mixed-Radix FFT, RFFT, DCT, STFT & Overlap-Add Convolution (Strand).
+
+use std::math
+use std::collections
+
+state FftTransforms(t) : Int = 0
+state LastFftSize(t) : Int = 0
+state ParsevalValid(t) : Int = 1
+
+constraint TransformsNonNeg {
+  forall t: FftTransforms(t) >= 0
+}
+
+constraint FftSizeNonNeg {
+  forall t: LastFftSize(t) >= 0
+}
+
+constraint EnergyValidFlag {
+  forall t: ParsevalValid(t) >= 0
+}
+
+branch record_fft_run(next_count: Int, next_size: Int, valid_flag: Int) {
+  commit ~> FftTransforms(t + 1) = FftTransforms(t) + next_count
+  commit ~> LastFftSize(t + 1) = next_size
+  commit ~> ParsevalValid(t + 1) = valid_flag
+  revert ~> FftTransforms(t + 1) = FftTransforms(t)
+  revert ~> LastFftSize(t + 1) = LastFftSize(t)
+  revert ~> ParsevalValid(t + 1) = ParsevalValid(t)
+}
+
+pub struct Cpx {
+  re: Float,
+  im: Float,
+}
+
+pub enum WindowKind {
+  Rectangular,
+  Hann,
+  Hamming,
+  Blackman,
+}
+
+pub struct StftResult {
+  frames: List<List<Cpx>>,
+  n_fft: Int,
+  hop_size: Int,
+}
+
+fn itof(n: Int) : Float {
+  let sign = 1.0
+  let k = n
+  if k < 0 {
+    let sign = -1.0
+    let k = -k
+  }
+  let acc = 0.0
+  let base = 1.0
+  while k > 0 {
+    if k % 2 == 1 {
+      let acc = acc + base
+    }
+    let base = base * 2.0
+    let k = k / 2
+  }
+  return sign * acc
+}
+
+pub fn cpx_new(re: Float, im: Float) : Cpx {
+  return Cpx { re: re, im: im }
+}
+
+pub fn cpx_add(a: Cpx, b: Cpx) : Cpx {
+  return Cpx { re: a.re + b.re, im: a.im + b.im }
+}
+
+pub fn cpx_sub(a: Cpx, b: Cpx) : Cpx {
+  return Cpx { re: a.re - b.re, im: a.im - b.im }
+}
+
+pub fn cpx_mul(a: Cpx, b: Cpx) : Cpx {
+  return Cpx {
+    re: a.re * b.re - a.im * b.im,
+    im: a.re * b.im + a.im * b.re,
+  }
+}
+
+pub fn cpx_conj(a: Cpx) : Cpx {
+  return Cpx { re: a.re, im: -a.im }
+}
+
+pub fn cpx_mag(a: Cpx) : Float {
+  return sqrt(a.re * a.re + a.im * a.im)
+}
+
+pub fn is_power_of_two(n: Int) : Bool {
+  if n <= 0 {
+    return false
+  }
+  let x = n
+  while x > 1 {
+    if x % 2 != 0 {
+      return false
+    }
+    let x = x / 2
+  }
+  return true
+}
+
+pub fn next_power_of_two(n: Int) : Int {
+  if n <= 1 {
+    return 1
+  }
+  let p = 1
+  while p < n {
+    let p = p * 2
+  }
+  return p
+}
+
+fn fft_radix2_core(input: List<Cpx>, inverse: Bool) : List<Cpx> {
+  let n = input.len()
+  if n <= 1 {
+    return input
+  }
+  let a = input
+
+  // Bit-reversal permutation
+  let j = 0
+  for i in 1..n {
+    let bit = n / 2
+    let shifting = true
+    while shifting {
+      if j >= bit {
+        let j = j - bit
+        let bit = bit / 2
+        if bit == 0 {
+          let shifting = false
+        }
+      } else {
+        let shifting = false
+      }
+    }
+    let j = j + bit
+    if i < j {
+      let tmp = a[i]
+      let a = list_set(a, i, a[j])
+      let a = list_set(a, j, tmp)
+    }
+  }
+
+  let two_pi = 6.283185307179586
+  let sign = -1.0
+  if inverse {
+    let sign = 1.0
+  }
+
+  let size = 2
+  while size <= n {
+    let half = size / 2
+    let ang = sign * two_pi / itof(size)
+    let wlen = Cpx { re: cos(ang), im: sin(ang) }
+    let start = 0
+    while start < n {
+      let w = Cpx { re: 1.0, im: 0.0 }
+      for k in 0..half {
+        let u = a[start + k]
+        let v = cpx_mul(a[start + k + half], w)
+        let a = list_set(a, start + k, cpx_add(u, v))
+        let a = list_set(a, start + k + half, cpx_sub(u, v))
+        let w = cpx_mul(w, wlen)
+      }
+      let start = start + size
+    }
+    let size = size * 2
+  }
+
+  if inverse {
+    let inv_n = 1.0 / itof(n)
+    for i in 0..n {
+      let a = list_set(a, i, Cpx { re: a[i].re * inv_n, im: a[i].im * inv_n })
+    }
+  }
+  return a
+}
+
+fn fft_bluestein(input: List<Cpx>, inverse: Bool) : List<Cpx> {
+  let n = input.len()
+  if n <= 1 {
+    return input
+  }
+  let m = next_power_of_two(2 * n - 1)
+  let pi = 3.141592653589793
+  let sign = 1.0
+  if inverse {
+    let sign = -1.0
+  }
+
+  let a_pad : List<Cpx> = []
+  let b_pad : List<Cpx> = []
+  for i in 0..m {
+    let a_pad = list_push(a_pad, Cpx { re: 0.0, im: 0.0 })
+    let b_pad = list_push(b_pad, Cpx { re: 0.0, im: 0.0 })
+  }
+
+  let chirp : List<Cpx> = []
+  for i in 0..n {
+    let k2 = itof(i * i)
+    let angle = -sign * pi * k2 / itof(n)
+    let c = Cpx { re: cos(angle), im: sin(angle) }
+    let chirp = list_push(chirp, c)
+    let a_pad = list_set(a_pad, i, cpx_mul(input[i], c))
+    let b_pad = list_set(b_pad, i, cpx_conj(c))
+    if i > 0 {
+      let b_pad = list_set(b_pad, m - i, cpx_conj(c))
+    }
+  }
+
+  let fa = fft_radix2_core(a_pad, false)
+  let fb = fft_radix2_core(b_pad, false)
+  let fc : List<Cpx> = []
+  for i in 0..m {
+    let fc = list_push(fc, cpx_mul(fa[i], fb[i]))
+  }
+  let conv = fft_radix2_core(fc, true)
+
+  let out : List<Cpx> = []
+  let inv_n = 1.0 / itof(n)
+  for i in 0..n {
+    let val = cpx_mul(conv[i], chirp[i])
+    if inverse {
+      let val = Cpx { re: val.re * inv_n, im: val.im * inv_n }
+    }
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+pub fn fft(input: List<Cpx>) : List<Cpx> {
+  let n = input.len()
+  if n <= 1 {
+    return input
+  }
+  if is_power_of_two(n) {
+    return fft_radix2_core(input, false)
+  }
+  return fft_bluestein(input, false)
+}
+
+pub fn ifft(input: List<Cpx>) : List<Cpx> {
+  let n = input.len()
+  if n <= 1 {
+    return input
+  }
+  if is_power_of_two(n) {
+    return fft_radix2_core(input, true)
+  }
+  return fft_bluestein(input, true)
+}
+
+pub fn rfft(real_in: List<Float>) : List<Cpx> {
+  let n = real_in.len()
+  if n == 0 {
+    return []
+  }
+  let c_in : List<Cpx> = []
+  for i in 0..n {
+    let c_in = list_push(c_in, Cpx { re: real_in[i], im: 0.0 })
+  }
+  let spec = fft(c_in)
+  let out_len = n / 2 + 1
+  return list_slice(spec, 0, out_len)
+}
+
+pub fn irfft(half_spec: List<Cpx>, n: Int) : List<Float> {
+  if n <= 0 {
+    return []
+  }
+  let full : List<Cpx> = []
+  for i in 0..n {
+    let full = list_push(full, Cpx { re: 0.0, im: 0.0 })
+  }
+  let limit = min(half_spec.len(), n / 2 + 1)
+  for i in 0..limit {
+    let full = list_set(full, i, half_spec[i])
+    if i > 0 {
+      if n - i > i {
+        let full = list_set(full, n - i, cpx_conj(half_spec[i]))
+      }
+    }
+  }
+  let time_c = ifft(full)
+  let out : List<Float> = []
+  for i in 0..n {
+    let out = list_push(out, time_c[i].re)
+  }
+  return out
+}
+
+pub fn dct_ii(x: List<Float>) : List<Float> {
+  let n = x.len()
+  if n == 0 {
+    return []
+  }
+  let pi = 3.141592653589793
+  let nf = itof(n)
+  let out : List<Float> = []
+  for k in 0..n {
+    let s = 0.0
+    for i in 0..n {
+      let angle = pi * (itof(i) + 0.5) * itof(k) / nf
+      let s = s + x[i] * cos(angle)
+    }
+    let scale = sqrt(2.0 / nf)
+    if k == 0 {
+      let scale = sqrt(1.0 / nf)
+    }
+    let out = list_push(out, s * scale)
+  }
+  return out
+}
+
+pub fn idct_ii(y: List<Float>) : List<Float> {
+  let n = y.len()
+  if n == 0 {
+    return []
+  }
+  let pi = 3.141592653589793
+  let nf = itof(n)
+  let out : List<Float> = []
+  for i in 0..n {
+    let s = y[0] * sqrt(1.0 / nf)
+    let scale = sqrt(2.0 / nf)
+    for k in 1..n {
+      let angle = pi * (itof(i) + 0.5) * itof(k) / nf
+      let s = s + y[k] * scale * cos(angle)
+    }
+    let out = list_push(out, s)
+  }
+  return out
+}
+
+pub fn make_window(n: Int, kind: WindowKind) : List<Float> {
+  if n <= 0 {
+    return []
+  }
+  if n == 1 {
+    return [1.0]
+  }
+  let two_pi = 6.283185307179586
+  let denom = itof(n - 1)
+  let w : List<Float> = []
+  for i in 0..n {
+    let phase = two_pi * itof(i) / denom
+    let val = match kind {
+      WindowKind::Rectangular => 1.0,
+      WindowKind::Hann => 0.5 * (1.0 - cos(phase)),
+      WindowKind::Hamming => 0.54 - 0.46 * cos(phase),
+      WindowKind::Blackman => 0.42 - 0.5 * cos(phase) + 0.08 * cos(2.0 * phase),
+    }
+    let w = list_push(w, val)
+  }
+  return w
+}
+
+pub fn stft(signal: List<Float>, n_fft: Int, hop_size: Int, win: List<Float>) : StftResult {
+  let sig_len = signal.len()
+  let frames : List<List<Cpx>> = []
+  if n_fft <= 0 {
+    return StftResult { frames: frames, n_fft: 0, hop_size: hop_size }
+  }
+  let step = max(1, hop_size)
+  let pos = 0
+  while pos + n_fft <= sig_len {
+    let frame_c : List<Cpx> = []
+    for i in 0..n_fft {
+      let w_val = 1.0
+      if i < win.len() {
+        let w_val = win[i]
+      }
+      let frame_c = list_push(frame_c, Cpx { re: signal[pos + i] * w_val, im: 0.0 })
+    }
+    let frames = list_push(frames, fft(frame_c))
+    let pos = pos + step
+  }
+  return StftResult { frames: frames, n_fft: n_fft, hop_size: step }
+}
+
+pub fn istft(res: StftResult, win: List<Float>, out_len: Int) : List<Float> {
+  let out : List<Float> = []
+  let norm : List<Float> = []
+  for i in 0..out_len {
+    let out = list_push(out, 0.0)
+    let norm = list_push(norm, 0.0)
+  }
+  let num_frames = res.frames.len()
+  for f in 0..num_frames {
+    let time_c = ifft(res.frames[f])
+    let start = f * res.hop_size
+    for k in 0..res.n_fft {
+      if start + k < out_len {
+        let w_val = 1.0
+        if k < win.len() {
+          let w_val = win[k]
+        }
+        let out = list_set(out, start + k, out[start + k] + time_c[k].re * w_val)
+        let norm = list_set(norm, start + k, norm[start + k] + w_val * w_val)
+      }
+    }
+  }
+  for i in 0..out_len {
+    if norm[i] > 0.000000000001 {
+      let out = list_set(out, i, out[i] / norm[i])
+    }
+  }
+  return out
+}
+
+pub fn convolve_ola(signal: List<Float>, kernel: List<Float>, block_size: Int) : List<Float> {
+  let n_sig = signal.len()
+  let n_ker = kernel.len()
+  if n_sig == 0 || n_ker == 0 {
+    return []
+  }
+
+  let out_len = n_sig + n_ker - 1
+  let out : List<Float> = []
+  for i in 0..out_len {
+    let out = list_push(out, 0.0)
+  }
+
+  let b_sz = max(1, block_size)
+  let n_fft = next_power_of_two(b_sz + n_ker - 1)
+
+  let ker_pad : List<Cpx> = []
+  for i in 0..n_fft {
+    if i < n_ker {
+      let ker_pad = list_push(ker_pad, Cpx { re: kernel[i], im: 0.0 })
+    } else {
+      let ker_pad = list_push(ker_pad, Cpx { re: 0.0, im: 0.0 })
+    }
+  }
+  let ker_fft = fft(ker_pad)
+
+  let pos = 0
+  while pos < n_sig {
+    let blk_pad : List<Cpx> = []
+    for i in 0..n_fft {
+      if i < b_sz && pos + i < n_sig {
+        let blk_pad = list_push(blk_pad, Cpx { re: signal[pos + i], im: 0.0 })
+      } else {
+        let blk_pad = list_push(blk_pad, Cpx { re: 0.0, im: 0.0 })
+      }
+    }
+    let blk_fft = fft(blk_pad)
+    let prod : List<Cpx> = []
+    for i in 0..n_fft {
+      let prod = list_push(prod, cpx_mul(blk_fft[i], ker_fft[i]))
+    }
+    let conv_blk = ifft(prod)
+    for i in 0..n_fft {
+      if pos + i < out_len {
+        let out = list_set(out, pos + i, out[pos + i] + conv_blk[i].re)
+      }
+    }
+    let pos = pos + b_sz
+  }
+  return out
+}

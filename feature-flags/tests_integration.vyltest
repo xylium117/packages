@@ -1,0 +1,75 @@
+/// Integration tests for `@veyll/feature-flags`.
+
+use src::lib
+
+test deterministic_sticky_bucketing_and_prerequisite_dag {
+  let eng = new_flag_engine()
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "base-v2",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "off",
+    treatment_variant: "on",
+    prerequisites: [],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 100, max_p99_ms: 500 },
+    rolled_back: false,
+  })
+  register_flag_state()
+  enable_flag_state()
+
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "beta-search",
+    enabled: true,
+    rollout_pct: 50,
+    default_variant: "control",
+    treatment_variant: "treatment",
+    prerequisites: [FlagPrerequisite { flag_key: "base-v2", required_variant: "on" }],
+    overrides: map_set(map_new(), "vip-user", "treatment"),
+    guardrail: GuardrailPolicy { max_error_bps: 100, max_p99_ms: 500 },
+    rolled_back: false,
+  })
+  register_flag_state()
+  enable_flag_state()
+
+  // Sticky bucketing is deterministic for same (flag, subject)
+  let r1 = evaluate_flag(eng, "beta-search", "user-123")
+  let r2 = evaluate_flag(eng, "beta-search", "user-123")
+  record_flag_eval()
+  assert r1.variant == r2.variant
+  assert r1.bucket == r2.bucket
+
+  // VIP override bypasses percentage
+  let vip = evaluate_flag(eng, "beta-search", "vip-user")
+  assert vip.variant == "treatment"
+  assert vip.reason == "target_override"
+}
+
+test guardrail_breach_triggers_instant_rollback {
+  let eng = new_flag_engine()
+  let eng = upsert_flag(eng, FeatureFlag {
+    key: "fast-cache",
+    enabled: true,
+    rollout_pct: 100,
+    default_variant: "off",
+    treatment_variant: "on",
+    prerequisites: [],
+    overrides: map_new(),
+    guardrail: GuardrailPolicy { max_error_bps: 50, max_p99_ms: 200 },
+    rolled_back: false,
+  })
+  register_flag_state()
+  enable_flag_state()
+
+  let eng = check_guardrail_and_rollback(eng, "fast-cache", GuardrailSample {
+    error_bps: 120,
+    p99_ms: 150,
+    sample_size: 500,
+  })
+  record_guardrail_breach()
+  rollback_flag_state()
+
+  let res = evaluate_flag(eng, "fast-cache", "user-1")
+  assert res.variant == "off"
+  assert res.reason == "rolled_back"
+}

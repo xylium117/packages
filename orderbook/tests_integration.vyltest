@@ -1,0 +1,54 @@
+use src::lib
+
+test orderbook_price_time_priority_and_iceberg_replenishment {
+  let book = ob_new("ETH-USD", 1, 1, 3000, 2000, StpMode::CancelNewest)
+  let a1 = Order { order_id: "A1", trader_id: "M1", side: Side::Sell, otype: OrderType::Iceberg, price: 3010, visible_qty: 4, hidden_qty: 8, peak_qty: 4, stop_price: 0, seq_id: 0 }
+  let a2 = Order { order_id: "A2", trader_id: "M2", side: Side::Sell, otype: OrderType::Limit, price: 3020, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, a2)
+  let book = ob_submit_order(book, a1)
+
+  let b1 = Order { order_id: "B1", trader_id: "T1", side: Side::Buy, otype: OrderType::Limit, price: 3010, visible_qty: 6, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, b1)
+
+  assert book.fills.len() == 1
+  assert book.fills[0].qty == 6
+  assert ob_best_ask(book) == 3010
+  assert !ob_is_crossed(book)
+}
+
+test orderbook_fok_and_ioc_execution_semantics {
+  let book = ob_new("SOL-USD", 1, 1, 100, 5000, StpMode::CancelNewest)
+  let a1 = Order { order_id: "A1", trader_id: "M1", side: Side::Sell, otype: OrderType::Limit, price: 105, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, a1)
+
+  let fok = Order { order_id: "FOK1", trader_id: "T1", side: Side::Buy, otype: OrderType::FOK, price: 105, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, fok)
+  assert book.fills.len() == 0
+  assert ob_best_ask(book) == 105
+
+  let ioc = Order { order_id: "IOC1", trader_id: "T1", side: Side::Buy, otype: OrderType::IOC, price: 105, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, ioc)
+  assert book.fills.len() == 1
+  assert book.fills[0].qty == 5
+  assert book.bids.len() == 0
+}
+
+test orderbook_l2_snapshot_and_stop_trigger {
+  let book = ob_new("AAPL", 1, 1, 200, 5000, StpMode::CancelNewest)
+  let a1 = Order { order_id: "A1", trader_id: "M1", side: Side::Sell, otype: OrderType::Limit, price: 205, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let a2 = Order { order_id: "A2", trader_id: "M2", side: Side::Sell, otype: OrderType::Limit, price: 205, visible_qty: 15, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let stp = Order { order_id: "S1", trader_id: "T2", side: Side::Buy, otype: OrderType::Stop, price: 210, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 205, seq_id: 0 }
+  let book = ob_submit_order(book, a1)
+  let book = ob_submit_order(book, a2)
+  let book = ob_submit_order(book, stp)
+
+  let l2 = ob_l2_snapshot(book, Side::Sell, 5)
+  assert l2.len() == 1
+  assert l2[0].total_qty == 25
+  assert l2[0].order_count == 2
+
+  let b1 = Order { order_id: "B1", trader_id: "T1", side: Side::Buy, otype: OrderType::Market, price: 0, visible_qty: 5, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0 }
+  let book = ob_submit_order(book, b1)
+  let book = ob_trigger_stops(book)
+  assert book.fills.len() == 2
+}

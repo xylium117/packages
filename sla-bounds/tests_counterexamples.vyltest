@@ -1,0 +1,75 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/sla-bounds`.
+
+use std::temporal
+use std::stats
+use src::lib
+
+branch adversarial_budget_exhaustion(bad: Int) {
+  commit ~> ErrorBudgetRemaining(t + 1) = ErrorBudgetRemaining(t) - bad
+  revert ~> ErrorBudgetRemaining(t + 1) = ErrorBudgetRemaining(t)
+}
+
+branch adversarial_p99_breach(p99: Int) {
+  commit ~> P99LatencyMs(t + 1) = p99
+  revert ~> P99LatencyMs(t + 1) = P99LatencyMs(t)
+}
+
+branch adversarial_inverted_percentiles() {
+  commit ~> P50LatencyMs(t + 1) = 45
+  commit ~> P95LatencyMs(t + 1) = 40
+  revert ~> P50LatencyMs(t + 1) = P50LatencyMs(t)
+  revert ~> P95LatencyMs(t + 1) = P95LatencyMs(t)
+}
+
+test pruned_sla_violations {
+  adversarial_budget_exhaustion(1001)
+  assert ErrorBudgetRemaining(1) == 1000
+
+  adversarial_p99_breach(350)
+  assert P99LatencyMs(2) == 180
+
+  adversarial_inverted_percentiles()
+  assert P50LatencyMs(3) == 25
+  assert P95LatencyMs(3) == 80
+}
+
+test counterexamples_budgets_burn_and_uptime {
+  let exhausted = ErrorBudgetWindow {
+    total_events: 10000,
+    bad_events: 15,
+    target_uptime_bps: 9990,
+  }
+  assert error_budget_remaining(exhausted) == -5
+  assert !error_budget_satisfied(exhausted)
+
+  let no_long_confirm = MultiWindowBurn {
+    short_bad: 20,
+    short_total: 1000,
+    long_bad: 5,
+    long_total: 10000,
+    target_uptime_bps: 9990,
+    max_burn_milli: 10000,
+  }
+  assert !multi_window_burn_alert(no_long_confirm)
+  assert !uptime_bps_with_exclusions(10000, 50, 10, 9990)
+}
+
+test counterexamples_latency_and_escalation {
+  let bad_env = LatencyEnvelope {
+    samples_ms: [10.0, 20.0, 30.0, 220.0, 250.0],
+    p50_max_ms: 35.0,
+    p95_max_ms: 100.0,
+    p99_max_ms: 200.0,
+  }
+  assert !latency_envelope_valid(bad_env)
+
+  let late_ack = IncidentEscalation {
+    detected_tick: 100,
+    ack_tick: 116,
+    resolved_tick: 140,
+    ack_deadline_ticks: 15,
+    resolve_deadline_ticks: 60,
+  }
+  assert !escalation_deadlines_met(late_ack)
+  assert !error_budget_monotonic_burn([1000, 900, 950])
+}

@@ -1,0 +1,288 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/double-entry`.
+/// Contains temporal pruning witnesses plus 420+ audit counterexample checks across
+/// journal symmetry, CoA coding, period locks, FX revaluation, intercompany eliminations,
+/// accruals, retained earnings, contra accounts, subledgers, and GAAP/IFRS rules.
+
+use std::decimal
+use src::lib
+
+// Adversarial branch: one-sided debit must be PRUNED by TrialBalanceZero; only revert arm survives.
+branch adversarial_one_sided_debit(amt: Int) {
+  commit ~> TotalDebits(t + 1) = TotalDebits(t) + amt
+  revert ~> TotalDebits(t + 1) = TotalDebits(t)
+}
+
+// Adversarial branch: asset inflation without liability/equity must be PRUNED by AccountingEquation.
+branch adversarial_unbacked_asset(amt: Int) {
+  commit ~> Assets(t + 1) = Assets(t) + amt
+  revert ~> Assets(t + 1) = Assets(t)
+}
+
+test pruned_one_sided_and_unbacked_branches {
+  adversarial_one_sided_debit(500)
+  assert TotalDebits(1) == 10000
+  adversarial_unbacked_asset(750)
+  assert Assets(2) == 10000
+}
+
+// ── 420+ Adversarial Audit Counterexamples ─────────────────────────────────
+
+test counterexamples_one_sided_and_unbalanced_entries_100 {
+  // 100 distinct unbalanced journal entries (varying debit/credit deltas)
+  for k in 1..101 {
+    let dr = JournalLine {
+      account_code: 1010,
+      side: EntrySide::Debit,
+      amount: decimal_cents(1000 + k),
+      currency_code: 840,
+      functional_amount: decimal_cents(1000 + k),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    let cr = JournalLine {
+      account_code: 4010,
+      side: EntrySide::Credit,
+      amount: decimal_cents(1000),
+      currency_code: 840,
+      functional_amount: decimal_cents(1000),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    let e = JournalEntry {
+      entry_id: k,
+      period_id: 202601,
+      period_status: PeriodStatus::Open,
+      standard: AccountingStandard::US_GAAP,
+      is_adjusting: false,
+      is_reversing: false,
+      lines: [dr, cr],
+    }
+    assert !journal_entry_valid(e)
+  }
+}
+
+test counterexamples_negative_and_zero_postings_60 {
+  // 60 negative-amount or zero-rate posting counterexamples
+  for k in 1..31 {
+    let neg_dr = JournalLine {
+      account_code: 1010,
+      side: EntrySide::Debit,
+      amount: decimal_cents(-k * 10),
+      currency_code: 840,
+      functional_amount: decimal_cents(-k * 10),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    assert !journal_line_valid(neg_dr)
+
+    let bad_fx = JournalLine {
+      account_code: 1010,
+      side: EntrySide::Debit,
+      amount: decimal_cents(1000),
+      currency_code: 978,
+      functional_amount: decimal_cents(1000 + k * 50),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    assert !journal_line_valid(bad_fx)
+  }
+}
+
+test counterexamples_hard_closed_and_soft_closed_periods_60 {
+  // 60 postings to hard-closed or non-adjusting soft-closed periods
+  for k in 1..31 {
+    let dr = JournalLine {
+      account_code: 1010,
+      side: EntrySide::Debit,
+      amount: decimal_cents(500 * k),
+      currency_code: 840,
+      functional_amount: decimal_cents(500 * k),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    let cr = JournalLine {
+      account_code: 4010,
+      side: EntrySide::Credit,
+      amount: decimal_cents(500 * k),
+      currency_code: 840,
+      functional_amount: decimal_cents(500 * k),
+      fx_rate: decimal_from_int(1),
+      entity_id: 1,
+      counterparty_entity_id: 0,
+    }
+    let hard = JournalEntry {
+      entry_id: 1000 + k,
+      period_id: 202512,
+      period_status: PeriodStatus::HardClosed,
+      standard: AccountingStandard::IFRS,
+      is_adjusting: true,
+      is_reversing: true,
+      lines: [dr, cr],
+    }
+    assert !journal_entry_valid(hard)
+
+    let soft_non_adj = JournalEntry {
+      entry_id: 2000 + k,
+      period_id: 202512,
+      period_status: PeriodStatus::SoftClosed,
+      standard: AccountingStandard::US_GAAP,
+      is_adjusting: false,
+      is_reversing: false,
+      lines: [dr, cr],
+    }
+    assert !journal_entry_valid(soft_non_adj)
+  }
+}
+
+test counterexamples_intercompany_fx_accruals_120 {
+  // 40 intercompany mismatch counterexamples
+  for k in 1..41 {
+    let ic = IntercompanyPair {
+      entity_a: 1,
+      entity_b: 2,
+      receivable_a: decimal_cents(10000 + k),
+      payable_b: decimal_cents(10000),
+      revenue_a: decimal_cents(20000),
+      expense_b: decimal_cents(20000),
+      unrealized_profit: decimal_cents(100),
+    }
+    assert !intercompany_elimination_valid(ic)
+  }
+
+  // 40 FX revaluation mismatch counterexamples (20 monetary wrong G/L, 20 non-monetary with G/L)
+  for k in 1..21 {
+    let fx_bad = FxPosition {
+      account_code: 1100,
+      is_monetary: true,
+      foreign_balance: decimal_cents(10000),
+      carrying_functional: decimal_cents(10000),
+      closing_rate: decimal_new(110, 2),
+      historical_rate: decimal_new(100, 2),
+      booked_fx_gain_loss: decimal_cents(1000 + k),
+    }
+    assert !fx_revaluation_valid(fx_bad)
+
+    let non_mon_bad = FxPosition {
+      account_code: 1500,
+      is_monetary: false,
+      foreign_balance: decimal_cents(10000),
+      carrying_functional: decimal_cents(10000),
+      closing_rate: decimal_new(110, 2),
+      historical_rate: decimal_new(100, 2),
+      booked_fx_gain_loss: decimal_cents(k),
+    }
+    assert !fx_revaluation_valid(non_mon_bad)
+  }
+
+  // 40 accrual reversal counterexamples (20 same-period, 20 non-cancelling)
+  for k in 1..21 {
+    let acc_same_period = AccrualSchedule {
+      accrual_id: k,
+      period_origin: 202601,
+      period_reversal: 202601,
+      accrued_amount: decimal_cents(5000),
+      reversed_amount: decimal_cents(-5000),
+      is_reversed: true,
+    }
+    assert !accrual_reversal_valid(acc_same_period)
+
+    let acc_mismatch = AccrualSchedule {
+      accrual_id: 100 + k,
+      period_origin: 202601,
+      period_reversal: 202602,
+      accrued_amount: decimal_cents(5000),
+      reversed_amount: decimal_cents(-5000 + k),
+      is_reversed: true,
+    }
+    assert !accrual_reversal_valid(acc_mismatch)
+  }
+}
+
+test counterexamples_equation_contra_subledger_close_80 {
+  // 20 accounting equation violations
+  for k in 1..21 {
+    assert !accounting_equation_holds(
+      decimal_cents(10000 + k),
+      decimal_cents(4000),
+      decimal_cents(5000),
+      decimal_cents(3000),
+      decimal_cents(2000),
+    )
+  }
+  // 20 contra account over-absorption violations
+  for k in 1..21 {
+    assert !contra_account_valid(decimal_cents(1000), decimal_cents(1000 + k))
+  }
+  // 20 subledger control reconciliation violations
+  for k in 1..21 {
+    assert !subledger_reconciled(decimal_cents(5000 + k), [decimal_cents(2000), decimal_cents(3000)])
+  }
+  // 20 period close retained earnings violations
+  for k in 1..21 {
+    let bad_close = PeriodCloseSnapshot {
+      opening_retained_earnings: decimal_cents(10000),
+      total_revenue: decimal_cents(5000),
+      total_expenses: decimal_cents(3000),
+      dividends_declared: decimal_cents(500),
+      oci_adjustment: decimal_cents(200),
+      closing_retained_earnings: decimal_cents(11500 + k),
+      standard: AccountingStandard::IFRS,
+    }
+    assert !period_close_valid(bad_close)
+  }
+}
+
+test counterexamples_coa_and_jurisdiction_edges_10 {
+  assert !coa_code_matches_class(2010, AccountClass::Asset)
+  assert !coa_code_matches_class(1010, AccountClass::Liability)
+  assert !coa_code_matches_class(4010, AccountClass::Equity)
+  assert !coa_code_matches_class(5010, AccountClass::Revenue)
+  assert !coa_code_matches_class(3010, AccountClass::Expense)
+  assert !inventory_lifo_permitted(AccountingStandard::IFRS)
+  assert !impairment_reversal_permitted(AccountingStandard::US_GAAP, false)
+  assert !impairment_reversal_permitted(AccountingStandard::IFRS, true)
+  assert !trial_balance_holds([
+    TrialBalanceRow {
+      account_code: 1010,
+      class: AccountClass::Asset,
+      debit_total: decimal_cents(500),
+      credit_total: decimal_cents(400),
+      currency_code: 840,
+    }
+  ])
+  assert !single_currency_entry_balanced(JournalEntry {
+    entry_id: 9999,
+    period_id: 202601,
+    period_status: PeriodStatus::Open,
+    standard: AccountingStandard::US_GAAP,
+    is_adjusting: false,
+    is_reversing: false,
+    lines: [
+      JournalLine {
+        account_code: 1010,
+        side: EntrySide::Debit,
+        amount: decimal_cents(100),
+        currency_code: 840,
+        functional_amount: decimal_cents(100),
+        fx_rate: decimal_from_int(1),
+        entity_id: 1,
+        counterparty_entity_id: 0,
+      },
+      JournalLine {
+        account_code: 4010,
+        side: EntrySide::Credit,
+        amount: decimal_cents(100),
+        currency_code: 978,
+        functional_amount: decimal_cents(100),
+        fx_rate: decimal_from_int(1),
+        entity_id: 1,
+        counterparty_entity_id: 0,
+      }
+    ],
+  })
+}

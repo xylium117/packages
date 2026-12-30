@@ -1,0 +1,486 @@
+/// `@veyll/lp-simplex` — Deterministic Two-Phase Revised Simplex with Bland's Rule & Duality Certificates.
+
+use std::linalg
+use std::collections
+
+state SimplexPivots(t) : Int = 0
+state SimplexPhase(t) : Int = 1
+
+constraint NonNegativePivots {
+  forall t: SimplexPivots(t) >= 0
+}
+
+constraint ValidPhase {
+  forall t: SimplexPhase(t) >= 1 && SimplexPhase(t) <= 2
+}
+
+branch pivot_step(delta: Int, next_phase: Int) {
+  commit ~> SimplexPivots(t + 1) = SimplexPivots(t) + delta
+  commit ~> SimplexPhase(t + 1) = clamp_int(next_phase, 1, 2)
+  revert ~> SimplexPivots(t + 1) = SimplexPivots(t)
+  revert ~> SimplexPhase(t + 1) = SimplexPhase(t)
+}
+
+pub enum LpStatus {
+  Optimal,
+  Infeasible,
+  Unbounded,
+}
+
+pub struct LpSolution {
+  status: LpStatus,
+  objective: Float,
+  primal_x: List<Float>,
+  dual_y: List<Float>,
+  unbounded_ray: List<Float>,
+  primal_residual: Float,
+  dual_violation: Float,
+  duality_gap: Float,
+  pivots: Int,
+}
+
+fn repeat_float(n: Int, val: Float) : List<Float> {
+  let out = []
+  for _i in 0..n {
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+fn repeat_bool(n: Int, val: Bool) : List<Bool> {
+  let out = []
+  for _i in 0..n {
+    let out = list_push(out, val)
+  }
+  return out
+}
+
+fn dot_vec(a: List<Float>, b: List<Float>) : Float {
+  let n = a.len()
+  let s = 0.0
+  for i in 0..n {
+    let s = s + a[i] * b[i]
+  }
+  return s
+}
+
+fn compute_primal_residual(a: List<List<Float>>, b: List<Float>, x: List<Float>) : Float {
+  let m = a.len()
+  let max_res = 0.0
+  for i in 0..m {
+    let ax_i = dot_vec(a[i], x)
+    let diff = abs(ax_i - b[i])
+    if diff > max_res {
+      let max_res = diff
+    }
+  }
+  return max_res
+}
+
+fn compute_dual_violation(a: List<List<Float>>, c: List<Float>, y: List<Float>) : Float {
+  let m = a.len()
+  let n = c.len()
+  let max_viol = 0.0
+  for j in 0..n {
+    let ya_j = 0.0
+    for i in 0..m {
+      let ya_j = ya_j + y[i] * a[i][j]
+    }
+    let viol = ya_j - c[j]
+    if viol > max_viol {
+      let max_viol = viol
+    }
+  }
+  return max_viol
+}
+
+/// Core revised simplex loop with Bland's anti-cycling rule.
+/// Returns (status_code, basis, b_inv, x_b, y_dual, ray, pivots).
+/// status_code: 0 = Optimal, 1 = Unbounded.
+fn revised_simplex_core(
+mat_a: List<List<Float>>,
+rhs_b: List<Float>,
+obj_c: List<Float>,
+init_basis: List<Int>,
+init_b_inv: List<List<Float>>,
+max_pivots: Int,
+) : (Int, List<Int>, List<List<Float>>, List<Float>, List<Float>, List<Float>, Int) {
+  let m = mat_a.len()
+  let n = obj_c.len()
+  let eps = 0.0000000010
+
+  let basis = init_basis
+  let b_inv = init_b_inv
+  let pivots = 0
+
+  let x_b = []
+  for i in 0..m {
+    let x_b = list_push(x_b, dot_vec(b_inv[i], rhs_b))
+  }
+
+  let y_dual = repeat_float(m, 0.0)
+  let ray = repeat_float(n, 0.0)
+
+  let status_code = 0
+  let running = true
+
+  while running {
+    if pivots >= max_pivots {
+      let running = false
+    } else {
+      for i in 0..m {
+        let s = 0.0
+        for k in 0..m {
+          let s = s + obj_c[basis[k]] * b_inv[k][i]
+        }
+        let y_dual = list_set(y_dual, i, s)
+      }
+
+      let is_basic = repeat_bool(n, false)
+      for k in 0..m {
+        let is_basic = list_set(is_basic, basis[k], true)
+      }
+
+      let enter_j = -1
+      let j = 0
+      while j < n && enter_j == -1 {
+        if !is_basic[j] {
+          let ya_j = 0.0
+          for i in 0..m {
+            let ya_j = ya_j + y_dual[i] * mat_a[i][j]
+          }
+          let rc = obj_c[j] - ya_j
+          if rc < 0.0 - eps {
+            let enter_j = j
+          }
+        }
+        let j = j + 1
+      }
+
+      if enter_j == -1 {
+        let status_code = 0
+        let running = false
+      } else {
+        let d = []
+        for i in 0..m {
+          let s = 0.0
+          for k in 0..m {
+            let s = s + b_inv[i][k] * mat_a[k][enter_j]
+          }
+          let d = list_push(d, s)
+        }
+
+        let leave_row = -1
+        let min_ratio = 1000000000000000000000000000000.0
+        for i in 0..m {
+          if d[i] > eps {
+            let raw_xb = if x_b[i] < 0.0 { 0.0 } else { x_b[i] }
+            let ratio = raw_xb / d[i]
+            if ratio < min_ratio - eps {
+              let min_ratio = ratio
+              let leave_row = i
+            } else {
+              if abs(ratio - min_ratio) <= eps {
+                if leave_row == -1 {
+                  let leave_row = i
+                } else {
+                  if basis[i] < basis[leave_row] {
+                    let leave_row = i
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if leave_row == -1 {
+          let ray = repeat_float(n, 0.0)
+          let ray = list_set(ray, enter_j, 1.0)
+          for i in 0..m {
+            let ray = list_set(ray, basis[i], 0.0 - d[i])
+          }
+          let status_code = 1
+          let running = false
+        } else {
+          let piv_val = d[leave_row]
+          let piv_row = b_inv[leave_row]
+          for k in 0..m {
+            let piv_row = list_set(piv_row, k, piv_row[k] / piv_val)
+          }
+          let b_inv = list_set(b_inv, leave_row, piv_row)
+
+          for i in 0..m {
+            if i != leave_row {
+              let factor = d[i]
+              if abs(factor) > 0.0000000000000010 {
+                let cur_row = b_inv[i]
+                for k in 0..m {
+                  let cur_row = list_set(cur_row, k, cur_row[k] - factor * piv_row[k])
+                }
+                let b_inv = list_set(b_inv, i, cur_row)
+              }
+            }
+          }
+
+          let basis = list_set(basis, leave_row, enter_j)
+          for i in 0..m {
+            let x_b = list_set(x_b, i, dot_vec(b_inv[i], rhs_b))
+          }
+          let pivots = pivots + 1
+        }
+      }
+    }
+  }
+
+  return (status_code, basis, b_inv, x_b, y_dual, ray, pivots)
+}
+
+/// Solves standard-form LP:
+///   minimize   c^T x
+///   subject to A x = b, x >= 0
+/// using deterministic Two-Phase Revised Simplex with Bland's anti-cycling rule.
+pub fn solve_standard_lp(a: List<List<Float>>, b: List<Float>, c: List<Float>) : LpSolution {
+  let m = a.len()
+  let n = c.len()
+  let eps = 0.000000010
+
+  let a_norm = []
+  let b_norm = []
+  let row_signs = []
+  for i in 0..m {
+    let sgn = if b[i] < 0.0 { -1.0 } else { 1.0 }
+    let row_signs = list_push(row_signs, sgn)
+    let b_norm = list_push(b_norm, b[i] * sgn)
+    let row = []
+    for j in 0..n {
+      let row = list_push(row, a[i][j] * sgn)
+    }
+    for k in 0..m {
+      if k == i {
+        let row = list_push(row, 1.0)
+      } else {
+        let row = list_push(row, 0.0)
+      }
+    }
+    let a_norm = list_push(a_norm, row)
+  }
+
+  let c_phase1 = []
+  for _j in 0..n {
+    let c_phase1 = list_push(c_phase1, 0.0)
+  }
+  for _k in 0..m {
+    let c_phase1 = list_push(c_phase1, 1.0)
+  }
+
+  let init_basis = []
+  let init_b_inv = []
+  for i in 0..m {
+    let init_basis = list_push(init_basis, n + i)
+    let id_row = []
+    for k in 0..m {
+      if k == i {
+        let id_row = list_push(id_row, 1.0)
+      } else {
+        let id_row = list_push(id_row, 0.0)
+      }
+    }
+    let init_b_inv = list_push(init_b_inv, id_row)
+  }
+
+  let p1 = revised_simplex_core(a_norm, b_norm, c_phase1, init_basis, init_b_inv, 2000)
+  let basis1 = p1[1]
+  let b_inv1 = p1[2]
+  let x_b1 = p1[3]
+  let y_p1 = p1[4]
+  let pivots1 = p1[6]
+
+  let p1_obj = 0.0
+  for i in 0..m {
+    if basis1[i] >= n {
+      let p1_obj = p1_obj + x_b1[i]
+    }
+  }
+
+  if p1_obj > eps {
+    let empty_x = repeat_float(n, 0.0)
+    let farkas_y = []
+    for i in 0..m {
+      let farkas_y = list_push(farkas_y, y_p1[i] * row_signs[i])
+    }
+    return LpSolution {
+      status: LpStatus::Infeasible,
+      objective: 0.0,
+      primal_x: empty_x,
+      dual_y: farkas_y,
+      unbounded_ray: [],
+      primal_residual: p1_obj,
+      dual_violation: 0.0,
+      duality_gap: 0.0,
+      pivots: pivots1,
+    }
+  }
+
+  // Drive any zero-valued artificial variables out of basis
+  for i in 0..m {
+    if basis1[i] >= n {
+      let pivot_col = -1
+      let j = 0
+      while j < n && pivot_col == -1 {
+        let already_basic = false
+        for k in 0..m {
+          if basis1[k] == j {
+            let already_basic = true
+          }
+        }
+        if !already_basic {
+          let d_i = 0.0
+          for k in 0..m {
+            let d_i = d_i + b_inv1[i][k] * a_norm[k][j]
+          }
+          if abs(d_i) > 0.0000000010 {
+            let pivot_col = j
+          }
+        }
+        let j = j + 1
+      }
+      if pivot_col != -1 {
+        let d_col = []
+        for r in 0..m {
+          let s = 0.0
+          for k in 0..m {
+            let s = s + b_inv1[r][k] * a_norm[k][pivot_col]
+          }
+          let d_col = list_push(d_col, s)
+        }
+        let piv_val = d_col[i]
+        let piv_row = b_inv1[i]
+        for k in 0..m {
+          let piv_row = list_set(piv_row, k, piv_row[k] / piv_val)
+        }
+        let b_inv1 = list_set(b_inv1, i, piv_row)
+        for r in 0..m {
+          if r != i {
+            let factor = d_col[r]
+            let cur_row = b_inv1[r]
+            for k in 0..m {
+              let cur_row = list_set(cur_row, k, cur_row[k] - factor * piv_row[k])
+            }
+            let b_inv1 = list_set(b_inv1, r, cur_row)
+          }
+        }
+        let basis1 = list_set(basis1, i, pivot_col)
+      }
+    }
+  }
+
+  let a_p2 = []
+  for i in 0..m {
+    let row = []
+    for j in 0..n {
+      let row = list_push(row, a_norm[i][j])
+    }
+    let a_p2 = list_push(a_p2, row)
+  }
+
+  let p2 = revised_simplex_core(a_p2, b_norm, c, basis1, b_inv1, 4000)
+  let status2 = p2[0]
+  let basis2 = p2[1]
+  let x_b2 = p2[3]
+  let y_p2 = p2[4]
+  let ray2 = p2[5]
+  let total_pivots = pivots1 + p2[6]
+
+  if status2 == 1 {
+    return LpSolution {
+      status: LpStatus::Unbounded,
+      objective: -1000000000000000000000000000000.0,
+      primal_x: [],
+      dual_y: [],
+      unbounded_ray: ray2,
+      primal_residual: 0.0,
+      dual_violation: 0.0,
+      duality_gap: 0.0,
+      pivots: total_pivots,
+    }
+  }
+
+  let x_sol = repeat_float(n, 0.0)
+  for i in 0..m {
+    if basis2[i] < n {
+      let val = if x_b2[i] < 0.0 { 0.0 } else { x_b2[i] }
+      let x_sol = list_set(x_sol, basis2[i], val)
+    }
+  }
+
+  let y_sol = []
+  for i in 0..m {
+    let y_sol = list_push(y_sol, y_p2[i] * row_signs[i])
+  }
+
+  let primal_obj = dot_vec(c, x_sol)
+  let dual_obj = dot_vec(b, y_sol)
+  let p_res = compute_primal_residual(a, b, x_sol)
+  let d_viol = compute_dual_violation(a, c, y_sol)
+  let gap = abs(primal_obj - dual_obj)
+
+  return LpSolution {
+    status: LpStatus::Optimal,
+    objective: primal_obj,
+    primal_x: x_sol,
+    dual_y: y_sol,
+    unbounded_ray: ray2,
+    primal_residual: p_res,
+    dual_violation: d_viol,
+    duality_gap: gap,
+    pivots: total_pivots,
+  }
+}
+
+/// Solves inequality-form LP:
+///   minimize   c^T x
+///   subject to A x <= b, x >= 0
+pub fn solve_inequality_lp(a: List<List<Float>>, b: List<Float>, c: List<Float>) : LpSolution {
+  let m = a.len()
+  let n = c.len()
+  let a_std = []
+  for i in 0..m {
+    let row = []
+    for j in 0..n {
+      let row = list_push(row, a[i][j])
+    }
+    for k in 0..m {
+      if k == i {
+        let row = list_push(row, 1.0)
+      } else {
+        let row = list_push(row, 0.0)
+      }
+    }
+    let a_std = list_push(a_std, row)
+  }
+  let c_std = []
+  for j in 0..n {
+    let c_std = list_push(c_std, c[j])
+  }
+  for _k in 0..m {
+    let c_std = list_push(c_std, 0.0)
+  }
+  let full_sol = solve_standard_lp(a_std, b, c_std)
+  let x_orig = []
+  if full_sol.primal_x.len() >= n {
+    for j in 0..n {
+      let x_orig = list_push(x_orig, full_sol.primal_x[j])
+    }
+  }
+  return LpSolution {
+    status: full_sol.status,
+    objective: full_sol.objective,
+    primal_x: x_orig,
+    dual_y: full_sol.dual_y,
+    unbounded_ray: full_sol.unbounded_ray,
+    primal_residual: full_sol.primal_residual,
+    dual_violation: full_sol.dual_violation,
+    duality_gap: full_sol.duality_gap,
+    pivots: full_sol.pivots,
+  }
+}

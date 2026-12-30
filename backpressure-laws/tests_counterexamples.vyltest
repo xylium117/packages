@@ -1,0 +1,52 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/backpressure-laws`.
+
+use std::temporal
+use src::lib
+
+// Adversarial branch: buffer overflow beyond capacity must be PRUNED by BufferNonOverflow.
+branch adversarial_buffer_overflow() {
+  commit ~> BufferOccupancy(t + 1) = 105
+  revert ~> BufferOccupancy(t + 1) = BufferOccupancy(t)
+}
+
+// Adversarial branch: exceeding high watermark without activating backpressure must be PRUNED.
+branch adversarial_missed_backpressure() {
+  commit ~> BufferOccupancy(t + 1) = 90
+  commit ~> BackpressureActive(t + 1) = 0
+  revert ~> BufferOccupancy(t + 1) = BufferOccupancy(t)
+  revert ~> BackpressureActive(t + 1) = BackpressureActive(t)
+}
+
+// Adversarial branch: dropping High priority while Low priority remains queued must be PRUNED.
+branch adversarial_priority_inversion_drop() {
+  commit ~> DroppedPriority(t + 1) = 3
+  commit ~> MinQueuedPriority(t + 1) = 1
+  revert ~> DroppedPriority(t + 1) = DroppedPriority(t)
+  revert ~> MinQueuedPriority(t + 1) = MinQueuedPriority(t)
+}
+
+test pruned_backpressure_violations {
+  adversarial_buffer_overflow()
+  assert BufferOccupancy(1) == 0
+  adversarial_missed_backpressure()
+  assert BufferOccupancy(2) == 0
+  adversarial_priority_inversion_drop()
+  assert DroppedPriority(3) == 0
+}
+
+test counterexamples_watermarks_credits_and_fairness {
+  let bad_cfg = WatermarkConfig { capacity: 100, high_watermark: 40, low_watermark: 80 }
+  assert !watermark_config_valid(bad_cfg)
+
+  assert !priority_drop_legal(Priority::Critical, Priority::Low)
+  assert !priority_drop_legal(Priority::High, Priority::Normal)
+
+  let unfair = QueueWeights { class_a_weight: 3, class_b_weight: 1, class_a_served: 10, class_b_served: 30 }
+  assert !fair_queue_within_bound(unfair, 2)
+
+  let over_credit = FlowState { occupancy: 50, capacity: 100, credits_remaining: 60, in_flight: 50, backpressure_active: false }
+  assert !flow_credits_valid(over_credit)
+
+  assert !trace_non_overflow([10, 50, 101], 100)
+  assert !trace_smooth_drain([80, 10], 20)
+}

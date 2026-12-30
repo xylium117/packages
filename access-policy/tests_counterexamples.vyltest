@@ -1,0 +1,128 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/access-policy`.
+
+use std::collections
+use std::graph
+use src::lib
+
+branch adversarial_allow_during_deny() {
+  commit ~> ExplicitDeny(t + 1) = 1
+  commit ~> AllowDecision(t + 1) = 1
+  revert ~> ExplicitDeny(t + 1) = 0
+  revert ~> AllowDecision(t + 1) = 0
+}
+
+branch adversarial_excess_privilege() {
+  commit ~> GrantedPerms(t + 1) = 5
+  commit ~> RequiredPerms(t + 1) = 2
+  revert ~> GrantedPerms(t + 1) = GrantedPerms(t)
+  revert ~> RequiredPerms(t + 1) = RequiredPerms(t)
+}
+
+branch adversarial_sod_and_escalation() {
+  commit ~> StaticSodConflict(t + 1) = 1
+  commit ~> EscalatedPerms(t + 1) = 1
+  revert ~> StaticSodConflict(t + 1) = 0
+  revert ~> EscalatedPerms(t + 1) = 0
+}
+
+branch adversarial_delegation_overflow() {
+  commit ~> DelegationDepth(t + 1) = 6
+  commit ~> MaxDelegationDepth(t + 1) = 3
+  revert ~> DelegationDepth(t + 1) = DelegationDepth(t)
+  revert ~> MaxDelegationDepth(t + 1) = MaxDelegationDepth(t)
+}
+
+test pruned_adversarial_policy_branches {
+  adversarial_allow_during_deny()
+  assert ExplicitDeny(1) == 0
+  assert AllowDecision(1) == 0
+
+  adversarial_excess_privilege()
+  assert GrantedPerms(2) <= RequiredPerms(2)
+
+  adversarial_sod_and_escalation()
+  assert StaticSodConflict(3) == 0
+  assert EscalatedPerms(3) == 0
+
+  adversarial_delegation_overflow()
+  assert DelegationDepth(4) <= MaxDelegationDepth(4)
+}
+
+test counterexamples_deny_overrides_allow {
+  let roles = strset_insert(strset_new(), "admin")
+  let ctx = AccessContext {
+    subject: "mallory",
+    roles: roles,
+    action: "write",
+    resource: "prod-db",
+    clearance: 5,
+    env: "prod",
+  }
+  let r_allow = PolicyRule {
+    rule_id: "allow-all",
+    effect: Effect::Allow,
+    subject_role: "admin",
+    action: "*",
+    resource: "*",
+    required_clearance: 1,
+    required_env: "",
+  }
+  let r_deny = PolicyRule {
+    rule_id: "deny-prod-db",
+    effect: Effect::Deny,
+    subject_role: "admin",
+    action: "write",
+    resource: "prod-db",
+    required_clearance: 1,
+    required_env: "prod",
+  }
+  let d = evaluate_policy([r_allow, r_deny], ctx)
+  let denied = match d {
+    Decision::Deny => true,
+    _ => false,
+  }
+  assert denied
+}
+
+test counterexamples_least_privilege_and_sod_violations {
+  let req = strset_insert(strset_new(), "read")
+  let over = strset_insert(strset_insert(strset_new(), "read"), "admin")
+  assert !check_least_privilege(over, req)
+  assert strset_contains(excess_privileges(over, req), "admin")
+
+  let conflict = strset_insert(strset_insert(strset_new(), "initiator"), "approver")
+  let mutex = [SodPair { role_a: "initiator", role_b: "approver" }]
+  assert !check_static_sod(conflict, mutex)
+  assert !check_dynamic_sod(conflict, mutex)
+}
+
+test counterexamples_cycles_delegation_and_rebac_gaps {
+  // Cyclic role hierarchy must be rejected
+  let cyclic = [
+    RoleEdge { parent_role: "a", child_role: "b" },
+    RoleEdge { parent_role: "b", child_role: "c" },
+    RoleEdge { parent_role: "c", child_role: "a" },
+  ]
+  assert !role_hierarchy_acyclic(cyclic)
+
+  // Escalating delegation (delegating permission not held) must fail
+  let p_read = strset_insert(strset_new(), "read")
+  let p_write = strset_insert(strset_insert(strset_new(), "read"), "write")
+  let bad_escalation = [
+    DelegationLink { delegator: "a", delegatee: "b", delegator_perms: p_read, delegated_perms: p_write },
+  ]
+  assert !check_delegation_chain(bad_escalation, 3)
+
+  // Delegation depth exceeding cap must fail
+  let ok_link = DelegationLink { delegator: "a", delegatee: "b", delegator_perms: p_read, delegated_perms: p_read }
+  let link2 = DelegationLink { delegator: "b", delegatee: "c", delegator_perms: p_read, delegated_perms: p_read }
+  assert !check_delegation_chain([ok_link, link2], 1)
+
+  // Self-delegation must fail
+  let self_link = DelegationLink { delegator: "a", delegatee: "a", delegator_perms: p_read, delegated_perms: p_read }
+  assert !check_delegation_chain([self_link], 3)
+
+  // Missing ReBAC relationship path must fail
+  let rg = graph_add_edge(graph_new(), "user:bob", "group:sales")
+  assert !check_rebac_access(rg, "user:bob", "doc:secret", "group:eng")
+}

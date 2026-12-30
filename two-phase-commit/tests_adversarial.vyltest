@@ -1,0 +1,23 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@veyll/two-phase-commit`.
+
+use src::lib
+
+test pruned_non_unanimous_commit_rejected {
+  // 1 yes vote and 1 no vote, then attempting CoordPhase = 2 (Committed) violates AtomicCommitInvariant
+  tpc_record_vote(1, 0)
+  tpc_record_vote(0, 1)
+  tpc_finalize_decision(2, 1)
+  // Commit pruned -> revert keeps CoordPhase at 1 (WaitingVotes)
+  assert CoordPhase(3) == 1
+  assert NoVotes(3) == 1
+}
+
+test adversarial_presumed_commit_recovery_and_empty_cluster {
+  // PresumedCommit with PREPARE logged but no explicit ABORT recovers Committed
+  let c0 = tpc_begin_prepare(tpc_cluster_new("tx-pc", TpcVariant::PresumedCommit, ["p1"]))
+  assert match tpc_crash_recover_coordinator(c0) { CoordState::Committed => true, _ => false }
+
+  // Empty participant list cannot commit
+  let empty = tpc_coordinator_decide(tpc_begin_prepare(tpc_cluster_new("tx-empty", TpcVariant::Standard, [])))
+  assert match empty.coord_state { CoordState::Aborted => true, _ => false }
+}

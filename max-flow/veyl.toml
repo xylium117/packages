@@ -1,0 +1,16 @@
+[package]
+name = "@veyll/max-flow"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Dinic, Push-Relabel, Edmonds-Karp, min-cost max-flow, and circulation-with-demands network flow solvers"
+license = "MIT OR Apache-2.0"
+keywords = ["max-flow", "dinic", "push-relabel", "edmonds-karp", "min-cost-flow", "circulation"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+NonNegativeTotalFlow = "forall t: TotalFlow(t) >= 0"
+NonNegativeAugmentations = "forall t: Augmentations(t) >= 0"
+NonNegativeRelabels = "forall t: Relabels(t) >= 0"

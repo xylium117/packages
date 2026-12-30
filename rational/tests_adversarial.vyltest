@@ -1,0 +1,33 @@
+use src::lib
+
+test pruned_negative_reduction_branch {
+  rational_op_step(-5)
+  assert ReductionCount(1) == 0
+}
+
+test adversarial_negative_denom_normalized {
+  let r = rat_from_i64(6, -9)
+  assert r.den.sign == 1
+  assert r.num.sign == -1
+  assert rat_eq(r, rat_from_i64(-2, 3))
+}
+
+test adversarial_zero_numerator_normalizes_denom {
+  let r = rat_from_i64(0, -42)
+  assert r.num.sign == 0
+  assert big_eq(r.den, big_one())
+}
+
+test adversarial_negative_continued_fraction {
+  let r = rat_from_i64(-355, 113)
+  let cf = to_continued_fraction(r)
+  let rec = from_continued_fraction(cf)
+  assert rat_eq(r, rec)
+}
+
+test adversarial_div_mod_by_zero_safe {
+  let a = big_from_i64(12345)
+  let dm = big_div_mod(a, big_zero())
+  assert big_eq(dm[0], big_zero())
+  assert big_eq(dm[1], big_zero())
+}

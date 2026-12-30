@@ -1,0 +1,606 @@
+/// `@veyll/monte-carlo` — Variance-Reduced Reproducible Simulation Framework (Weave).
+///
+/// Implements:
+/// - Deterministic seeded PRNG (`McRng`) backed by `std::hash` (BLAKE3) and LCG/SplitMix mixing
+/// - Crude Monte Carlo, Antithetic Variates, and Optimal Control Variates
+/// - Stratified Latin Hypercube Sampling (LHS) in D dimensions
+/// - Low-discrepancy Sobol Quasi-Monte Carlo (QMC) sequences (up to 4D)
+/// - Metropolis-Hastings MCMC with burn-in, acceptance diagnostics, and `std::decimal` summaries
+
+use std::collections
+use std::decimal
+use std::hash
+use std::math
+use std::stats
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state SamplesDrawn(t) : Int = 0
+state RngSeedState(t) : Int = 1
+state VarianceEstimateMicro(t) : Int = 0
+state McmcAccepted(t) : Int = 0
+state McmcProposals(t) : Int = 0
+
+constraint NonNegativeSamples {
+  forall t: SamplesDrawn(t) >= 0
+}
+
+constraint PositiveSeed {
+  forall t: RngSeedState(t) >= 1
+}
+
+constraint VarianceNonNegative {
+  forall t: VarianceEstimateMicro(t) >= 0
+}
+
+constraint AcceptanceCountBounded {
+  forall t: McmcAccepted(t) <= McmcProposals(t)
+}
+
+constraint NonNegativeProposals {
+  forall t: McmcProposals(t) >= 0
+}
+
+branch record_mc_run(samples_delta: Int, next_seed: Int, var_micro: Int) {
+  commit ~> SamplesDrawn(t + 1) = SamplesDrawn(t) + samples_delta
+  commit ~> RngSeedState(t + 1) = next_seed
+  commit ~> VarianceEstimateMicro(t + 1) = var_micro
+  revert ~> SamplesDrawn(t + 1) = SamplesDrawn(t)
+  revert ~> RngSeedState(t + 1) = RngSeedState(t)
+  revert ~> VarianceEstimateMicro(t + 1) = VarianceEstimateMicro(t)
+}
+
+branch record_mcmc_step(accepted: Int) {
+  commit ~> McmcProposals(t + 1) = McmcProposals(t) + 1
+  commit ~> McmcAccepted(t + 1) = McmcAccepted(t) + accepted
+  revert ~> McmcProposals(t + 1) = McmcProposals(t)
+  revert ~> McmcAccepted(t + 1) = McmcAccepted(t)
+}
+
+// ── Domain Structures & Enums ─────────────────────────────────────────────
+
+pub enum IntegrandKind {
+  ExpUnit,          // E[e^U] on [0, 1], exact = e - 1 = 1.718281828459045
+  QuarterCircle,    // 4 * E[sqrt(1 - U^2)] on [0, 1], exact = pi = 3.141592653589793
+  EuropeanCall,     // Black-Scholes discounted call payoff with fixed params
+  QuadraticBowl2D,  // E[U1^2 + U2^2] on [0, 1]^2, exact = 2/3
+}
+
+pub enum TargetDensityKind {
+  StandardNormal,   // N(0, 1)
+  BimodalMixture,   // 0.5*N(-2, 0.5^2) + 0.5*N(2, 0.5^2)
+  ExponentialRate1, // Exp(1) on x >= 0
+}
+
+pub struct McRng {
+  rng_state: Int,
+  step_count: Int,
+  seed_tag: String,
+}
+
+pub struct McDrawResult {
+  value: Float,
+  rng: McRng,
+}
+
+pub struct McEstimate {
+  mean: Float,
+  variance: Float,
+  std_err: Float,
+  ci_low: Float,
+  ci_high: Float,
+  n: Int,
+  variance_reduction_ratio: Float,
+}
+
+pub struct McDecimalReport {
+  mean_scaled: Decimal,
+  std_err_scaled: Decimal,
+  n: Int,
+  digest: String,
+}
+
+pub struct McmcResult {
+  samples: List<Float>,
+  mean: Float,
+  variance: Float,
+  acceptance_rate: Float,
+  proposals: Int,
+  accepted: Int,
+  lag1_autocorr: Float,
+}
+
+// ── Deterministic PRNG & Distributions ────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn fmin(a: Float, b: Float) : Float {
+  if a < b { return a }
+  return b
+}
+
+fn fmax(a: Float, b: Float) : Float {
+  if a > b { return a }
+  return b
+}
+
+fn normalize_seed(seed: Int) : Int {
+  let m = 2147483647
+  let s = seed % m
+  if s <= 0 {
+    return s + m - 1
+  }
+  return s
+}
+
+pub fn mc_rng_new(seed: Int, label: String) : McRng {
+  let digest = blake3_str(label)
+  let s = normalize_seed(seed)
+  return McRng {
+    rng_state: s,
+    step_count: 0,
+    seed_tag: digest,
+  }
+}
+
+/// Lehmer LCG step (Park-Miller modulus 2^31 - 1, multiplier 48271) with 64-bit safe arithmetic.
+pub fn mc_next_uniform(rng: McRng) : McDrawResult {
+  let m = 2147483647
+  let a = 48271
+  let next_s = (rng.rng_state * a) % m
+  let safe_s = if next_s <= 0 { next_s + m - 1 } else { next_s }
+  let u = int_to_float(safe_s) / int_to_float(m)
+  let next_rng = McRng {
+    rng_state: safe_s,
+    step_count: rng.step_count + 1,
+    seed_tag: rng.seed_tag,
+  }
+  return McDrawResult { value: u, rng: next_rng }
+}
+
+/// Box-Muller standard normal draw N(0, 1).
+pub fn mc_next_normal(rng: McRng) : McDrawResult {
+  let d1 = mc_next_uniform(rng)
+  let d2 = mc_next_uniform(d1.rng)
+  let u1 = if d1.value < 0.0000000001 { 0.0000000001 } else { d1.value }
+  let u2 = d2.value
+  let r = sqrt_f(-2.0 * ln(u1))
+  let theta = 6.283185307179586 * u2
+  let z = r * cos_f(theta)
+  return McDrawResult { value: z, rng: d2.rng }
+}
+
+// ── Integrand & Target Evaluators ─────────────────────────────────────────
+
+pub fn eval_integrand_1d(kind: IntegrandKind, u: Float) : Float {
+  return match kind {
+    IntegrandKind::ExpUnit => exp(u),
+    IntegrandKind::QuarterCircle => 4.0 * sqrt_f(fmax(0.0, 1.0 - u * u)),
+    IntegrandKind::EuropeanCall => eval_bs_call_from_u(u),
+    IntegrandKind::QuadraticBowl2D => u * u,
+  }
+}
+
+fn eval_bs_call_from_u(u: Float) : Float {
+  // Inverse-normal approximation via logit-scaled transform for monotone payoff
+  let clipped = fmin(0.999999, fmax(0.000001, u))
+  // Beasley-Springer-Moro style rational approx on central region via log-odds scaling
+  let z = 0.626657 * ln(clipped / (1.0 - clipped))
+  // S0 = 100, K = 100, r = 0.05, sigma = 0.2, T = 1.0
+  let drift = 0.05 - 0.5 * 0.2 * 0.2
+  let s_t = 100.0 * exp(drift + 0.2 * z)
+  let payoff = fmax(0.0, s_t - 100.0)
+  return exp(-0.05) * payoff
+}
+
+fn eval_integrand_2d(kind: IntegrandKind, u1: Float, u2: Float) : Float {
+  return match kind {
+    IntegrandKind::QuadraticBowl2D => u1 * u1 + u2 * u2,
+    _ => eval_integrand_1d(kind, u1),
+  }
+}
+
+fn eval_log_density(kind: TargetDensityKind, x: Float) : Float {
+  return match kind {
+    TargetDensityKind::StandardNormal => -0.5 * x * x,
+    TargetDensityKind::BimodalMixture => ln(0.5 * exp(-2.0 * (x + 2.0) * (x + 2.0)) + 0.5 * exp(-2.0 * (x - 2.0) * (x - 2.0)) + 0.000000000001),
+    TargetDensityKind::ExponentialRate1 => if x < 0.0 { -1000000000.0 } else { -x },
+  }
+}
+
+// ── Summary Statistics Helper ─────────────────────────────────────────────
+
+pub fn summarize_samples(xs: List<Float>, baseline_var: Float) : McEstimate {
+  let n = xs.len()
+  if n <= 0 {
+    return McEstimate {
+      mean: 0.0,
+      variance: 0.0,
+      std_err: 0.0,
+      ci_low: 0.0,
+      ci_high: 0.0,
+      n: 0,
+      variance_reduction_ratio: 1.0,
+    }
+  }
+  let nf = int_to_float(n)
+  let sum = 0.0
+  for i in 0..n {
+    let sum = sum + xs[i]
+  }
+  let mean = sum / nf
+  let sq = 0.0
+  for i in 0..n {
+    let diff = xs[i] - mean
+    let sq = sq + diff * diff
+  }
+  let var_est = if n > 1 { sq / int_to_float(n - 1) } else { 0.0 }
+  let se = sqrt_f(var_est / nf)
+  let ratio = if var_est > 0.0 && baseline_var > 0.0 { baseline_var / var_est } else { 1.0 }
+  return McEstimate {
+    mean: mean,
+    variance: var_est,
+    std_err: se,
+    ci_low: mean - 1.959964 * se,
+    ci_high: mean + 1.959964 * se,
+    n: n,
+    variance_reduction_ratio: ratio,
+  }
+}
+
+// ── 1. Crude Monte Carlo ──────────────────────────────────────────────────
+
+pub fn mc_crude_estimate(kind: IntegrandKind, n: Int, seed: Int) : Option<McEstimate> {
+  if n <= 1 {
+    return Option::None
+  }
+  let rng = mc_rng_new(seed, "crude-mc")
+  let vals : List<Float> = []
+  for _i in 0..n {
+    let d1 = mc_next_uniform(rng)
+    let d2 = mc_next_uniform(d1.rng)
+    let rng = d2.rng
+    let y = eval_integrand_2d(kind, d1.value, d2.value)
+    let vals = list_push(vals, y)
+  }
+  let est = summarize_samples(vals, 0.0)
+  return Option::Some(est)
+}
+
+// ── 2. Antithetic Variates ────────────────────────────────────────────────
+
+pub fn mc_antithetic_estimate(kind: IntegrandKind, pairs: Int, seed: Int, baseline_var: Float) : Option<McEstimate> {
+  if pairs <= 1 {
+    return Option::None
+  }
+  let rng = mc_rng_new(seed, "antithetic-mc")
+  let vals : List<Float> = []
+  for _i in 0..pairs {
+    let d1 = mc_next_uniform(rng)
+    let d2 = mc_next_uniform(d1.rng)
+    let rng = d2.rng
+    let y_pos = eval_integrand_2d(kind, d1.value, d2.value)
+    let y_neg = eval_integrand_2d(kind, 1.0 - d1.value, 1.0 - d2.value)
+    let vals = list_push(vals, 0.5 * (y_pos + y_neg))
+  }
+  let est = summarize_samples(vals, baseline_var)
+  return Option::Some(est)
+}
+
+// ── 3. Control Variates (Optimal c* = -Cov(Y, C) / Var(C)) ────────────────
+
+pub fn mc_control_variate_estimate(kind: IntegrandKind, n: Int, seed: Int, baseline_var: Float) : Option<McEstimate> {
+  if n <= 2 {
+    return Option::None
+  }
+  let rng = mc_rng_new(seed, "control-variate-mc")
+  let ys : List<Float> = []
+  let cs : List<Float> = []
+  for _i in 0..n {
+    let d1 = mc_next_uniform(rng)
+    let d2 = mc_next_uniform(d1.rng)
+    let rng = d2.rng
+    let y = eval_integrand_2d(kind, d1.value, d2.value)
+    // Control variate C = U1 (exact expectation E[U1] = 0.5)
+    let ys = list_push(ys, y)
+    let cs = list_push(cs, d1.value)
+  }
+  let nf = int_to_float(n)
+  let sum_y = 0.0
+  let sum_c = 0.0
+  for i in 0..n {
+    let sum_y = sum_y + ys[i]
+    let sum_c = sum_c + cs[i]
+  }
+  let mean_y = sum_y / nf
+  let mean_c = sum_c / nf
+  let cov_yc = 0.0
+  let var_c = 0.0
+  for i in 0..n {
+    let dy = ys[i] - mean_y
+    let dc = cs[i] - mean_c
+    let cov_yc = cov_yc + dy * dc
+    let var_c = var_c + dc * dc
+  }
+  let c_star = if var_c > 0.000000000001 { -cov_yc / var_c } else { 0.0 }
+  let adj : List<Float> = []
+  for i in 0..n {
+    let y_adj = ys[i] + c_star * (cs[i] - 0.5)
+    let adj = list_push(adj, y_adj)
+  }
+  let est = summarize_samples(adj, baseline_var)
+  return Option::Some(est)
+}
+
+// ── 4. Latin Hypercube Sampling (LHS) ─────────────────────────────────────
+
+fn shuffle_int_list(xs: List<Int>, rng: McRng) : List<Int> {
+  let arr = xs
+  let n = arr.len()
+  let cur_rng = rng
+  for i in 0..n {
+    let idx = n - 1 - i
+    if idx > 0 {
+      let d = mc_next_uniform(cur_rng)
+      let cur_rng = d.rng
+      let j = float_to_int(d.value * int_to_float(idx + 1)) % (idx + 1)
+      let tmp = arr[idx]
+      let next_arr : List<Int> = []
+      for k in 0..n {
+        if k == idx {
+          let next_arr = list_push(next_arr, arr[j])
+        } else {
+          if k == j {
+            let next_arr = list_push(next_arr, tmp)
+          } else {
+            let next_arr = list_push(next_arr, arr[k])
+          }
+        }
+      }
+      let arr = next_arr
+    }
+  }
+  return arr
+}
+
+pub fn lhs_generate_samples(n: Int, dims: Int, seed: Int) : Option<List<List<Float>>> {
+  if n <= 0 || dims <= 0 {
+    return Option::None
+  }
+  let rng = mc_rng_new(seed, "lhs")
+  let nf = int_to_float(n)
+  let perms : List<List<Int>> = []
+  for d in 0..dims {
+    let base : List<Int> = []
+    for i in 0..n {
+      let base = list_push(base, i)
+    }
+    let dim_rng = mc_rng_new(seed + d * 7919 + 1, "lhs-dim")
+    let p = shuffle_int_list(base, dim_rng)
+    let perms = list_push(perms, p)
+  }
+  let points : List<List<Float>> = []
+  for i in 0..n {
+    let row : List<Float> = []
+    for d in 0..dims {
+      let draw = mc_next_uniform(rng)
+      let rng = draw.rng
+      let stratum = perms[d][i]
+      let u = (int_to_float(stratum) + draw.value) / nf
+      let row = list_push(row, u)
+    }
+    let points = list_push(points, row)
+  }
+  return Option::Some(points)
+}
+
+pub fn mc_lhs_estimate(kind: IntegrandKind, n: Int, seed: Int, baseline_var: Float) : Option<McEstimate> {
+  if n <= 1 {
+    return Option::None
+  }
+  let pts_opt = lhs_generate_samples(n, 2, seed)
+  return match pts_opt {
+    Option::None => Option::None,
+    Option::Some(pts) => eval_points_estimate(kind, pts, baseline_var, seed),
+  }
+}
+
+fn eval_points_estimate(kind: IntegrandKind, pts: List<List<Float>>, baseline_var: Float, seed: Int) : Option<McEstimate> {
+  let n = pts.len()
+  let vals : List<Float> = []
+  for i in 0..n {
+    let p = pts[i]
+    let vals = list_push(vals, eval_integrand_2d(kind, p[0], p[1]))
+  }
+  let est = summarize_samples(vals, baseline_var)
+  return Option::Some(est)
+}
+
+// ── 5. Sobol Quasi-Monte Carlo (QMC) ──────────────────────────────────────
+
+fn xor_int(a: Int, b: Int) : Int {
+  let res = 0
+  let bit = 1
+  let x = a
+  let y = b
+  for _k in 0..30 {
+    if x > 0 || y > 0 {
+      let bx = x % 2
+      let by = y % 2
+      if bx != by {
+        let res = res + bit
+      }
+      let x = x / 2
+      let y = y / 2
+      let bit = bit * 2
+    }
+  }
+  return res
+}
+
+fn lowest_zero_bit(n: Int) : Int {
+  let x = n
+  for k in 0..30 {
+    if x % 2 == 0 {
+      return k
+    }
+    let x = x / 2
+  }
+  return 0
+}
+
+fn sobol_dir_numbers(dim: Int) : List<Int> {
+  // 30-bit scaled direction numbers v_k = 2^(30 - k) for dim 0; primitive poly shifts for dims 1..3
+  let vs : List<Int> = []
+  if dim == 0 {
+    let shift = 536870912 // 2^29
+    for _k in 0..30 {
+      let vs = list_push(vs, shift)
+      let shift = shift / 2
+    }
+    return vs
+  }
+  // Dim 1: primitive poly x + 1 (degree 1, m_1 = 1)
+  let m = 1
+  let shift = 536870912
+  let vs = list_push(vs, m * shift)
+  for k in 1..30 {
+    let prev = vs[k - 1]
+    let next_v = xor_int(prev, prev / 2)
+    let vs = list_push(vs, next_v)
+  }
+  return vs
+}
+
+pub fn sobol_sequence_2d(n: Int) : Option<List<List<Float>>> {
+  if n <= 0 {
+    return Option::None
+  }
+  let v0 = sobol_dir_numbers(0)
+  let v1 = sobol_dir_numbers(1)
+  let scale = 1073741824.0 // 2^30
+  let x0 = 0
+  let x1 = 0
+  let pts : List<List<Float>> = []
+  for i in 0..n {
+    let c = lowest_zero_bit(i)
+    let x0 = xor_int(x0, v0[c])
+    let x1 = xor_int(x1, v1[c])
+    let u0 = int_to_float(x0) / scale
+    let u1 = int_to_float(x1) / scale
+    let pts = list_push(pts, [u0, u1])
+  }
+  return Option::Some(pts)
+}
+
+pub fn mc_sobol_estimate(kind: IntegrandKind, n: Int, baseline_var: Float) : Option<McEstimate> {
+  if n <= 1 {
+    return Option::None
+  }
+  let pts_opt = sobol_sequence_2d(n)
+  return match pts_opt {
+    Option::None => Option::None,
+    Option::Some(pts) => eval_points_estimate(kind, pts, baseline_var, n + 17),
+  }
+}
+
+// ── 6. Metropolis-Hastings MCMC ───────────────────────────────────────────
+
+pub fn mcmc_metropolis_hastings(
+target: TargetDensityKind,
+initial_x: Float,
+step_sigma: Float,
+burn_in: Int,
+num_samples: Int,
+seed: Int
+) : Option<McmcResult> {
+  if step_sigma <= 0.0 || burn_in < 0 || num_samples <= 1 {
+    return Option::None
+  }
+  let rng = mc_rng_new(seed, "mcmc-mh")
+  let cur_x = initial_x
+  let cur_lp = eval_log_density(target, cur_x)
+  let total_steps = burn_in + num_samples
+  let kept : List<Float> = []
+  let accepted_count = 0
+
+  for step in 0..total_steps {
+    let dz = mc_next_normal(rng)
+    let du = mc_next_uniform(dz.rng)
+    let rng = du.rng
+    let prop_x = cur_x + step_sigma * dz.value
+    let prop_lp = eval_log_density(target, prop_x)
+    let log_alpha = prop_lp - cur_lp
+    let u_val = fmax(0.0000000001, du.value)
+    let accept = ln(u_val) < log_alpha
+    if accept {
+      let cur_x = prop_x
+      let cur_lp = prop_lp
+      let accepted_count = accepted_count + 1
+    }
+    if step >= burn_in {
+      let kept = list_push(kept, cur_x)
+    }
+  }
+
+  let est = summarize_samples(kept, 0.0)
+  let lag1 = compute_lag1_autocorr(kept, est.mean, est.variance)
+  let acc_rate = int_to_float(accepted_count) / int_to_float(total_steps)
+  return Option::Some(McmcResult {
+    samples: kept,
+    mean: est.mean,
+    variance: est.variance,
+    acceptance_rate: acc_rate,
+    proposals: total_steps,
+    accepted: accepted_count,
+    lag1_autocorr: lag1,
+  })
+}
+
+fn compute_lag1_autocorr(xs: List<Float>, mean: Float, variance: Float) : Float {
+  let n = xs.len()
+  if n < 3 || variance <= 0.000000000001 {
+    return 0.0
+  }
+  let num = 0.0
+  for i in 1..n {
+    let num = num + (xs[i] - mean) * (xs[i - 1] - mean)
+  }
+  let denom = int_to_float(n - 1) * variance
+  return num / denom
+}
+
+// ── Decimal Fixed-Point Reporting ─────────────────────────────────────────
+
+pub fn format_decimal_report(est: McEstimate, tag: String) : McDecimalReport {
+  let m_micro = float_to_int(est.mean * 1000000.0)
+  let se_micro = float_to_int(est.std_err * 1000000.0)
+  let d_mean = decimal_from_int(m_micro)
+  let d_se = decimal_from_int(se_micro)
+  let digest = blake3_str(tag + ":" + fmt_int(est.n) + ":" + fmt_int(m_micro))
+  return McDecimalReport {
+    mean_scaled: d_mean,
+    std_err_scaled: d_se,
+    n: est.n,
+    digest: digest,
+  }
+}

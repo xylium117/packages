@@ -1,0 +1,70 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/amm-invariants`.
+
+use std::decimal
+use std::math
+use src::lib
+
+// Swap that drains k below InvariantK must be PRUNED by ConstantProductNonDecreasing.
+branch adversarial_k_drain(new_x: Int, new_y: Int) {
+  commit ~> ReserveX(t + 1) = new_x
+  commit ~> ReserveY(t + 1) = new_y
+  revert ~> ReserveX(t + 1) = ReserveX(t)
+  revert ~> ReserveY(t + 1) = ReserveY(t)
+}
+
+// Inverted tick range must be PRUNED by TickBoundsOrdered.
+branch adversarial_inverted_ticks(lo: Int, hi: Int) {
+  commit ~> TickLower(t + 1) = lo
+  commit ~> TickUpper(t + 1) = hi
+  revert ~> TickLower(t + 1) = TickLower(t)
+  revert ~> TickUpper(t + 1) = TickUpper(t)
+}
+
+// Flash-loan TWAP spike exceeding MaxTwapDevBps must be PRUNED by TwapDeviationBounded.
+branch adversarial_twap_spike(spot: Int) {
+  commit ~> SpotPriceBps(t + 1) = spot
+  revert ~> SpotPriceBps(t + 1) = SpotPriceBps(t)
+}
+
+test pruned_amm_adversarial_branches {
+  adversarial_k_drain(900, 900)
+  assert ReserveX(1) == 1000
+  assert ReserveY(1) == 1000
+
+  adversarial_inverted_ticks(500, -500)
+  assert TickLower(2) == -887272
+  assert TickUpper(2) == 887272
+
+  adversarial_twap_spike(12000)
+  assert SpotPriceBps(3) == 10000
+}
+
+test counterexamples_cpmm_ticks_lp_and_twap {
+  for k in 1..11 {
+    assert !cpmm_swap_preserves_k(
+      decimal_from_int(1000),
+      decimal_from_int(1000),
+      decimal_from_int(1000),
+      decimal_from_int(1000 - k),
+    )
+  }
+
+  let out_of_bounds = ConcentratedPosition {
+    tick_lower: -900000,
+    tick_upper: 600,
+    tick_current: 0,
+    liquidity: 100,
+  }
+  assert !tick_bounds_valid(out_of_bounds)
+  assert !lp_share_conservation(
+    [decimal_from_int(500)],
+    [decimal_from_int(900)],
+    decimal_from_int(200),
+    decimal_zero(),
+  )
+  assert !twap_manipulation_within_ceiling(
+    decimal_from_int(11000),
+    decimal_from_int(10000),
+    500,
+  )
+}

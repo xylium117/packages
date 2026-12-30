@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/query-parser"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Full Pratt/recursive-descent parser, AST, typechecker, and evaluator for boolean/temporal filter expressions (AND/OR/=~ /between)."
+license = "MIT OR Apache-2.0"
+keywords = ["query", "parser", "pratt", "ast", "typechecker", "evaluator", "filter"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+NonNegativeTick = "forall t: QueryTick(t) >= 0"
+NonNegativeNodes = "forall t: AstNodeCount(t) >= 0"
+DepthBounded = "forall t: ParseDepth(t) >= 0 && ParseDepth(t) <= MaxParseDepth(t)"
+ValidMaxDepth = "forall t: MaxParseDepth(t) > 0"

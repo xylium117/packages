@@ -1,0 +1,71 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/robotics-bounds`.
+
+use std::linalg
+use std::physics
+use src::lib
+
+branch engage_safe_estop() {
+  commit ~> EStopEngaged(t + 1) = 1
+  commit ~> JointSpeedMradS(t + 1) = 0
+  commit ~> JointTorqueMnm(t + 1) = 0
+  commit ~> BrakingDistanceMm(t + 1) = 0
+  revert ~> EStopEngaged(t + 1) = EStopEngaged(t)
+  revert ~> JointSpeedMradS(t + 1) = JointSpeedMradS(t)
+  revert ~> JointTorqueMnm(t + 1) = JointTorqueMnm(t)
+  revert ~> BrakingDistanceMm(t + 1) = BrakingDistanceMm(t)
+}
+
+test witness_temporal_estop_transition {
+  engage_safe_estop()
+  assert EStopEngaged(1) == 1
+  assert JointSpeedMradS(1) == 0
+  assert JointTorqueMnm(1) == 0
+  assert BrakingDistanceMm(1) <= ObstacleClearanceMm(1)
+}
+
+test witness_joint_limits_and_estop {
+  let lim = JointLimits {
+    pos_min_rad: -3.14,
+    pos_max_rad: 3.14,
+    vel_max_rad_s: 2.0,
+    accel_max_rad_s2: 5.0,
+    jerk_max_rad_s3: 20.0,
+    torque_max_nm: 50.0,
+    power_max_w: 80.0,
+  }
+  let cmd = JointCommand {
+    pos_rad: 1.2,
+    vel_rad_s: 1.5,
+    accel_rad_s2: 3.0,
+    jerk_rad_s3: 10.0,
+    torque_nm: 40.0,
+    e_stop_active: false,
+  }
+  assert joint_command_valid(cmd, lim)
+
+  let estop_cmd = JointCommand {
+    pos_rad: 1.2,
+    vel_rad_s: 0.0,
+    accel_rad_s2: 0.0,
+    jerk_rad_s3: 0.0,
+    torque_nm: 0.0,
+    e_stop_active: true,
+  }
+  assert joint_command_valid(estop_cmd, lim)
+}
+
+test witness_workspace_jacobian_and_braking {
+  let obs = [
+    ObstacleSphere { center: vec3(1.0, 0.0, 0.0), radius_m: 0.2 },
+    ObstacleSphere { center: vec3(0.0, 1.5, 0.5), radius_m: 0.3 },
+  ]
+  assert workspace_clearance_safe(vec3(0.0, 0.0, 0.0), 0.1, 0.05, obs)
+
+  let j2 = mat2(0.8, -0.2, 0.3, 0.9)
+  assert jacobian_2x2_nonsingular(j2, 0.1)
+
+  let j3 = mat3(1.0, 0.0, 0.0, 0.0, 0.8, -0.1, 0.0, 0.2, 0.9)
+  assert jacobian_3x3_nonsingular(j3, 0.1)
+
+  assert stopping_distance_safe(1.0, 5.0, 0.2)
+}

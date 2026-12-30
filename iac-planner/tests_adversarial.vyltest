@@ -1,0 +1,60 @@
+use src::lib
+
+test adversarial_cycle_rejected {
+  let ws = new_workspace()
+  let a = make_resource("a", "svc", [], map_new(), ["b"], false)
+  let b = make_resource("b", "svc", [], map_new(), ["a"], false)
+  let d = map_set(map_set(map_new(), "a", a), "b", b)
+  let p = build_plan(ws, d, ["a", "b"], map_new(), 10)
+  assert !p.ok
+  assert p.has_cycle
+  assert p.error_msg == "dependency_cycle_detected"
+}
+
+test adversarial_lock_stealing_and_expired_lock {
+  let ws = new_workspace()
+  let l1 = acquire_lock(ws, "alice", "tok-a", 1000, 500)
+  assert l1.ok
+  let ws = l1.workspace
+
+  let steal = acquire_lock(ws, "mallory", "tok-m", 1200, 500)
+  assert !steal.ok
+  assert steal.reason == "lock_held_by_other"
+
+  let net = make_resource("net", "vpc", [], map_new(), [], false)
+  let d = map_set(map_new(), "net", net)
+  let p = build_plan(ws, d, ["net"], map_new(), 5)
+
+  let expired_apply = apply_plan(ws, p, d, ["net"], "alice", "tok-a", 1600)
+  assert !expired_apply.ok
+  assert expired_apply.reason == "invalid_or_expired_lock"
+
+  let takeover = acquire_lock(ws, "bob", "tok-b", 1600, 500)
+  assert takeover.ok
+  assert takeover.fencing_token == 2
+}
+
+test adversarial_protected_delete_and_blast_radius_cap {
+  let ws = new_workspace()
+  let lk = acquire_lock(ws, "ops", "t1", 100, 5000)
+  let ws = lk.workspace
+
+  let core = make_resource("core", "vpc", [], map_new(), [], true)
+  let s1 = make_resource("s1", "subnet", [], map_new(), ["core"], false)
+  let s2 = make_resource("s2", "subnet", [], map_new(), ["core"], false)
+  let d1 = map_set(map_set(map_set(map_new(), "core", core), "s1", s1), "s2", s2)
+  let ids1 = ["core", "s1", "s2"]
+
+  let tight_plan = build_plan(ws, d1, ids1, map_new(), 1)
+  assert !tight_plan.ok
+  assert tight_plan.error_msg == "blast_radius_exceeded:core"
+
+  let ok_plan = build_plan(ws, d1, ids1, map_new(), 5)
+  let a1 = apply_plan(ws, ok_plan, d1, ids1, "ops", "t1", 200)
+  let ws = a1.workspace
+
+  let d2 = map_set(map_new(), "s1", s1)
+  let del_prot = build_plan(ws, d2, ["s1"], map_new(), 5)
+  assert !del_prot.ok
+  assert del_prot.error_msg == "cannot_delete_protected:core"
+}

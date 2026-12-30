@@ -1,0 +1,26 @@
+use src::lib
+
+fn main() {
+  let book = ob_new("BTC-USD", 10, 1, 50000, 1000, StpMode::CancelNewest)
+
+  let ask1 = Order {
+    order_id: "A1", trader_id: "MM1", side: Side::Sell, otype: OrderType::Iceberg,
+    price: 50100, visible_qty: 5, hidden_qty: 15, peak_qty: 5, stop_price: 0, seq_id: 0,
+  }
+  let bid1 = Order {
+    order_id: "B1", trader_id: "FUND1", side: Side::Buy, otype: OrderType::Limit,
+    price: 49900, visible_qty: 10, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0,
+  }
+  let taker = Order {
+    order_id: "B2", trader_id: "TAKER1", side: Side::Buy, otype: OrderType::IOC,
+    price: 50100, visible_qty: 12, hidden_qty: 0, peak_qty: 0, stop_price: 0, seq_id: 0,
+  }
+
+  let book = ob_submit_order(book, ask1)
+  let book = ob_submit_order(book, bid1)
+  let book = ob_submit_order(book, taker)
+
+  let _crossed = ob_is_crossed(book)
+  let _bb = ob_best_bid(book)
+  let _ba = ob_best_ask(book)
+}

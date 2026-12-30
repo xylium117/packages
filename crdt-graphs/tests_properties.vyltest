@@ -1,0 +1,53 @@
+/// Property-based, cycle-breaking, topological sort & diff tests (● VERIFIED) for `@veyll/crdt-graphs`.
+
+use std::graph
+use src::lib
+
+test property_cgraph_add_wins_vs_remove_wins_and_diff {
+  // Add-Wins: concurrent add and remove of edge A->B keeps A->B
+  let g0 = cgraph_add_edge(cgraph_new(GraphBias::AddWins), "A", "B", "r1")
+  let g_rem = cgraph_remove_edge(g0, "A", "B", "r1")
+  let g_add = cgraph_add_edge(g0, "A", "B", "r2")
+  let gm1 = cgraph_merge(g_rem, g_add)
+  let gm2 = cgraph_merge(g_add, g_rem)
+  assert cgraph_has_edge(gm1, "A", "B")
+  assert cgraph_has_edge(gm2, "A", "B")
+
+  // Merge diff between g_rem and gm1 shows EdgeAdded A->B
+  let diffs = cgraph_diff(g_rem, gm1)
+  assert diffs.len() == 1
+  assert diffs[0].u == "A" && diffs[0].v == "B"
+
+  // Remove-Wins: concurrent remove beats add
+  let r0 = cgraph_add_edge(cgraph_new(GraphBias::RemoveWins), "X", "Y", "r1")
+  let r_rem = cgraph_remove_edge(r0, "X", "Y", "r1")
+  let r_add = cgraph_add_edge(r0, "X", "Y", "r2")
+  let rm = cgraph_merge(r_rem, r_add)
+  assert !cgraph_has_edge(rm, "X", "Y")
+}
+
+test property_cdag_concurrent_cycle_breaking_and_topo_order {
+  let d0 = cdag_add_vertex(cdag_add_vertex(cdag_new(GraphBias::AddWins), "A", "r1"), "B", "r1")
+
+  // Replica r1 adds A -> B; Replica r2 concurrently adds B -> A
+  let d1 = match cdag_add_edge(d0, "A", "B", "r1") { Option::Some(x) => x, Option::None => d0 }
+  let d2 = match cdag_add_edge(d0, "B", "A", "r2") { Option::Some(x) => x, Option::None => d0 }
+
+  let merged_12 = cdag_merge(d1, d2, "resolver")
+  let merged_21 = cdag_merge(d2, d1, "resolver")
+
+  assert cdag_is_acyclic(merged_12)
+  assert cdag_is_acyclic(merged_21)
+
+  let topo1 = cdag_topo_order(merged_12)
+  let topo2 = cdag_topo_order(merged_21)
+  assert match topo1 { Result::Ok(xs) => xs.len() == 2, Result::Err(_) => false }
+  assert match topo2 { Result::Ok(xs) => xs.len() == 2, Result::Err(_) => false }
+}
+
+test witness_reversible_graph_strand {
+  graph_mutate(2, 1, 1)
+  assert VertexCount(1) == 2
+  assert EdgeCount(1) == 1
+  assert IsAcyclic(1) == 1
+}

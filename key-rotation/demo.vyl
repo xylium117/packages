@@ -1,0 +1,37 @@
+/// Demonstration of `@veyll/key-rotation` envelope encryption, rotation, and dual-decrypt grace windows.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let k0 = kms_new(100)
+  let k1 = match kms_create_key(k0, "master-dek", 10) {
+    Result::Ok(k) => k,
+    Result::Err(_) => k0,
+  }
+  let ep = match kms_encrypt_envelope(k1, "master-dek", "secret-payload", 20) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k1, EnvelopeCiphertext { key_id: "", key_version: 0, wrapped_dek: "", ciphertext: "" }),
+  }
+  let k2 = ep[0]
+  let env1 = ep[1]
+  let rp = match kms_rotate_key(k2, "master-dek", 50) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k2, 0),
+  }
+  let k3 = rp[0]
+  let v2 = rp[1]
+  let dp = match kms_decrypt_envelope(k3, env1, 60) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (k3, ""),
+  }
+  let pt = dp[1]
+  return v2 == 2 && pt == "secret-payload"
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_key_rotation {
+  assert run_demo()
+}

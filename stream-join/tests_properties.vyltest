@@ -1,0 +1,72 @@
+use src::lib
+
+fn count_matched_rows(rows: List<JoinedRow>) : Int {
+  let c = 0
+  let n = rows.len()
+  for i in 0..n {
+    if rows[i].has_left {
+      if rows[i].has_right {
+        let c = c + 1
+      }
+    }
+  }
+  return c
+}
+
+test property_inner_temporal_window_asymmetric_bounds {
+  let j = new_stream_joiner(JoinKind::Inner, 20, 50, 0, 10)
+  let j = ingest_left(j, 1, 100, 10, 0)
+  let j = ingest_right(j, 1, 80, 20, 0)
+  let j = ingest_right(j, 1, 150, 30, 0)
+  let j = ingest_right(j, 1, 160, 40, 0)
+  assert count_matched_rows(j.output) == 2
+  assert j.output[0].right_payload == 20
+  assert j.output[1].right_payload == 30
+}
+
+test property_full_outer_emits_unmatched_on_eviction {
+  let j = new_stream_joiner(JoinKind::FullOuter, 10, 10, 0, 0)
+  let j = ingest_left(j, 1, 100, 111, 0)
+  let j = ingest_right(j, 2, 100, 222, 0)
+  assert j.output.len() == 0
+
+  let j = advance_watermark(j, 200)
+  assert j.output.len() == 2
+  assert j.output[0].has_left
+  assert !j.output[0].has_right
+  assert !j.output[1].has_left
+  assert j.output[1].has_right
+}
+
+test property_asof_join_closest_preceding_tie_break {
+  let j = new_stream_joiner(JoinKind::Asof, 0, 0, 50, 0)
+  let j = ingest_right(j, 7, 100, 10, 0)
+  let j = ingest_right(j, 7, 120, 20, 0)
+  let j = ingest_right(j, 7, 120, 30, 0)
+  let j = ingest_left(j, 7, 130, 99, 0)
+  let j = advance_watermark(j, 200)
+
+  assert j.output.len() == 1
+  assert j.output[0].left_payload == 99
+  assert j.output[0].right_payload == 20
+}
+
+test property_out_of_order_right_joins_buffered_left {
+  let j = new_stream_joiner(JoinKind::Inner, 30, 30, 0, 20)
+  let j = ingest_left(j, 5, 200, 1, 100)
+  let j = ingest_right(j, 5, 190, 2, 100)
+  assert j.output.len() == 1
+  assert j.output[0].left_payload == 1
+  assert j.output[0].right_payload == 2
+}
+
+test witness_reversible_join_branches {
+  buffer_left_state(2)
+  buffer_right_state(3)
+  emit_match_state(1)
+  evict_outer_state(1)
+  assert LeftBuffered(1) == 2
+  assert RightBuffered(2) == 3
+  assert MatchedPairs(3) == 1
+  assert OuterUnmatched(4) == 1
+}

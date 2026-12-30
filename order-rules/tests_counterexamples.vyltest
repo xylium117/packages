@@ -1,0 +1,55 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/order-rules`.
+
+use std::decimal
+use std::state_machine
+use src::lib
+
+// Crossed book (best_bid >= best_ask) must be PRUNED by NonCrossedBook.
+branch adversarial_crossed_book(bid: Int, ask: Int) {
+  commit ~> BestBid(t + 1) = bid
+  commit ~> BestAsk(t + 1) = ask
+  revert ~> BestBid(t + 1) = BestBid(t)
+  revert ~> BestAsk(t + 1) = BestAsk(t)
+}
+
+// Off-tick order price must be PRUNED by TickSizeAligned.
+branch adversarial_off_tick_order(px: Int) {
+  commit ~> OrderPrice(t + 1) = px
+  revert ~> OrderPrice(t + 1) = OrderPrice(t)
+}
+
+// Price outside auction collar must be PRUNED by AuctionCollarUpper.
+branch adversarial_collar_breach(px: Int) {
+  commit ~> OrderPrice(t + 1) = px
+  revert ~> OrderPrice(t + 1) = OrderPrice(t)
+}
+
+test pruned_order_adversarial_branches {
+  adversarial_crossed_book(10020, 10010)
+  assert BestBid(1) == 9990
+  assert BestAsk(1) == 10010
+
+  adversarial_off_tick_order(10003)
+  assert OrderPrice(2) == 10000
+
+  adversarial_collar_breach(12000)
+  assert OrderPrice(3) == 10000
+}
+
+test counterexamples_book_ticks_lots_and_collars {
+  let crossed_top = BookTop {
+    best_bid: decimal_cents(10010),
+    best_ask: decimal_cents(10005),
+    tick_size: decimal_cents(5),
+    lot_size: 10,
+  }
+  assert !book_non_crossed(crossed_top)
+
+  for k in 1..5 {
+    assert !price_tick_aligned(decimal_cents(10000 + k), decimal_cents(5))
+    assert !qty_lot_aligned(100 + k, 10)
+  }
+
+  assert !auction_within_collar(decimal_cents(11500), decimal_cents(10000), 1000)
+  assert !auction_within_collar(decimal_cents(8500), decimal_cents(10000), 1000)
+}

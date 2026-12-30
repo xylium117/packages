@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/sla-bounds"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Multi-window error budgets, burn-rate thresholds, p50/p95/p99 latency envelopes, uptime ratio proofs, maintenance exclusions, and escalation deadlines."
+license = "MIT OR Apache-2.0"
+keywords = ["sla", "slo", "error-budget", "burn-rate", "latency", "uptime", "sre"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+ErrorBudgetNonNegative = "forall t: ErrorBudgetRemaining(t) >= 0"
+BurnRateWithinCap = "forall t: BurnRateMilli(t) <= MaxBurnRateMilli(t)"
+LatencyP50Envelope = "forall t: P50LatencyMs(t) <= P50BudgetMs(t)"
+LatencyP95Envelope = "forall t: P95LatencyMs(t) <= P95BudgetMs(t)"
+LatencyP99Envelope = "forall t: P99LatencyMs(t) <= P99BudgetMs(t)"
+UptimeRatioSloMet = "forall t: UptimeBps(t) >= TargetUptimeBps(t)"
+MaintenanceExclusionValid = "forall t: ExcludedDowntime(t) <= ApprovedMaintenance(t)"
+EscalationDeadlineMet = "forall t: IncidentAckTicks(t) <= EscalationLimitTicks(t)"
+PercentilesOrdered = "forall t: P50LatencyMs(t) <= P95LatencyMs(t) && P95LatencyMs(t) <= P99LatencyMs(t)"
+BadEventsConserved = "forall t: TotalRequests(t) >= BadRequests(t)"

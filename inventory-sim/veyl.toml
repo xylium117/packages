@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/inventory-sim"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Multi-echelon supply-chain inventory simulator with lead-time uncertainty, (s, Q) / (R, S) policies, bullwhip analysis, and stockout Monte Carlo."
+license = "MIT OR Apache-2.0"
+keywords = ["inventory", "supply-chain", "multi-echelon", "bullwhip", "stockout", "monte-carlo"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+"@veyll/monte-carlo" = { version = "1.0.0", path = "../monte-carlo" }
+
+[constraints]
+DayNonNeg = "forall t: SimDay(t) >= 0"
+OnHandNonNeg = "forall t: TotalOnHand(t) >= 0"
+InTransitNonNeg = "forall t: TotalInTransit(t) >= 0"
+BackordersNonNeg = "forall t: CumulativeBackorders(t) >= 0"
+FillRateBounded = "forall t: FillRateBps(t) >= 0 && FillRateBps(t) <= 10000"
+BullwhipPositive = "forall t: BullwhipRatioMilli(t) >= 0"

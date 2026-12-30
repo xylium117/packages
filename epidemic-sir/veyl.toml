@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/epidemic-sir"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Spatial multi-compartment SIR/SEIR/SEIRS epidemiological simulator with vaccination, mobility matrices, and NPI policies."
+license = "MIT OR Apache-2.0"
+keywords = ["epidemiology", "sir", "seir", "seirs", "vaccination", "npi", "mobility", "rk4"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/conservation" = { version = "1.0.0", path = "../conservation" }
+"@veyll/symplectic" = { version = "1.0.0", path = "../symplectic" }
+
+[constraints]
+NonNegativeSimDays = "forall t: SimDays(t) >= 0"
+PopulationConserved = "forall t: PopulationDrift(t) == 0"
+NonNegativeCompartments = "forall t: NegativeCompartments(t) == 0"
+NonNegativeVaccinated = "forall t: VaccinatedTotal(t) >= 0"

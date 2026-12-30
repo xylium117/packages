@@ -1,0 +1,669 @@
+/// `@core/history-vec` — Persistent RRB-Tree Vector with Per-Tick Time-Travel (Strand).
+///
+/// Implements a 32-way Relaxed Radix Balanced (RRB) tree backed by an immutable
+/// path-copied node arena with:
+/// - O(log_32 N) random access `hvec_get_at(v, idx, tick)` across any historical tick
+/// - Path-copied `hvec_push_at`, `hvec_set_at`, and `hvec_pop_at`
+/// - Relaxed `sizes`-table concatenation (`hvec_concat_at`) and slicing (`hvec_slice_at`)
+/// - Reversible tick rollback and BLAKE3 snapshot digests
+
+use std::collections
+use std::hash
+use std::math
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state VecTick(t) : Int = 0
+state VecLen(t) : Int = 0
+state RootCount(t) : Int = 1
+state RrbInvariantOk(t) : Int = 1
+
+constraint NonNegativeTick {
+  forall t: VecTick(t) >= 0
+}
+
+constraint NonNegativeLen {
+  forall t: VecLen(t) >= 0
+}
+
+constraint RootCountPositive {
+  forall t: RootCount(t) >= 1
+}
+
+constraint TreeBalanced {
+  forall t: RrbInvariantOk(t) == 1
+}
+
+branch push_elem(delta: Int) {
+  commit ~> VecTick(t + 1) = VecTick(t) + 1
+  commit ~> VecLen(t + 1) = VecLen(t) + delta
+  commit ~> RootCount(t + 1) = RootCount(t) + 1
+  revert ~> VecTick(t + 1) = VecTick(t)
+  revert ~> VecLen(t + 1) = VecLen(t)
+  revert ~> RootCount(t + 1) = RootCount(t)
+}
+
+branch concat_vecs(added_len: Int) {
+  commit ~> VecTick(t + 1) = VecTick(t) + 1
+  commit ~> VecLen(t + 1) = VecLen(t) + added_len
+  commit ~> RootCount(t + 1) = RootCount(t) + 1
+  revert ~> VecTick(t + 1) = VecTick(t)
+  revert ~> VecLen(t + 1) = VecLen(t)
+  revert ~> RootCount(t + 1) = RootCount(t)
+}
+
+branch rollback_vec(target_tick: Int, target_len: Int) {
+  commit ~> VecTick(t + 1) = target_tick
+  commit ~> VecLen(t + 1) = target_len
+  revert ~> VecTick(t + 1) = VecTick(t)
+  revert ~> VecLen(t + 1) = VecLen(t)
+}
+
+// ── RRB-Tree Persistent Data Structures ────────────────────────────────────
+
+pub const RRB_BRANCH : Int = 32
+
+pub struct RrbNode {
+  is_leaf: Bool,
+  level: Int,
+  elems: List<Int>,
+  children: List<Int>,
+  sizes: List<Int>,
+}
+
+pub struct TickRoot {
+  tick: Int,
+  root_id: Int,
+  len: Int,
+}
+
+pub struct HistoryVec {
+  nodes: List<RrbNode>,
+  roots: List<TickRoot>,
+  current_tick: Int,
+}
+
+// ── Internal RRB-Tree Helpers ──────────────────────────────────────────────
+
+fn make_empty_leaf() : RrbNode {
+  return RrbNode {
+    is_leaf: true,
+    level: 0,
+    elems: [],
+    children: [],
+    sizes: [],
+  }
+}
+
+fn node_total_size(nodes: List<RrbNode>, node_id: Int) : Int {
+  let nd = nodes[node_id]
+  if nd.is_leaf {
+    return nd.elems.len()
+  }
+  let sn = nd.sizes.len()
+  if sn > 0 {
+    return nd.sizes[sn - 1]
+  }
+  let acc = 0
+  let cn = nd.children.len()
+  for i in 0..cn {
+    let acc = acc + node_total_size(nodes, nd.children[i])
+  }
+  return acc
+}
+
+fn compute_sizes(nodes: List<RrbNode>, children: List<Int>) : List<Int> {
+  let out : List<Int> = []
+  let acc = 0
+  let n = children.len()
+  for i in 0..n {
+    let acc = acc + node_total_size(nodes, children[i])
+    let out = list_push(out, acc)
+  }
+  return out
+}
+
+fn find_root_at(roots: List<TickRoot>, target_tick: Int) : Option<TickRoot> {
+  let n = roots.len()
+  if n == 0 {
+    return Option::None
+  }
+  if target_tick < roots[0].tick {
+    return Option::None
+  }
+  let lo = 0
+  let hi = n - 1
+  let best = 0
+  while lo <= hi {
+    let mid = lo + ((hi - lo) / 2)
+    if roots[mid].tick <= target_tick {
+      let best = mid
+      let lo = mid + 1
+    } else {
+      let hi = mid - 1
+    }
+  }
+  return Option::Some(roots[best])
+}
+
+/// Binary search cumulative `sizes` for the child containing `idx`.
+fn find_relaxed_slot(sizes: List<Int>, idx: Int) : (Int, Int) {
+  let lo = 0
+  let hi = sizes.len() - 1
+  let slot = 0
+  while lo <= hi {
+    let mid = lo + ((hi - lo) / 2)
+    if sizes[mid] > idx {
+      let slot = mid
+      let hi = mid - 1
+    } else {
+      let lo = mid + 1
+    }
+  }
+  let offset = if slot == 0 { idx } else { idx - sizes[slot - 1] }
+  return (slot, offset)
+}
+
+fn rrb_get_in_node(nodes: List<RrbNode>, node_id: Int, idx: Int) : Option<Int> {
+  let cur_id = node_id
+  let rem = idx
+  let running = true
+  let result : Option<Int> = Option::None
+  while running {
+    let nd = nodes[cur_id]
+    if nd.is_leaf {
+      if rem >= 0 {
+        if rem < nd.elems.len() {
+          let result = Option::Some(nd.elems[rem])
+        }
+      }
+      let running = false
+    } else {
+      if nd.sizes.len() == 0 {
+        let running = false
+      } else {
+        let sp = find_relaxed_slot(nd.sizes, rem)
+        let slot = sp[0]
+        let rem = sp[1]
+        if slot < nd.children.len() {
+          let cur_id = nd.children[slot]
+        } else {
+          let running = false
+        }
+      }
+    }
+  }
+  return result
+}
+
+fn rrb_set_in_node(nodes: List<RrbNode>, node_id: Int, idx: Int, val: Int) : (List<RrbNode>, Int) {
+  let nd = nodes[node_id]
+  if nd.is_leaf {
+    let next_elems = list_set(nd.elems, idx, val)
+    let new_leaf = RrbNode {
+      is_leaf: true,
+      level: 0,
+      elems: next_elems,
+      children: [],
+      sizes: [],
+    }
+    let new_id = nodes.len()
+    return (list_push(nodes, new_leaf), new_id)
+  }
+  let sp = find_relaxed_slot(nd.sizes, idx)
+  let slot = sp[0]
+  let sub_idx = sp[1]
+  let child_res = rrb_set_in_node(nodes, nd.children[slot], sub_idx, val)
+  let next_nodes = child_res[0]
+  let new_child_id = child_res[1]
+  let next_children = list_set(nd.children, slot, new_child_id)
+  let new_internal = RrbNode {
+    is_leaf: false,
+    level: nd.level,
+    elems: [],
+    children: next_children,
+    sizes: nd.sizes,
+  }
+  let new_id = next_nodes.len()
+  return (list_push(next_nodes, new_internal), new_id)
+}
+
+/// Push `val` into `node_id`. Returns `(nodes, new_node_id, overflow_node_id)` where `overflow_node_id >= 0` if split.
+fn rrb_push_in_node(nodes: List<RrbNode>, node_id: Int, val: Int) : (List<RrbNode>, Int, Int) {
+  let nd = nodes[node_id]
+  if nd.is_leaf {
+    if nd.elems.len() < RRB_BRANCH {
+      let next_leaf = RrbNode {
+        is_leaf: true,
+        level: 0,
+        elems: list_push(nd.elems, val),
+        children: [],
+        sizes: [],
+      }
+      let nid = nodes.len()
+      return (list_push(nodes, next_leaf), nid, -1)
+    } else {
+      let overflow_leaf = RrbNode {
+        is_leaf: true,
+        level: 0,
+        elems: [val],
+        children: [],
+        sizes: [],
+      }
+      let oid = nodes.len()
+      return (list_push(nodes, overflow_leaf), node_id, oid)
+    }
+  }
+  let cn = nd.children.len()
+  let last_child = nd.children[cn - 1]
+  let sub = rrb_push_in_node(nodes, last_child, val)
+  let next_nodes = sub[0]
+  let updated_child = sub[1]
+  let overflow_child = sub[2]
+  if overflow_child < 0 {
+    let next_children = list_set(nd.children, cn - 1, updated_child)
+    let next_sizes = compute_sizes(next_nodes, next_children)
+    let next_nd = RrbNode {
+      is_leaf: false,
+      level: nd.level,
+      elems: [],
+      children: next_children,
+      sizes: next_sizes,
+    }
+    let nid = next_nodes.len()
+    return (list_push(next_nodes, next_nd), nid, -1)
+  } else {
+    if cn < RRB_BRANCH {
+      let next_children = list_push(nd.children, overflow_child)
+      let next_sizes = compute_sizes(next_nodes, next_children)
+      let next_nd = RrbNode {
+        is_leaf: false,
+        level: nd.level,
+        elems: [],
+        children: next_children,
+        sizes: next_sizes,
+      }
+      let nid = next_nodes.len()
+      return (list_push(next_nodes, next_nd), nid, -1)
+    } else {
+      // Create a new sibling internal node at the same level
+      let sib_children = [overflow_child]
+      let sib_sizes = compute_sizes(next_nodes, sib_children)
+      let sib_nd = RrbNode {
+        is_leaf: false,
+        level: nd.level,
+        elems: [],
+        children: sib_children,
+        sizes: sib_sizes,
+      }
+      let oid = next_nodes.len()
+      return (list_push(next_nodes, sib_nd), node_id, oid)
+    }
+  }
+}
+
+fn rrb_lift_to_level(nodes: List<RrbNode>, node_id: Int, target_level: Int) : (List<RrbNode>, Int) {
+  let cur_nodes = nodes
+  let cur_id = node_id
+  let cur_lvl = cur_nodes[cur_id].level
+  while cur_lvl < target_level {
+    let sz = node_total_size(cur_nodes, cur_id)
+    let wrapper = RrbNode {
+      is_leaf: false,
+      level: cur_lvl + 1,
+      elems: [],
+      children: [cur_id],
+      sizes: [sz],
+    }
+    let cur_id = cur_nodes.len()
+    let cur_nodes = list_push(cur_nodes, wrapper)
+    let cur_lvl = cur_lvl + 1
+  }
+  return (cur_nodes, cur_id)
+}
+
+fn rrb_merge_trees(nodes: List<RrbNode>, left_id: Int, right_id: Int) : (List<RrbNode>, Int) {
+  let l_sz = node_total_size(nodes, left_id)
+  let r_sz = node_total_size(nodes, right_id)
+  if l_sz == 0 {
+    return (nodes, right_id)
+  }
+  if r_sz == 0 {
+    return (nodes, left_id)
+  }
+  let l_lvl = nodes[left_id].level
+  let r_lvl = nodes[right_id].level
+  let max_lvl = if l_lvl >= r_lvl { l_lvl } else { r_lvl }
+  let lifted_l = rrb_lift_to_level(nodes, left_id, max_lvl)
+  let nodes1 = lifted_l[0]
+  let lid = lifted_l[1]
+  let lifted_r = rrb_lift_to_level(nodes1, right_id, max_lvl)
+  let nodes2 = lifted_r[0]
+  let rid = lifted_r[1]
+
+  let l_nd = nodes2[lid]
+  let r_nd = nodes2[rid]
+  if l_nd.is_leaf && r_nd.is_leaf {
+    let combined = list_concat(l_nd.elems, r_nd.elems)
+    if combined.len() <= RRB_BRANCH {
+      let merged_leaf = RrbNode {
+        is_leaf: true,
+        level: 0,
+        elems: combined,
+        children: [],
+        sizes: [],
+      }
+      let nid = nodes2.len()
+      return (list_push(nodes2, merged_leaf), nid)
+    }
+  }
+  if !l_nd.is_leaf && !r_nd.is_leaf {
+    let combined_children = list_concat(l_nd.children, r_nd.children)
+    if combined_children.len() <= RRB_BRANCH {
+      let sizes = compute_sizes(nodes2, combined_children)
+      let merged_nd = RrbNode {
+        is_leaf: false,
+        level: max_lvl,
+        elems: [],
+        children: combined_children,
+        sizes: sizes,
+      }
+      let nid = nodes2.len()
+      return (list_push(nodes2, merged_nd), nid)
+    }
+  }
+  let parent_children = [lid, rid]
+  let parent_sizes = compute_sizes(nodes2, parent_children)
+  let parent = RrbNode {
+    is_leaf: false,
+    level: max_lvl + 1,
+    elems: [],
+    children: parent_children,
+    sizes: parent_sizes,
+  }
+  let pid = nodes2.len()
+  return (list_push(nodes2, parent), pid)
+}
+
+fn rrb_slice_node(nodes: List<RrbNode>, node_id: Int, start: Int, end: Int) : (List<RrbNode>, Int) {
+  let total = node_total_size(nodes, node_id)
+  if start >= end || end <= 0 || start >= total {
+    let eid = nodes.len()
+    return (list_push(nodes, make_empty_leaf()), eid)
+  }
+  let s = if start < 0 { 0 } else { start }
+  let e = if end > total { total } else { end }
+  if s == 0 && e == total {
+    return (nodes, node_id)
+  }
+  let nd = nodes[node_id]
+  if nd.is_leaf {
+    let sliced = RrbNode {
+      is_leaf: true,
+      level: 0,
+      elems: list_slice(nd.elems, s, e),
+      children: [],
+      sizes: [],
+    }
+    let nid = nodes.len()
+    return (list_push(nodes, sliced), nid)
+  }
+  let cur_nodes = nodes
+  let kept_children : List<Int> = []
+  let prev_end = 0
+  let cn = nd.children.len()
+  for i in 0..cn {
+    let cum = nd.sizes[i]
+    let child_len = cum - prev_end
+    if cum > s && prev_end < e {
+      let cs = if s > prev_end { s - prev_end } else { 0 }
+      let ce = if e < cum { e - prev_end } else { child_len }
+      let sub = rrb_slice_node(cur_nodes, nd.children[i], cs, ce)
+      let cur_nodes = sub[0]
+      let kept_children = list_push(kept_children, sub[1])
+    }
+    let prev_end = cum
+  }
+  if kept_children.len() == 0 {
+    let eid = cur_nodes.len()
+    return (list_push(cur_nodes, make_empty_leaf()), eid)
+  }
+  if kept_children.len() == 1 {
+    return (cur_nodes, kept_children[0])
+  }
+  let next_sizes = compute_sizes(cur_nodes, kept_children)
+  let next_nd = RrbNode {
+    is_leaf: false,
+    level: nd.level,
+    elems: [],
+    children: kept_children,
+    sizes: next_sizes,
+  }
+  let nid = cur_nodes.len()
+  return (list_push(cur_nodes, next_nd), nid)
+}
+
+// ── Public HistoryVec API ──────────────────────────────────────────────────
+
+/// Construct an empty `HistoryVec` at tick `0`.
+pub fn hvec_new() : HistoryVec {
+  let root = make_empty_leaf()
+  return HistoryVec {
+    nodes: [root],
+    roots: [TickRoot { tick: 0, root_id: 0, len: 0 }],
+    current_tick: 0,
+  }
+}
+
+/// Return the length of `v` at `tick` (or `0` if `tick < 0`).
+pub fn hvec_len_at(v: HistoryVec, tick: Int) : Int {
+  return match find_root_at(v.roots, tick) {
+    Option::Some(r) => r.len,
+    Option::None => 0,
+  }
+}
+
+/// Return the current length of `v`.
+pub fn hvec_len(v: HistoryVec) : Int {
+  return hvec_len_at(v, v.current_tick)
+}
+
+/// O(log_32 N) point-in-time random access of element `idx` at `tick`.
+pub fn hvec_get_at(v: HistoryVec, idx: Int, tick: Int) : Option<Int> {
+  if idx < 0 {
+    return Option::None
+  }
+  let r_opt = find_root_at(v.roots, tick)
+  if r_opt.is_none() {
+    return Option::None
+  }
+  let r = match r_opt { Option::Some(x) => x, Option::None => TickRoot { tick: 0, root_id: 0, len: 0 } }
+  if idx >= r.len {
+    return Option::None
+  }
+  return rrb_get_in_node(v.nodes, r.root_id, idx)
+}
+
+/// O(log_32 N) random access at the latest tick.
+pub fn hvec_get(v: HistoryVec, idx: Int) : Option<Int> {
+  return hvec_get_at(v, idx, v.current_tick)
+}
+
+fn append_tick_root(roots: List<TickRoot>, tick: Int, root_id: Int, len: Int) : List<TickRoot> {
+  let tr = TickRoot { tick: tick, root_id: root_id, len: len }
+  let n = roots.len()
+  if n > 0 {
+    if roots[n - 1].tick == tick {
+      return list_set(roots, n - 1, tr)
+    }
+  }
+  return list_push(roots, tr)
+}
+
+/// Append `val` to `v` at `tick` (must satisfy `tick >= v.current_tick`).
+pub fn hvec_push_at(v: HistoryVec, val: Int, tick: Int) : Option<HistoryVec> {
+  if tick < v.current_tick {
+    return Option::None
+  }
+  let cur_root = v.roots[v.roots.len() - 1]
+  let pushed = rrb_push_in_node(v.nodes, cur_root.root_id, val)
+  let next_nodes = pushed[0]
+  let new_root = pushed[1]
+  let overflow = pushed[2]
+  let final_root = new_root
+  if overflow >= 0 {
+    let lvl = next_nodes[new_root].level + 1
+    let ch = [new_root, overflow]
+    let sz = compute_sizes(next_nodes, ch)
+    let parent = RrbNode {
+      is_leaf: false,
+      level: lvl,
+      elems: [],
+      children: ch,
+      sizes: sz,
+    }
+    let pid = next_nodes.len()
+    let next_nodes = list_push(next_nodes, parent)
+    let final_root = pid
+  }
+  let next_roots = append_tick_root(v.roots, tick, final_root, cur_root.len + 1)
+  return Option::Some(HistoryVec {
+    nodes: next_nodes,
+    roots: next_roots,
+    current_tick: tick,
+  })
+}
+
+/// Path-copied update of `idx -> val` at `tick`.
+pub fn hvec_set_at(v: HistoryVec, idx: Int, val: Int, tick: Int) : Option<HistoryVec> {
+  if tick < v.current_tick || idx < 0 {
+    return Option::None
+  }
+  let cur_root = v.roots[v.roots.len() - 1]
+  if idx >= cur_root.len {
+    return Option::None
+  }
+  let updated = rrb_set_in_node(v.nodes, cur_root.root_id, idx, val)
+  let next_roots = append_tick_root(v.roots, tick, updated[1], cur_root.len)
+  return Option::Some(HistoryVec {
+    nodes: updated[0],
+    roots: next_roots,
+    current_tick: tick,
+  })
+}
+
+/// Concatenate the snapshot at `tick_a` with the snapshot at `tick_b` and record at `tick`.
+pub fn hvec_concat_at(v: HistoryVec, tick_a: Int, tick_b: Int, tick: Int) : Option<HistoryVec> {
+  if tick < v.current_tick {
+    return Option::None
+  }
+  let ra_opt = find_root_at(v.roots, tick_a)
+  let rb_opt = find_root_at(v.roots, tick_b)
+  if ra_opt.is_none() || rb_opt.is_none() {
+    return Option::None
+  }
+  let ra = match ra_opt { Option::Some(r) => r, Option::None => TickRoot { tick: 0, root_id: 0, len: 0 } }
+  let rb = match rb_opt { Option::Some(r) => r, Option::None => TickRoot { tick: 0, root_id: 0, len: 0 } }
+  let merged = rrb_merge_trees(v.nodes, ra.root_id, rb.root_id)
+  let next_roots = append_tick_root(v.roots, tick, merged[1], ra.len + rb.len)
+  return Option::Some(HistoryVec {
+    nodes: merged[0],
+    roots: next_roots,
+    current_tick: tick,
+  })
+}
+
+/// Slice `[start, end)` from the snapshot at `src_tick` and record as the state at `tick`.
+pub fn hvec_slice_at(v: HistoryVec, src_tick: Int, start: Int, end: Int, tick: Int) : Option<HistoryVec> {
+  if tick < v.current_tick {
+    return Option::None
+  }
+  let r_opt = find_root_at(v.roots, src_tick)
+  if r_opt.is_none() {
+    return Option::None
+  }
+  let r = match r_opt { Option::Some(x) => x, Option::None => TickRoot { tick: 0, root_id: 0, len: 0 } }
+  let s = if start < 0 { 0 } else { start }
+  let e = if end > r.len { r.len } else { end }
+  let new_len = if e > s { e - s } else { 0 }
+  let sliced = rrb_slice_node(v.nodes, r.root_id, s, e)
+  let next_roots = append_tick_root(v.roots, tick, sliced[1], new_len)
+  return Option::Some(HistoryVec {
+    nodes: sliced[0],
+    roots: next_roots,
+    current_tick: tick,
+  })
+}
+
+/// Roll back `HistoryVec` to `target_tick`, discarding future `TickRoot`s.
+pub fn hvec_rollback_to(v: HistoryVec, target_tick: Int) : Option<HistoryVec> {
+  if target_tick < 0 || target_tick > v.current_tick {
+    return Option::None
+  }
+  let kept : List<TickRoot> = []
+  let n = v.roots.len()
+  for i in 0..n {
+    if v.roots[i].tick <= target_tick {
+      let kept = list_push(kept, v.roots[i])
+    }
+  }
+  if kept.len() == 0 {
+    return Option::None
+  }
+  return Option::Some(HistoryVec {
+    nodes: v.nodes,
+    roots: kept,
+    current_tick: target_tick,
+  })
+}
+
+/// Materialize all elements at `tick` into a `List<Int>`.
+pub fn hvec_to_list_at(v: HistoryVec, tick: Int) : List<Int> {
+  let out : List<Int> = []
+  let n = hvec_len_at(v, tick)
+  for i in 0..n {
+    let elem = match hvec_get_at(v, i, tick) {
+      Option::Some(x) => x,
+      Option::None => 0,
+    }
+    let out = list_push(out, elem)
+  }
+  return out
+}
+
+/// Compute a deterministic BLAKE3 Merkle root of the vector's elements at `tick`.
+pub fn hvec_root_hash_at(v: HistoryVec, tick: Int) : String {
+  let xs = hvec_to_list_at(v, tick)
+  let leaves : List<String> = []
+  let n = xs.len()
+  for i in 0..n {
+    let leaves = list_push(leaves, hash_state(xs[i]))
+  }
+  return merkle_root(leaves)
+}
+
+/// Verify structural invariants of the RRB-tree and its tick history.
+pub fn hvec_invariants_hold(v: HistoryVec) : Bool {
+  if v.current_tick < 0 || v.roots.len() == 0 || v.nodes.len() == 0 {
+    return false
+  }
+  let rn = v.roots.len()
+  for i in 0..rn {
+    let r = v.roots[i]
+    if r.tick < 0 || r.tick > v.current_tick || r.len < 0 {
+      return false
+    }
+    if r.root_id < 0 || r.root_id >= v.nodes.len() {
+      return false
+    }
+    if node_total_size(v.nodes, r.root_id) != r.len {
+      return false
+    }
+    if i > 0 {
+      if r.tick <= v.roots[i - 1].tick {
+        return false
+      }
+    }
+  }
+  return true
+}

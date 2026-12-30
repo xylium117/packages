@@ -1,0 +1,434 @@
+/// `@veyll/change-approval` — Policy-Gated Release & Deployment Approval
+/// Workflow with Freeze Windows, Break-Glass Overrides, and Rollback Proofs (Weave).
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state PendingChanges(t) : Int = 0
+state ApprovedDeploys(t) : Int = 0
+state FreezeBlocked(t) : Int = 0
+state BreakGlassCount(t) : Int = 0
+state AuditRecords(t) : Int = 0
+
+constraint NonNegativePending {
+  forall t: PendingChanges(t) >= 0
+}
+
+constraint NonNegativeApproved {
+  forall t: ApprovedDeploys(t) >= 0
+}
+
+constraint FreezeBlocksNormalDeploy {
+  forall t: FreezeBlocked(t) == 0
+}
+
+constraint AuditTrailComplete {
+  forall t: AuditRecords(t) >= ApprovedDeploys(t) + BreakGlassCount(t)
+}
+
+branch approve_deploy_branch(freeze_violated: Int) {
+  commit ~> ApprovedDeploys(t + 1) = ApprovedDeploys(t) + 1
+  commit ~> FreezeBlocked(t + 1) = FreezeBlocked(t) + freeze_violated
+  commit ~> AuditRecords(t + 1) = AuditRecords(t) + 1
+  revert ~> ApprovedDeploys(t + 1) = ApprovedDeploys(t)
+  revert ~> FreezeBlocked(t + 1) = FreezeBlocked(t)
+  revert ~> AuditRecords(t + 1) = AuditRecords(t)
+}
+
+branch break_glass_branch() {
+  commit ~> BreakGlassCount(t + 1) = BreakGlassCount(t) + 1
+  commit ~> AuditRecords(t + 1) = AuditRecords(t) + 1
+  revert ~> BreakGlassCount(t + 1) = BreakGlassCount(t)
+  revert ~> AuditRecords(t + 1) = AuditRecords(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum ChangeStatus {
+  Pending,
+  Approved,
+  Deployed,
+  RolledBack,
+}
+
+pub struct FreezeWindow {
+  window_id: String,
+  start_ms: Int,
+  end_ms: Int,
+  reason: String,
+}
+
+pub struct ChangeRequest {
+  change_id: String,
+  service: String,
+  artifact_digest: String,
+  prev_artifact_digest: String,
+  approvers: List<String>,
+  status: ChangeStatus,
+  break_glass_used: Bool,
+  submitted_ms: Int,
+}
+
+pub struct RollbackProof {
+  change_id: String,
+  restored_digest: String,
+  reverted_digest: String,
+  operator: String,
+  ts_ms: Int,
+  proof_hash: String,
+}
+
+pub struct ApprovalAudit {
+  seq: Int,
+  action: String,
+  change_id: String,
+  actor: String,
+  ts_ms: Int,
+  prev_hash: String,
+  entry_hash: String,
+}
+
+pub struct ChangeEngine {
+  required_approvals: Int,
+  authorized_approvers: Map<String, Bool>,
+  break_glass_principals: Map<String, Bool>,
+  freeze_windows: List<FreezeWindow>,
+  requests: Map<String, ChangeRequest>,
+  rollbacks: List<RollbackProof>,
+  audit_log: List<ApprovalAudit>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn audit_hash(prev: String, action: String, cid: String, seq: Int) : String {
+  return prev + "|" + action + ":" + cid + "#" + fmt_int(seq)
+}
+
+fn append_audit(
+log: List<ApprovalAudit>,
+action: String,
+cid: String,
+actor: String,
+ts_ms: Int
+) : List<ApprovalAudit> {
+  let seq = len(log)
+  let prev = if seq == 0 { "GENESIS" } else { log[seq - 1].entry_hash }
+  let entry = ApprovalAudit {
+    seq: seq,
+    action: action,
+    change_id: cid,
+    actor: actor,
+    ts_ms: ts_ms,
+    prev_hash: prev,
+    entry_hash: audit_hash(prev, action, cid, seq),
+  }
+  return push(log, entry)
+}
+
+fn is_frozen_at(windows: List<FreezeWindow>, ts_ms: Int) : Bool {
+  let frozen = false
+  for i in 0..len(windows) {
+    let w = windows[i]
+    if ts_ms >= w.start_ms && ts_ms <= w.end_ms {
+      let frozen = true
+    }
+  }
+  return frozen
+}
+
+fn contains_actor(xs: List<String>, actor: String) : Bool {
+  let found = false
+  for i in 0..len(xs) {
+    if xs[i] == actor {
+      let found = true
+    }
+  }
+  return found
+}
+
+fn is_approved_status(st: ChangeStatus) : Bool {
+  return match st {
+    ChangeStatus::Approved => true,
+    ChangeStatus::Pending => false,
+    ChangeStatus::Deployed => false,
+    ChangeStatus::RolledBack => false,
+  }
+}
+
+fn is_deployed_status(st: ChangeStatus) : Bool {
+  return match st {
+    ChangeStatus::Deployed => true,
+    ChangeStatus::Pending => false,
+    ChangeStatus::Approved => false,
+    ChangeStatus::RolledBack => false,
+  }
+}
+
+// ── Workflow Engine ───────────────────────────────────────────────────────
+
+pub fn change_engine_new(
+required_approvals: Int,
+approver_list: List<String>,
+break_glass_list: List<String>,
+freeze_windows: List<FreezeWindow>
+) : ChangeEngine {
+  let auth = map_empty()
+  for i in 0..len(approver_list) {
+    let auth = map_insert(auth, approver_list[i], true)
+  }
+  let bg = map_empty()
+  for i in 0..len(break_glass_list) {
+    let bg = map_insert(bg, break_glass_list[i], true)
+  }
+  return ChangeEngine {
+    required_approvals: required_approvals,
+    authorized_approvers: auth,
+    break_glass_principals: bg,
+    freeze_windows: freeze_windows,
+    requests: map_empty(),
+    rollbacks: [],
+    audit_log: [],
+  }
+}
+
+pub fn submit_change(
+engine: ChangeEngine,
+change_id: String,
+service: String,
+artifact_digest: String,
+prev_artifact_digest: String,
+submitter: String,
+ts_ms: Int
+) : Option<ChangeEngine> {
+  if map_get(engine.requests, change_id).is_some() || artifact_digest == "" {
+    return Option::None
+  }
+  let req = ChangeRequest {
+    change_id: change_id,
+    service: service,
+    artifact_digest: artifact_digest,
+    prev_artifact_digest: prev_artifact_digest,
+    approvers: [],
+    status: ChangeStatus::Pending,
+    break_glass_used: false,
+    submitted_ms: ts_ms,
+  }
+  return Option::Some(ChangeEngine {
+    required_approvals: engine.required_approvals,
+    authorized_approvers: engine.authorized_approvers,
+    break_glass_principals: engine.break_glass_principals,
+    freeze_windows: engine.freeze_windows,
+    requests: map_insert(engine.requests, change_id, req),
+    rollbacks: engine.rollbacks,
+    audit_log: append_audit(engine.audit_log, "SUBMIT", change_id, submitter, ts_ms),
+  })
+}
+
+pub fn approve_change(
+engine: ChangeEngine,
+change_id: String,
+approver: String,
+ts_ms: Int
+) : Option<ChangeEngine> {
+  let is_auth = match map_get(engine.authorized_approvers, approver) {
+    Option::Some(v) => v,
+    Option::None => false,
+  }
+  if !is_auth {
+    return Option::None
+  }
+  return match map_get(engine.requests, change_id) {
+    Option::Some(req) => {
+      if contains_actor(req.approvers, approver) {
+        Option::None
+      } else {
+        let new_approvers = push(req.approvers, approver)
+        let new_status = if len(new_approvers) >= engine.required_approvals {
+          ChangeStatus::Approved
+        } else {
+          req.status
+        }
+        let updated = ChangeRequest {
+          change_id: req.change_id,
+          service: req.service,
+          artifact_digest: req.artifact_digest,
+          prev_artifact_digest: req.prev_artifact_digest,
+          approvers: new_approvers,
+          status: new_status,
+          break_glass_used: req.break_glass_used,
+          submitted_ms: req.submitted_ms,
+        }
+        Option::Some(ChangeEngine {
+          required_approvals: engine.required_approvals,
+          authorized_approvers: engine.authorized_approvers,
+          break_glass_principals: engine.break_glass_principals,
+          freeze_windows: engine.freeze_windows,
+          requests: map_insert(engine.requests, change_id, updated),
+          rollbacks: engine.rollbacks,
+          audit_log: append_audit(engine.audit_log, "APPROVE", change_id, approver, ts_ms),
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn execute_deploy(
+engine: ChangeEngine,
+change_id: String,
+deployer: String,
+ts_ms: Int
+) : Option<ChangeEngine> {
+  if is_frozen_at(engine.freeze_windows, ts_ms) {
+    return Option::None
+  }
+  return match map_get(engine.requests, change_id) {
+    Option::Some(req) => {
+      if !is_approved_status(req.status) {
+        Option::None
+      } else {
+        let updated = ChangeRequest {
+          change_id: req.change_id,
+          service: req.service,
+          artifact_digest: req.artifact_digest,
+          prev_artifact_digest: req.prev_artifact_digest,
+          approvers: req.approvers,
+          status: ChangeStatus::Deployed,
+          break_glass_used: req.break_glass_used,
+          submitted_ms: req.submitted_ms,
+        }
+        Option::Some(ChangeEngine {
+          required_approvals: engine.required_approvals,
+          authorized_approvers: engine.authorized_approvers,
+          break_glass_principals: engine.break_glass_principals,
+          freeze_windows: engine.freeze_windows,
+          requests: map_insert(engine.requests, change_id, updated),
+          rollbacks: engine.rollbacks,
+          audit_log: append_audit(engine.audit_log, "DEPLOY", change_id, deployer, ts_ms),
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn break_glass_deploy(
+engine: ChangeEngine,
+change_id: String,
+principal: String,
+justification: String,
+ts_ms: Int
+) : Option<ChangeEngine> {
+  let is_bg = match map_get(engine.break_glass_principals, principal) {
+    Option::Some(v) => v,
+    Option::None => false,
+  }
+  if !is_bg || justification == "" {
+    return Option::None
+  }
+  return match map_get(engine.requests, change_id) {
+    Option::Some(req) => {
+      let updated = ChangeRequest {
+        change_id: req.change_id,
+        service: req.service,
+        artifact_digest: req.artifact_digest,
+        prev_artifact_digest: req.prev_artifact_digest,
+        approvers: req.approvers,
+        status: ChangeStatus::Deployed,
+        break_glass_used: true,
+        submitted_ms: req.submitted_ms,
+      }
+      Option::Some(ChangeEngine {
+        required_approvals: engine.required_approvals,
+        authorized_approvers: engine.authorized_approvers,
+        break_glass_principals: engine.break_glass_principals,
+        freeze_windows: engine.freeze_windows,
+        requests: map_insert(engine.requests, change_id, updated),
+        rollbacks: engine.rollbacks,
+        audit_log: append_audit(engine.audit_log, "BREAK_GLASS", change_id, principal, ts_ms),
+      })
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn rollback_change(
+engine: ChangeEngine,
+change_id: String,
+operator: String,
+ts_ms: Int
+) : Option<ChangeEngine> {
+  return match map_get(engine.requests, change_id) {
+    Option::Some(req) => {
+      if !is_deployed_status(req.status) || req.prev_artifact_digest == "" {
+        Option::None
+      } else {
+        let proof = RollbackProof {
+          change_id: change_id,
+          restored_digest: req.prev_artifact_digest,
+          reverted_digest: req.artifact_digest,
+          operator: operator,
+          ts_ms: ts_ms,
+          proof_hash: audit_hash(req.artifact_digest, "ROLLBACK", req.prev_artifact_digest, ts_ms),
+        }
+        let updated = ChangeRequest {
+          change_id: req.change_id,
+          service: req.service,
+          artifact_digest: req.artifact_digest,
+          prev_artifact_digest: req.prev_artifact_digest,
+          approvers: req.approvers,
+          status: ChangeStatus::RolledBack,
+          break_glass_used: req.break_glass_used,
+          submitted_ms: req.submitted_ms,
+        }
+        Option::Some(ChangeEngine {
+          required_approvals: engine.required_approvals,
+          authorized_approvers: engine.authorized_approvers,
+          break_glass_principals: engine.break_glass_principals,
+          freeze_windows: engine.freeze_windows,
+          requests: map_insert(engine.requests, change_id, updated),
+          rollbacks: push(engine.rollbacks, proof),
+          audit_log: append_audit(engine.audit_log, "ROLLBACK", change_id, operator, ts_ms),
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn verify_change_audit(engine: ChangeEngine) : Bool {
+  if len(engine.audit_log) == 0 {
+    return true
+  }
+  let ok = engine.audit_log[0].seq == 0 && engine.audit_log[0].prev_hash == "GENESIS"
+  for i in 1..len(engine.audit_log) {
+    let prev = engine.audit_log[i - 1]
+    let curr = engine.audit_log[i]
+    if curr.seq != prev.seq + 1 || curr.prev_hash != prev.entry_hash {
+      let ok = false
+    }
+  }
+  return ok
+}

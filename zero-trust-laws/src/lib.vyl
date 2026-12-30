@@ -1,0 +1,203 @@
+/// `@veyll/zero-trust-laws` — Formal Zero-Trust Architecture Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::time` and `std::crypto`.
+/// Covers:
+/// - Continuous mutual authentication (Ed25519 client + server verification)
+/// - Short-lived ephemeral credential TTL bounds
+/// - Device-posture gating with MAC-authenticated posture attestations
+/// - Least-route microsegmentation (default-deny)
+/// - Lateral-movement blocking across zones and tiers
+
+use std::time
+use std::crypto
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub struct EphemeralCredential {
+  subject: String,
+  issued_at: Int,
+  expires_at: Int,
+  last_reauth_at: Int,
+  token_digest: String,
+}
+
+pub struct DevicePosture {
+  device_id: String,
+  disk_encrypted: Bool,
+  edr_active: Bool,
+  is_rooted: Bool,
+  os_patch_level: Int,
+  attested_at: Int,
+  attestation_mac: String,
+}
+
+pub struct PosturePolicy {
+  min_os_patch: Int,
+  max_attestation_age: Int,
+  require_disk_encryption: Bool,
+  require_edr: Bool,
+}
+
+pub struct MicrosegRoute {
+  src_zone: String,
+  dst_zone: String,
+  port: Int,
+  allow_cross_tier: Bool,
+}
+
+pub struct HopAttempt {
+  src_zone: String,
+  dst_zone: String,
+  src_tier: Int,
+  dst_tier: Int,
+  port: Int,
+  reauthenticated: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state UnauthenticatedRequests(t) : Int = 0
+state CredentialTtl(t) : Int = 60
+state MaxCredentialTtl(t) : Int = 300
+state ExpiredCredentialUses(t) : Int = 0
+state UnhealthyDeviceGrants(t) : Int = 0
+state UnauthorizedRouteCount(t) : Int = 0
+state LateralHopCount(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Every request must pass mutual cryptographic authentication.
+constraint MutualAuthVerified {
+  forall t: UnauthenticatedRequests(t) == 0
+}
+
+/// Issued credential lifetime must not exceed the configured maximum TTL.
+constraint CredentialTtlBounded {
+  forall t: CredentialTtl(t) <= MaxCredentialTtl(t)
+}
+
+/// Expired ephemeral credentials must never be accepted.
+constraint CredentialNotExpired {
+  forall t: ExpiredCredentialUses(t) == 0
+}
+
+/// Access is forbidden if device posture fails compliance policy.
+constraint DevicePostureCompliant {
+  forall t: UnhealthyDeviceGrants(t) == 0
+}
+
+/// Network flows are denied unless an explicit microsegmentation route exists.
+constraint LeastRouteMicrosegmented {
+  forall t: UnauthorizedRouteCount(t) == 0
+}
+
+/// Unauthenticated lateral or sideways movement between workloads is blocked.
+constraint LateralMovementBlocked {
+  forall t: LateralHopCount(t) == 0
+}
+
+// ── Pure Zero-Trust Evaluators ────────────────────────────────────────────
+
+/// Verify mutual authentication: both client and server signatures over `challenge` must hold.
+pub fn verify_mutual_auth(
+client_pk: String,
+client_sig: String,
+server_pk: String,
+server_sig: String,
+challenge: String
+) : Bool {
+  if challenge == "" || ct_eq(client_pk, server_pk) {
+    return false
+  }
+  return ed25519_verify(client_pk, challenge, client_sig)
+  && ed25519_verify(server_pk, challenge, server_sig)
+}
+
+/// Verify that `cred` has bounded TTL, is currently active at `now`, and is within reauth gap.
+pub fn credential_ttl_valid(
+cred: EphemeralCredential,
+now: Int,
+max_ttl: Int,
+max_reauth_gap: Int
+) : Bool {
+  if cred.expires_at <= cred.issued_at {
+    return false
+  }
+  let ttl = cred.expires_at - cred.issued_at
+  if ttl > max_ttl {
+    return false
+  }
+  let active = time_range_new(cred.issued_at, cred.expires_at)
+  if !time_range_contains(active, now) {
+    return false
+  }
+  let reauth_age = now - cred.last_reauth_at
+  if reauth_age < 0 || reauth_age > max_reauth_gap {
+    return false
+  }
+  return true
+}
+
+/// Build the canonical attestation payload string for a `DevicePosture`.
+pub fn posture_attestation_payload(p: DevicePosture) : String {
+  let enc = if p.disk_encrypted { "1" } else { "0" }
+  let edr = if p.edr_active { "1" } else { "0" }
+  let root = if p.is_rooted { "1" } else { "0" }
+  return p.device_id + ":" + enc + ":" + edr + ":" + root
+}
+
+/// Verify device posture compliance and its keyed BLAKE3 attestation MAC.
+pub fn device_posture_valid(
+p: DevicePosture,
+policy: PosturePolicy,
+now: Int,
+attestation_key: String
+) : Bool {
+  if p.is_rooted {
+    return false
+  }
+  if policy.require_disk_encryption && !p.disk_encrypted {
+    return false
+  }
+  if policy.require_edr && !p.edr_active {
+    return false
+  }
+  if p.os_patch_level < policy.min_os_patch {
+    return false
+  }
+  let age = now - p.attested_at
+  if age < 0 || age > policy.max_attestation_age {
+    return false
+  }
+  let payload = posture_attestation_payload(p)
+  return verify_mac(attestation_key, payload, p.attestation_mac)
+}
+
+/// Return true if `(src_zone, dst_zone, port)` is explicitly permitted by `routes`.
+pub fn route_allowed(
+routes: List<MicrosegRoute>,
+src_zone: String,
+dst_zone: String,
+port: Int
+) : Bool {
+  let n = routes.len()
+  for i in 0..n {
+    let r = routes[i]
+    if r.src_zone == src_zone && r.dst_zone == dst_zone && r.port == port {
+      return true
+    }
+  }
+  return false
+}
+
+/// Check if a workload-to-workload hop is safe (blocks lateral same-tier or un-reauthed hops).
+pub fn check_lateral_movement(hop: HopAttempt, routes: List<MicrosegRoute>) : Bool {
+  if !hop.reauthenticated {
+    return false
+  }
+  // Same-tier sideways movement between distinct zones is blocked as lateral movement
+  if hop.src_tier == hop.dst_tier && hop.src_zone != hop.dst_zone {
+    return false
+  }
+  return route_allowed(routes, hop.src_zone, hop.dst_zone, hop.port)
+}

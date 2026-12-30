@@ -1,0 +1,22 @@
+[package]
+name = "@veyll/drone-guidance"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "3D trajectory planning, geofencing, collision-avoidance envelopes, quaternion attitude control, and battery-return failsafes."
+license = "MIT OR Apache-2.0"
+keywords = ["drone", "uav", "guidance", "geofence", "collision-avoidance", "quaternion", "failsafe"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@veyll/robotics-bounds" = { version = "1.0.0", path = "../robotics-bounds" }
+"@veyll/quaternion" = { version = "1.0.0", path = "../quaternion" }
+"@veyll/kalman-filter" = { version = "1.0.0", path = "../kalman-filter" }
+
+[constraints]
+NonNegativeGuidanceTicks = "forall t: GuidanceTicks(t) >= 0"
+ZeroGeofenceBreaches = "forall t: GeofenceBreaches(t) == 0"
+ZeroCollisionViolations = "forall t: CollisionViolations(t) == 0"
+BatteryReserveMaintained = "forall t: BatteryReservePct(t) >= MinBatteryReservePct(t)"

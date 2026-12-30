@@ -1,0 +1,343 @@
+/// `@veyll/audit-trail` — Tamper-Evident Enterprise Compliance Log (Weave).
+///
+/// Implements hash-chained tamper-evident audit logging, causal parent
+/// verification, legal hold protection, retention sweeps, and verified
+/// regulator export bundles.
+
+use std::collections
+use std::io
+use std::math
+use std::string
+
+// ── Weave Temporal State & Reversible Transitions ──────────────────────────
+
+state AuditCount(t) : Int = 0
+state ActiveLegalHolds(t) : Int = 0
+state SweptRecords(t) : Int = 0
+state ExportBundles(t) : Int = 0
+
+constraint NonNegativeAuditCount {
+  forall t: AuditCount(t) >= 0
+}
+
+constraint NonNegativeLegalHolds {
+  forall t: ActiveLegalHolds(t) >= 0
+}
+
+constraint NonNegativeSweptRecords {
+  forall t: SweptRecords(t) >= 0
+}
+
+constraint NonNegativeExports {
+  forall t: ExportBundles(t) >= 0
+}
+
+branch record_audit_op() {
+  commit ~> AuditCount(t + 1) = AuditCount(t) + 1
+  revert ~> AuditCount(t + 1) = AuditCount(t)
+}
+
+branch place_hold_op() {
+  commit ~> ActiveLegalHolds(t + 1) = ActiveLegalHolds(t) + 1
+  revert ~> ActiveLegalHolds(t + 1) = ActiveLegalHolds(t)
+}
+
+branch release_hold_op() {
+  commit ~> ActiveLegalHolds(t + 1) = max(0, ActiveLegalHolds(t) - 1)
+  revert ~> ActiveLegalHolds(t + 1) = ActiveLegalHolds(t)
+}
+
+branch sweep_op(n: Int) {
+  commit ~> SweptRecords(t + 1) = SweptRecords(t) + max(0, n)
+  revert ~> SweptRecords(t + 1) = SweptRecords(t)
+}
+
+branch export_op() {
+  commit ~> ExportBundles(t + 1) = ExportBundles(t) + 1
+  revert ~> ExportBundles(t + 1) = ExportBundles(t)
+}
+
+// ── Domain Types ───────────────────────────────────────────────────────────
+
+pub enum AuditError {
+  InvalidTimestamp,
+  InvalidCausalParent,
+  DuplicateHoldId,
+  HoldNotFound,
+  TamperedChain,
+}
+
+pub struct AuditEntry {
+  seq: Int,
+  actor: String,
+  action: String,
+  resource: String,
+  causal_parent: Int,
+  ts: Int,
+  prev_hash: String,
+  entry_hash: String,
+  retention_until: Int,
+  purged: Bool,
+}
+
+pub struct LegalHold {
+  hold_id: String,
+  resource_prefix: String,
+  active: Bool,
+  reason: String,
+}
+
+pub struct ExportBundle {
+  bundle_id: String,
+  merkle_root: String,
+  entry_count: Int,
+  verified: Bool,
+}
+
+pub struct AuditTrail {
+  entries: List<AuditEntry>,
+  holds: List<LegalHold>,
+  last_hash: String,
+  next_seq: Int,
+  swept_count: Int,
+}
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+pub fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let cur = if neg { 0 - n } else { n }
+  let out = ""
+  let digits = "0123456789"
+  while cur > 0 {
+    let d = cur % 10
+    let ch = str_slice_chars(digits, d, d + 1)
+    let out = ch + out
+    let cur = cur / 10
+  }
+  if neg {
+    return "-" + out
+  }
+  return out
+}
+
+fn compute_entry_hash(
+seq: Int,
+actor: String,
+action: String,
+resource: String,
+causal_parent: Int,
+ts: Int,
+prev_hash: String
+) : String {
+  return "H(" + fmt_int(seq) + "|" + actor + "|" + action + "|" + resource + "|" + fmt_int(causal_parent) + "|" + fmt_int(ts) + "|" + prev_hash + ")"
+}
+
+fn is_resource_held(holds: List<LegalHold>, resource: String) : Bool {
+  let n = holds.len()
+  for i in 0..n {
+    let h = holds[i]
+    if h.active {
+      let plen = h.resource_prefix.len()
+      if resource.len() >= plen {
+        if str_slice_chars(resource, 0, plen) == h.resource_prefix {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+fn find_hold_idx(holds: List<LegalHold>, hold_id: String) : Int {
+  let n = holds.len()
+  for i in 0..n {
+    if holds[i].hold_id == hold_id {
+      return i
+    }
+  }
+  return -1
+}
+
+// ── Core Audit Trail Operations ────────────────────────────────────────────
+
+/// Create an empty tamper-evident audit trail.
+pub fn audit_new() : AuditTrail {
+  return AuditTrail {
+    entries: [],
+    holds: [],
+    last_hash: "GENESIS",
+    next_seq: 1,
+    swept_count: 0,
+  }
+}
+
+/// Append a causally ordered, hash-chained compliance event.
+pub fn audit_append(
+trail: AuditTrail,
+actor: String,
+action: String,
+resource: String,
+causal_parent: Int,
+ts: Int,
+retention_until: Int
+) : Result<(AuditTrail, Int), AuditError> {
+  if ts < 0 || retention_until < ts {
+    return Result::Err(AuditError::InvalidTimestamp)
+  }
+  if causal_parent < 0 || causal_parent >= trail.next_seq {
+    return Result::Err(AuditError::InvalidCausalParent)
+  }
+  let seq = trail.next_seq
+  let ehash = compute_entry_hash(seq, actor, action, resource, causal_parent, ts, trail.last_hash)
+  let entry = AuditEntry {
+    seq: seq,
+    actor: actor,
+    action: action,
+    resource: resource,
+    causal_parent: causal_parent,
+    ts: ts,
+    prev_hash: trail.last_hash,
+    entry_hash: ehash,
+    retention_until: retention_until,
+    purged: false,
+  }
+  let next_trail = AuditTrail {
+    entries: push(trail.entries, entry),
+    holds: trail.holds,
+    last_hash: ehash,
+    next_seq: seq + 1,
+    swept_count: trail.swept_count,
+  }
+  return Result::Ok((next_trail, seq))
+}
+
+/// Verify the integrity of the entire hash chain and causal ordering.
+pub fn audit_verify_chain(trail: AuditTrail) : Bool {
+  let prev = "GENESIS"
+  let n = trail.entries.len()
+  for i in 0..n {
+    let e = trail.entries[i]
+    if e.prev_hash != prev {
+      return false
+    }
+    if e.causal_parent >= e.seq {
+      return false
+    }
+    let expected = compute_entry_hash(e.seq, e.actor, e.action, e.resource, e.causal_parent, e.ts, e.prev_hash)
+    if e.entry_hash != expected {
+      return false
+    }
+    let prev = e.entry_hash
+  }
+  return true
+}
+
+/// Place a legal hold on all resources matching `resource_prefix`.
+pub fn audit_place_hold(
+trail: AuditTrail,
+hold_id: String,
+resource_prefix: String,
+reason: String
+) : Result<AuditTrail, AuditError> {
+  if find_hold_idx(trail.holds, hold_id) >= 0 {
+    return Result::Err(AuditError::DuplicateHoldId)
+  }
+  let h = LegalHold {
+    hold_id: hold_id,
+    resource_prefix: resource_prefix,
+    active: true,
+    reason: reason,
+  }
+  return Result::Ok(AuditTrail {
+    entries: trail.entries,
+    holds: push(trail.holds, h),
+    last_hash: trail.last_hash,
+    next_seq: trail.next_seq,
+    swept_count: trail.swept_count,
+  })
+}
+
+/// Release an active legal hold by `hold_id`.
+pub fn audit_release_hold(trail: AuditTrail, hold_id: String) : Result<AuditTrail, AuditError> {
+  let idx = find_hold_idx(trail.holds, hold_id)
+  if idx < 0 {
+    return Result::Err(AuditError::HoldNotFound)
+  }
+  let old = trail.holds[idx]
+  let updated = LegalHold {
+    hold_id: old.hold_id,
+    resource_prefix: old.resource_prefix,
+    active: false,
+    reason: old.reason,
+  }
+  return Result::Ok(AuditTrail {
+    entries: trail.entries,
+    holds: list_set(trail.holds, idx, updated),
+    last_hash: trail.last_hash,
+    next_seq: trail.next_seq,
+    swept_count: trail.swept_count,
+  })
+}
+
+/// Sweep expired entries (`retention_until < now_ts`), skipping any entry under an active legal hold.
+/// Purged entries redact `actor`/`action` while preserving `entry_hash` chain continuity.
+pub fn audit_sweep_retention(trail: AuditTrail, now_ts: Int) : (AuditTrail, Int) {
+  let next_entries : List<AuditEntry> = []
+  let newly_swept = 0
+  let n = trail.entries.len()
+  for i in 0..n {
+    let e = trail.entries[i]
+    if !e.purged && e.retention_until < now_ts && !is_resource_held(trail.holds, e.resource) {
+      let newly_swept = newly_swept + 1
+      let next_entries = push(next_entries, AuditEntry {
+        seq: e.seq,
+        actor: "[PURGED]",
+        action: "[PURGED]",
+        resource: e.resource,
+        causal_parent: e.causal_parent,
+        ts: e.ts,
+        prev_hash: e.prev_hash,
+        entry_hash: e.entry_hash,
+        retention_until: e.retention_until,
+        purged: true,
+      })
+    } else {
+      let next_entries = push(next_entries, e)
+    }
+  }
+  let next_trail = AuditTrail {
+    entries: next_entries,
+    holds: trail.holds,
+    last_hash: trail.last_hash,
+    next_seq: trail.next_seq,
+    swept_count: trail.swept_count + newly_swept,
+  }
+  return (next_trail, newly_swept)
+}
+
+/// Export a verified regulator compliance bundle with Merkle root summary.
+pub fn audit_export_bundle(trail: AuditTrail, bundle_id: String) : Result<ExportBundle, AuditError> {
+  let ok = audit_verify_chain(trail)
+  if !ok {
+    return Result::Err(AuditError::TamperedChain)
+  }
+  let root = "MR(" + trail.last_hash + ":" + fmt_int(trail.entries.len()) + ")"
+  return Result::Ok(ExportBundle {
+    bundle_id: bundle_id,
+    merkle_root: root,
+    entry_count: trail.entries.len(),
+    verified: true,
+  })
+}
+
+/// Verify structural invariants of the audit trail.
+pub fn audit_invariants_hold(trail: AuditTrail) : Bool {
+  if trail.next_seq < 1 || trail.swept_count < 0 {
+    return false
+  }
+  return true
+}

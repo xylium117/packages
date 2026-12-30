@@ -1,0 +1,47 @@
+use src::lib
+
+fn count_unmatched(rows: List<JoinedRow>) : Int {
+  let c = 0
+  let n = rows.len()
+  for i in 0..n {
+    if !rows[i].has_right {
+      let c = c + 1
+    }
+  }
+  return c
+}
+
+test pruned_negative_join_branches {
+  buffer_left_state(-1)
+  assert LeftBuffered(1) == 0
+  emit_match_state(-5)
+  assert MatchedPairs(2) == 0
+}
+
+test adversarial_late_events_beyond_allowed_lateness {
+  let j = new_stream_joiner(JoinKind::Inner, 10, 10, 0, 5)
+  let j = ingest_left(j, 1, 50, 10, 100)
+  let j = ingest_right(j, 1, 50, 20, 100)
+  assert j.dropped_late == 2
+  assert j.output.len() == 0
+  assert j.left_buf.len() == 0
+  assert j.right_buf.len() == 0
+}
+
+test adversarial_asof_outside_tolerance_emits_unmatched {
+  let j = new_stream_joiner(JoinKind::Asof, 0, 0, 10, 0)
+  let j = ingest_right(j, 1, 50, 100, 0)
+  let j = ingest_left(j, 1, 100, 200, 0)
+  let j = advance_watermark(j, 150)
+  assert j.output.len() == 1
+  assert count_unmatched(j.output) == 1
+}
+
+test adversarial_asof_ignores_future_right_events {
+  let j = new_stream_joiner(JoinKind::Asof, 0, 0, 100, 0)
+  let j = ingest_right(j, 1, 150, 999, 0)
+  let j = ingest_left(j, 1, 100, 111, 0)
+  let j = advance_watermark(j, 300)
+  assert j.output.len() == 1
+  assert !j.output[0].has_right
+}

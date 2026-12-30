@@ -1,0 +1,416 @@
+/// `@veyll/three-phase-commit` — Non-Blocking 3PC Protocol Strand.
+///
+/// Implements:
+/// - 3-Phase Commit state machine (`Init`, `WaitingCanCommit`, `WaitingPreCommit`, `Committed`, `Aborted`)
+/// - Pre-commit quorum & lease-bounded timeouts via `std::sync::{Quorum, Lease}`
+/// - Skeen's non-blocking coordinator failover termination protocol
+/// - Partition injection & partition-heal state reconciliation with `std::io::{EffectLog, SagaLog}`
+
+use std::collections
+use std::sync
+use std::io
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+// ThreePhaseStep: 0=Init, 1=WaitingCanCommit, 2=WaitingPreCommit, 3=Committed, 4=Aborted
+state ThreePhaseStep(t) : Int = 0
+state PreCommitAcks(t) : Int = 0
+state CoordinatorEpoch(t) : Int = 1
+
+constraint ValidThreePhaseStep {
+  forall t: ThreePhaseStep(t) >= 0 && ThreePhaseStep(t) <= 4
+}
+
+constraint NonNegativePreCommitAcks {
+  forall t: PreCommitAcks(t) >= 0
+}
+
+constraint PositiveCoordEpoch {
+  forall t: CoordinatorEpoch(t) >= 1
+}
+
+constraint CommitRequiresPreCommit {
+  forall t: ThreePhaseStep(t) != 3 || PreCommitAcks(t) >= 1
+}
+
+branch advance_3pc_phase(next_step: Int, ack_delta: Int) {
+  commit ~> ThreePhaseStep(t + 1) = next_step
+  commit ~> PreCommitAcks(t + 1) = PreCommitAcks(t) + ack_delta
+  revert ~> ThreePhaseStep(t + 1) = ThreePhaseStep(t)
+  revert ~> PreCommitAcks(t + 1) = PreCommitAcks(t)
+}
+
+branch failover_coordinator(epoch_delta: Int) {
+  commit ~> CoordinatorEpoch(t + 1) = CoordinatorEpoch(t) + epoch_delta
+  revert ~> CoordinatorEpoch(t + 1) = CoordinatorEpoch(t)
+}
+
+// ── 3PC Data Structures ────────────────────────────────────────────────────
+
+pub enum Tpc3Phase {
+  Init,
+  WaitingCanCommit,
+  WaitingPreCommit,
+  Committed,
+  Aborted,
+}
+
+pub enum Tpc3PartState {
+  Uncertain,
+  Prepared,
+  PreCommitted,
+  Committed,
+  Aborted,
+}
+
+pub struct Tpc3Participant {
+  id: String,
+  pstate: Tpc3PartState,
+  partitioned: Bool,
+  undo_payload: String,
+}
+
+pub struct Tpc3Cluster {
+  tx_id: String,
+  coord_id: String,
+  coord_epoch: Int,
+  coord_lease: Lease,
+  phase: Tpc3Phase,
+  can_commit_quorum: Quorum,
+  pre_commit_quorum: Quorum,
+  participants: List<Tpc3Participant>,
+  tick: Int,
+  wal: EffectLog,
+  saga_wal: SagaLog,
+}
+
+pub fn tpc3_new(
+tx_id: String,
+coord_id: String,
+part_ids: List<String>,
+lease_ttl: Int
+) : Tpc3Cluster {
+  let parts : List<Tpc3Participant> = []
+  let n = part_ids.len()
+  for i in 0..n {
+    let pid = part_ids[i]
+    let parts = list_push(parts, Tpc3Participant {
+      id: pid,
+      pstate: Tpc3PartState::Uncertain,
+      partitioned: false,
+      undo_payload: "undo3:" + tx_id + ":" + pid,
+    })
+  }
+  let total = max(1, n)
+  let majority = (total / 2) + 1
+  return Tpc3Cluster {
+    tx_id: tx_id,
+    coord_id: coord_id,
+    coord_epoch: 1,
+    coord_lease: lease_new(coord_id, 0, lease_ttl),
+    phase: Tpc3Phase::Init,
+    can_commit_quorum: quorum_new(total, total),
+    pre_commit_quorum: quorum_new(total, majority),
+    participants: parts,
+    tick: 1,
+    wal: effect_log_new(),
+    saga_wal: saga_log_new(),
+  }
+}
+
+pub fn tpc3_send_can_commit(c: Tpc3Cluster) : Tpc3Cluster {
+  let next_wal = effect_record(c.wal, c.tick, "3pc_wal", "CAN_COMMIT:" + c.tx_id)
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: Tpc3Phase::WaitingCanCommit,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: c.participants,
+    tick: c.tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+pub fn tpc3_vote_can_commit(c: Tpc3Cluster, part_id: String, vote_yes: Bool) : Tpc3Cluster {
+  let next_parts = c.participants
+  let next_q = c.can_commit_quorum
+  let next_saga = c.saga_wal
+  let next_wal = c.wal
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      if !p.partitioned {
+        let st = if vote_yes { Tpc3PartState::Prepared } else { Tpc3PartState::Aborted }
+        let next_parts = list_set(next_parts, i, Tpc3Participant {
+          id: p.id,
+          pstate: st,
+          partitioned: p.partitioned,
+          undo_payload: p.undo_payload,
+        })
+        if vote_yes {
+          let next_q = quorum_approve(next_q)
+          let next_saga = saga_log_apply(next_saga, saga_action_new("3pc:" + p.id, "prep:" + c.tx_id, p.undo_payload))
+          let next_wal = effect_record(next_wal, c.tick, "3pc_wal", "VOTE_YES:" + p.id)
+        } else {
+          let next_q = quorum_reject(next_q)
+          let next_wal = effect_record(next_wal, c.tick, "3pc_wal", "VOTE_NO:" + p.id)
+        }
+      }
+    }
+  }
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: c.phase,
+    can_commit_quorum: next_q,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: next_parts,
+    tick: c.tick + 1,
+    wal: next_wal,
+    saga_wal: next_saga,
+  }
+}
+
+pub fn tpc3_advance_to_pre_commit(c: Tpc3Cluster) : Tpc3Cluster {
+  if quorum_is_reached(c.can_commit_quorum) {
+    let next_wal = effect_record(c.wal, c.tick, "3pc_wal", "PRE_COMMIT:" + c.tx_id)
+    return Tpc3Cluster {
+      tx_id: c.tx_id,
+      coord_id: c.coord_id,
+      coord_epoch: c.coord_epoch,
+      coord_lease: c.coord_lease,
+      phase: Tpc3Phase::WaitingPreCommit,
+      can_commit_quorum: c.can_commit_quorum,
+      pre_commit_quorum: c.pre_commit_quorum,
+      participants: c.participants,
+      tick: c.tick + 1,
+      wal: next_wal,
+      saga_wal: c.saga_wal,
+    }
+  }
+  let next_wal = effect_record(c.wal, c.tick, "3pc_wal", "ABORT_CAN_COMMIT:" + c.tx_id)
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: Tpc3Phase::Aborted,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: c.participants,
+    tick: c.tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+pub fn tpc3_ack_pre_commit(c: Tpc3Cluster, part_id: String) : Tpc3Cluster {
+  let is_pre = match c.phase { Tpc3Phase::WaitingPreCommit => true, _ => false }
+  if !is_pre {
+    return c
+  }
+  let next_parts = c.participants
+  let next_pq = c.pre_commit_quorum
+  let next_wal = c.wal
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      if !p.partitioned {
+        let next_parts = list_set(next_parts, i, Tpc3Participant {
+          id: p.id,
+          pstate: Tpc3PartState::PreCommitted,
+          partitioned: p.partitioned,
+          undo_payload: p.undo_payload,
+        })
+        let next_pq = quorum_approve(next_pq)
+        let next_wal = effect_record(next_wal, c.tick, "3pc_wal", "ACK_PRE_COMMIT:" + p.id)
+      }
+    }
+  }
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: c.phase,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: next_pq,
+    participants: next_parts,
+    tick: c.tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+fn broadcast_final_state(parts: List<Tpc3Participant>, committed: Bool) : List<Tpc3Participant> {
+  let out : List<Tpc3Participant> = []
+  let target = if committed { Tpc3PartState::Committed } else { Tpc3PartState::Aborted }
+  let n = parts.len()
+  for i in 0..n {
+    let p = parts[i]
+    if !p.partitioned {
+      let out = list_push(out, Tpc3Participant {
+        id: p.id,
+        pstate: target,
+        partitioned: p.partitioned,
+        undo_payload: p.undo_payload,
+      })
+    } else {
+      let out = list_push(out, p)
+    }
+  }
+  return out
+}
+
+/// Evaluate pre-commit quorum and lease timeout at `current_tick`.
+pub fn tpc3_check_timeout_or_commit(c: Tpc3Cluster, current_tick: Int) : Tpc3Cluster {
+  if quorum_is_reached(c.pre_commit_quorum) {
+    let next_wal = effect_record(c.wal, current_tick, "3pc_wal", "DO_COMMIT:" + c.tx_id)
+    return Tpc3Cluster {
+      tx_id: c.tx_id,
+      coord_id: c.coord_id,
+      coord_epoch: c.coord_epoch,
+      coord_lease: c.coord_lease,
+      phase: Tpc3Phase::Committed,
+      can_commit_quorum: c.can_commit_quorum,
+      pre_commit_quorum: c.pre_commit_quorum,
+      participants: broadcast_final_state(c.participants, true),
+      tick: current_tick + 1,
+      wal: next_wal,
+      saga_wal: c.saga_wal,
+    }
+  }
+  let active = lease_is_active(c.coord_lease, current_tick)
+  if active {
+    return c
+  }
+  // Lease expired without pre-commit quorum -> non-blocking Abort
+  let next_wal = effect_record(c.wal, current_tick, "3pc_wal", "TIMEOUT_ABORT:" + c.tx_id)
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: Tpc3Phase::Aborted,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: broadcast_final_state(c.participants, false),
+    tick: current_tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+/// Skeen's non-blocking coordinator failover: inspects reachable participant states to decide Commit vs Abort.
+pub fn tpc3_coordinator_failover(
+c: Tpc3Cluster,
+new_coord_id: String,
+current_tick: Int,
+new_ttl: Int
+) : Tpc3Cluster {
+  let saw_pre_or_commit = false
+  let n = c.participants.len()
+  for i in 0..n {
+    let p = c.participants[i]
+    if !p.partitioned {
+      let is_pc = match p.pstate {
+        Tpc3PartState::PreCommitted => true,
+        Tpc3PartState::Committed => true,
+        _ => false,
+      }
+      if is_pc {
+        let saw_pre_or_commit = true
+      }
+    }
+  }
+  let next_phase = if saw_pre_or_commit { Tpc3Phase::Committed } else { Tpc3Phase::Aborted }
+  let tag = if saw_pre_or_commit { "FAILOVER_COMMIT:" } else { "FAILOVER_ABORT:" }
+  let next_wal = effect_record(c.wal, current_tick, "failover", tag + new_coord_id)
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: new_coord_id,
+    coord_epoch: c.coord_epoch + 1,
+    coord_lease: lease_new(new_coord_id, current_tick, new_ttl),
+    phase: next_phase,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: broadcast_final_state(c.participants, saw_pre_or_commit),
+    tick: current_tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+pub fn tpc3_partition_node(c: Tpc3Cluster, part_id: String) : Tpc3Cluster {
+  let next_parts = c.participants
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      let next_parts = list_set(next_parts, i, Tpc3Participant {
+        id: p.id,
+        pstate: p.pstate,
+        partitioned: true,
+        undo_payload: p.undo_payload,
+      })
+    }
+  }
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: c.phase,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: next_parts,
+    tick: c.tick + 1,
+    wal: c.wal,
+    saga_wal: c.saga_wal,
+  }
+}
+
+/// Heal network partition on `part_id` and reconcile its state with the cluster's global phase.
+pub fn tpc3_heal_partition_and_reconcile(c: Tpc3Cluster, part_id: String) : Tpc3Cluster {
+  let target_state = match c.phase {
+    Tpc3Phase::Committed => Tpc3PartState::Committed,
+    Tpc3Phase::Aborted => Tpc3PartState::Aborted,
+    Tpc3Phase::WaitingPreCommit => Tpc3PartState::PreCommitted,
+    _ => Tpc3PartState::Uncertain,
+  }
+  let next_parts = c.participants
+  let next_wal = effect_record(c.wal, c.tick, "partition_heal", "HEAL:" + part_id)
+  let n = next_parts.len()
+  for i in 0..n {
+    let p = next_parts[i]
+    if p.id == part_id {
+      let next_parts = list_set(next_parts, i, Tpc3Participant {
+        id: p.id,
+        pstate: target_state,
+        partitioned: false,
+        undo_payload: p.undo_payload,
+      })
+    }
+  }
+  return Tpc3Cluster {
+    tx_id: c.tx_id,
+    coord_id: c.coord_id,
+    coord_epoch: c.coord_epoch,
+    coord_lease: c.coord_lease,
+    phase: c.phase,
+    can_commit_quorum: c.can_commit_quorum,
+    pre_commit_quorum: c.pre_commit_quorum,
+    participants: next_parts,
+    tick: c.tick + 1,
+    wal: next_wal,
+    saga_wal: c.saga_wal,
+  }
+}

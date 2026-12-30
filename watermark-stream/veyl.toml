@@ -1,0 +1,17 @@
+[package]
+name = "@veyll/watermark-stream"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Event-time watermark generator (bounded-out-of-orderness, punctuated, per-partition idle handling) with late-data side-outputs."
+license = "MIT OR Apache-2.0"
+keywords = ["watermark", "event-time", "streaming", "late-data", "idle-partition", "temporal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+WatermarkNonNegative = "forall t: GlobalWatermarkMs(t) >= 0"
+OnTimeNonNegative = "forall t: OnTimeCount(t) >= 0"
+LateNonNegative = "forall t: LateSideOutputCount(t) >= 0"
+IdleNonNegative = "forall t: IdlePartitionCount(t) >= 0"

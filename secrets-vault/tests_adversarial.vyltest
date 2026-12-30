@@ -1,0 +1,40 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/secrets-vault`.
+
+use src::lib
+
+fn check_adversarial_vault() : Bool {
+  let v0 = vault_new(2, ["s1", "s2", "s3"])
+  let blocked_put = kv_put(v0, "secret/a", "val", "attacker", 10)
+  let blocked_lease = issue_dynamic_lease(v0, "L1", "admin", "", 1000, "attacker", 11)
+  let bad_share = submit_unseal_share(v0, "fake-share", "attacker", 12)
+
+  let s1_opt = submit_unseal_share(v0, "s1", "op1", 15)
+  if s1_opt.is_none() { return false }
+  let v1 = match s1_opt { Option::Some(v) => v, Option::None => v0 }
+  let dup_share = submit_unseal_share(v1, "s1", "op1", 16)
+
+  return blocked_put.is_none() &&
+    blocked_lease.is_none() &&
+    bad_share.is_none() &&
+    dup_share.is_none() &&
+    v1.sealed
+}
+
+test pruned_sealed_vault_lease_violation {
+  issue_lease_branch()
+  assert ActiveLeases(1) == 0
+
+  unseal_vault_branch(2, 2)
+  assert SealedState(2) == 0
+
+  issue_lease_branch()
+  assert ActiveLeases(3) == 1
+
+  seal_vault_branch()
+  assert SealedState(4) == 1
+  assert ActiveLeases(4) == 0
+}
+
+test adversarial_sealed_access_and_duplicate_shamir_share {
+  assert check_adversarial_vault()
+}

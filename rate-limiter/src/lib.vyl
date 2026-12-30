@@ -1,0 +1,421 @@
+/// `@veyll/rate-limiter` — Distributed Multi-Tier Rate Limiter (Weave).
+///
+/// Implements:
+/// - Token Bucket with deterministic millisecond refill and burst capacity
+/// - Generic Cell Rate Algorithm (GCRA) virtual scheduling (TAT)
+/// - Sliding-Window Log limiter with exact timestamp eviction
+/// - Multi-tenant quota floor + shared burst pool borrowing with conservation
+/// - CRDT G-Counter replica state merge for global distributed synchronization
+
+use std::collections
+use std::math
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state BucketTokens(t) : Int = 100
+state BucketCapacity(t) : Int = 100
+state GcraTat(t) : Int = 0
+state WindowRequests(t) : Int = 0
+state WindowLimit(t) : Int = 100
+state SharedPoolUsed(t) : Int = 0
+state SharedPoolCap(t) : Int = 500
+state TenantReserved(t) : Int = 50
+state TenantMinQuota(t) : Int = 50
+
+constraint TokenBucketBounded {
+  forall t: BucketTokens(t) >= 0 && BucketTokens(t) <= BucketCapacity(t)
+}
+
+constraint GcraTatValid {
+  forall t: GcraTat(t) >= 0
+}
+
+constraint SlidingWindowCap {
+  forall t: WindowRequests(t) <= WindowLimit(t)
+}
+
+constraint TenantShareConserved {
+  forall t: SharedPoolUsed(t) <= SharedPoolCap(t)
+}
+
+constraint TenantFloorGuaranteed {
+  forall t: TenantReserved(t) >= TenantMinQuota(t)
+}
+
+branch apply_token_decision(next_tokens: Int, cap: Int) {
+  commit ~> BucketTokens(t + 1) = next_tokens
+  commit ~> BucketCapacity(t + 1) = cap
+  revert ~> BucketTokens(t + 1) = BucketTokens(t)
+  revert ~> BucketCapacity(t + 1) = BucketCapacity(t)
+}
+
+branch apply_gcra_decision(next_tat: Int) {
+  commit ~> GcraTat(t + 1) = next_tat
+  revert ~> GcraTat(t + 1) = GcraTat(t)
+}
+
+branch apply_window_decision(next_reqs: Int, limit: Int) {
+  commit ~> WindowRequests(t + 1) = next_reqs
+  commit ~> WindowLimit(t + 1) = limit
+  revert ~> WindowRequests(t + 1) = WindowRequests(t)
+  revert ~> WindowLimit(t + 1) = WindowLimit(t)
+}
+
+branch apply_tenant_borrow(next_shared_used: Int, next_reserved: Int) {
+  commit ~> SharedPoolUsed(t + 1) = next_shared_used
+  commit ~> TenantReserved(t + 1) = next_reserved
+  revert ~> SharedPoolUsed(t + 1) = SharedPoolUsed(t)
+  revert ~> TenantReserved(t + 1) = TenantReserved(t)
+}
+
+// ── Domain Structures ─────────────────────────────────────────────────────
+
+pub struct RateDecision {
+  allowed: Bool,
+  remaining: Int,
+  retry_after_ms: Int,
+}
+
+pub struct TokenBucket {
+  capacity: Int,
+  tokens: Int,
+  refill_per_sec: Int,
+  last_refill_ms: Int,
+}
+
+pub struct TokenBucketStep {
+  bucket: TokenBucket,
+  decision: RateDecision,
+}
+
+pub struct GcraLimiter {
+  emission_interval_ms: Int,
+  burst_tolerance_ms: Int,
+  tat_ms: Int,
+}
+
+pub struct GcraStep {
+  limiter: GcraLimiter,
+  decision: RateDecision,
+}
+
+pub struct SlidingLogLimiter {
+  window_ms: Int,
+  max_requests: Int,
+  timestamps_ms: List<Int>,
+}
+
+pub struct SlidingLogStep {
+  limiter: SlidingLogLimiter,
+  decision: RateDecision,
+}
+
+pub struct TenantQuota {
+  tenant_id: String,
+  min_quota: Int,
+  reserved_remaining: Int,
+  borrowed_used: Int,
+  replica_counts: Map<String, Int>,
+}
+
+pub struct MultiTierLimiter {
+  shared_pool_cap: Int,
+  shared_pool_used: Int,
+  tenants: Map<String, TenantQuota>,
+}
+
+pub struct MultiTierStep {
+  limiter: MultiTierLimiter,
+  decision: RateDecision,
+}
+
+// ── 1. Token Bucket ───────────────────────────────────────────────────────
+
+pub fn token_bucket_new(capacity: Int, refill_per_sec: Int, now_ms: Int) : Option<TokenBucket> {
+  if capacity <= 0 || refill_per_sec < 0 || now_ms < 0 {
+    return Option::None
+  }
+  return Option::Some(TokenBucket {
+    capacity: capacity,
+    tokens: capacity,
+    refill_per_sec: refill_per_sec,
+    last_refill_ms: now_ms,
+  })
+}
+
+pub fn token_bucket_allow(b: TokenBucket, now_ms: Int, cost: Int) : Option<TokenBucketStep> {
+  if cost < 0 || now_ms < b.last_refill_ms {
+    return Option::None
+  }
+  let elapsed_ms = now_ms - b.last_refill_ms
+  let added = (elapsed_ms * b.refill_per_sec) / 1000
+  let refilled = min(b.capacity, b.tokens + added)
+  let next_ts = if added > 0 { now_ms } else { b.last_refill_ms }
+
+  if refilled >= cost {
+    let rem = refilled - cost
+    let nb = TokenBucket {
+      capacity: b.capacity,
+      tokens: rem,
+      refill_per_sec: b.refill_per_sec,
+      last_refill_ms: next_ts,
+    }
+    return Option::Some(TokenBucketStep {
+      bucket: nb,
+      decision: RateDecision { allowed: true, remaining: rem, retry_after_ms: 0 },
+    })
+  }
+
+  let deficit = cost - refilled
+  let retry_ms = if b.refill_per_sec > 0 {
+    ((deficit * 1000) + b.refill_per_sec - 1) / b.refill_per_sec
+  } else {
+    1000000
+  }
+  let nb = TokenBucket {
+    capacity: b.capacity,
+    tokens: refilled,
+    refill_per_sec: b.refill_per_sec,
+    last_refill_ms: next_ts,
+  }
+  return Option::Some(TokenBucketStep {
+    bucket: nb,
+    decision: RateDecision { allowed: false, remaining: refilled, retry_after_ms: retry_ms },
+  })
+}
+
+// ── 2. GCRA (Generic Cell Rate Algorithm) ─────────────────────────────────
+
+pub fn gcra_new(emission_interval_ms: Int, burst_capacity: Int) : Option<GcraLimiter> {
+  if emission_interval_ms <= 0 || burst_capacity <= 0 {
+    return Option::None
+  }
+  return Option::Some(GcraLimiter {
+    emission_interval_ms: emission_interval_ms,
+    burst_tolerance_ms: (burst_capacity - 1) * emission_interval_ms,
+    tat_ms: 0,
+  })
+}
+
+pub fn gcra_allow(lim: GcraLimiter, now_ms: Int, cost: Int) : Option<GcraStep> {
+  if now_ms < 0 || cost <= 0 {
+    return Option::None
+  }
+  let base_tat = max(now_ms, lim.tat_ms)
+  let inc = cost * lim.emission_interval_ms
+  let allow_at = lim.tat_ms - lim.burst_tolerance_ms
+  if now_ms < allow_at {
+    let retry = allow_at - now_ms
+    return Option::Some(GcraStep {
+      limiter: lim,
+      decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: retry },
+    })
+  }
+  let next_tat = base_tat + inc
+  let rem_ms = (now_ms + lim.burst_tolerance_ms) - next_tat
+  let rem_tokens = max(0, rem_ms / lim.emission_interval_ms)
+  let nl = GcraLimiter {
+    emission_interval_ms: lim.emission_interval_ms,
+    burst_tolerance_ms: lim.burst_tolerance_ms,
+    tat_ms: next_tat,
+  }
+  return Option::Some(GcraStep {
+    limiter: nl,
+    decision: RateDecision { allowed: true, remaining: rem_tokens, retry_after_ms: 0 },
+  })
+}
+
+// ── 3. Sliding-Window Log ─────────────────────────────────────────────────
+
+pub fn sliding_log_new(window_ms: Int, max_requests: Int) : Option<SlidingLogLimiter> {
+  if window_ms <= 0 || max_requests <= 0 {
+    return Option::None
+  }
+  return Option::Some(SlidingLogLimiter {
+    window_ms: window_ms,
+    max_requests: max_requests,
+    timestamps_ms: [],
+  })
+}
+
+pub fn sliding_log_allow(lim: SlidingLogLimiter, now_ms: Int) : Option<SlidingLogStep> {
+  if now_ms < 0 {
+    return Option::None
+  }
+  let cutoff = now_ms - lim.window_ms
+  let active : List<Int> = []
+  let n = lim.timestamps_ms.len()
+  for i in 0..n {
+    let ts = lim.timestamps_ms[i]
+    if ts > cutoff {
+      let active = list_push(active, ts)
+    }
+  }
+  let cnt = active.len()
+  if cnt >= lim.max_requests {
+    let oldest = active[0]
+    let retry = max(1, (oldest + lim.window_ms) - now_ms)
+    let nl = SlidingLogLimiter {
+      window_ms: lim.window_ms,
+      max_requests: lim.max_requests,
+      timestamps_ms: active,
+    }
+    return Option::Some(SlidingLogStep {
+      limiter: nl,
+      decision: RateDecision { allowed: false, remaining: 0, retry_after_ms: retry },
+    })
+  }
+  let next_ts = list_push(active, now_ms)
+  let next_cnt = next_ts.len()
+  let nl = SlidingLogLimiter {
+    window_ms: lim.window_ms,
+    max_requests: lim.max_requests,
+    timestamps_ms: next_ts,
+  }
+  return Option::Some(SlidingLogStep {
+    limiter: nl,
+    decision: RateDecision { allowed: true, remaining: lim.max_requests - next_cnt, retry_after_ms: 0 },
+  })
+}
+
+// ── 4. Multi-Tier Tenant Quotas, Burst Borrowing & CRDT Global Sync ───────
+
+pub fn multi_tier_new(shared_pool_cap: Int) : Option<MultiTierLimiter> {
+  if shared_pool_cap < 0 {
+    return Option::None
+  }
+  return Option::Some(MultiTierLimiter {
+    shared_pool_cap: shared_pool_cap,
+    shared_pool_used: 0,
+    tenants: map_empty(),
+  })
+}
+
+pub fn multi_tier_register_tenant(lim: MultiTierLimiter, tenant_id: String, min_quota: Int) : Option<MultiTierLimiter> {
+  if min_quota < 0 || tenant_id == "" {
+    return Option::None
+  }
+  let tq = TenantQuota {
+    tenant_id: tenant_id,
+    min_quota: min_quota,
+    reserved_remaining: min_quota,
+    borrowed_used: 0,
+    replica_counts: map_empty(),
+  }
+  return Option::Some(MultiTierLimiter {
+    shared_pool_cap: lim.shared_pool_cap,
+    shared_pool_used: lim.shared_pool_used,
+    tenants: map_insert(lim.tenants, tenant_id, tq),
+  })
+}
+
+pub fn multi_tier_admit(lim: MultiTierLimiter, tenant_id: String, cost: Int, replica_id: String) : Option<MultiTierStep> {
+  if cost <= 0 {
+    return Option::None
+  }
+  let tq_opt = map_get(lim.tenants, tenant_id)
+  if tq_opt.is_none() {
+    return Option::None
+  }
+  let tq = match tq_opt {
+    Option::Some(t) => t,
+    Option::None => TenantQuota { tenant_id: "", min_quota: 0, reserved_remaining: 0, borrowed_used: 0, replica_counts: map_empty() },
+  }
+
+  let from_reserved = min(tq.reserved_remaining, cost)
+  let need_borrow = cost - from_reserved
+  let pool_avail = lim.shared_pool_cap - lim.shared_pool_used
+
+  if need_borrow > pool_avail {
+    return Option::Some(MultiTierStep {
+      limiter: lim,
+      decision: RateDecision {
+        allowed: false,
+        remaining: tq.reserved_remaining + pool_avail,
+        retry_after_ms: 1000,
+      },
+    })
+  }
+
+  let next_reserved = tq.reserved_remaining - from_reserved
+  let next_pool_used = lim.shared_pool_used + need_borrow
+  let prev_rep = match map_get(tq.replica_counts, replica_id) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  let next_counts = map_insert(tq.replica_counts, replica_id, prev_rep + cost)
+
+  let ntq = TenantQuota {
+    tenant_id: tq.tenant_id,
+    min_quota: tq.min_quota,
+    reserved_remaining: next_reserved,
+    borrowed_used: tq.borrowed_used + need_borrow,
+    replica_counts: next_counts,
+  }
+  let nl = MultiTierLimiter {
+    shared_pool_cap: lim.shared_pool_cap,
+    shared_pool_used: next_pool_used,
+    tenants: map_insert(lim.tenants, tenant_id, ntq),
+  }
+  return Option::Some(MultiTierStep {
+    limiter: nl,
+    decision: RateDecision {
+      allowed: true,
+      remaining: next_reserved + (lim.shared_pool_cap - next_pool_used),
+      retry_after_ms: 0,
+    },
+  })
+}
+
+/// Idempotent CRDT G-Counter merge from a remote replica.
+pub fn multi_tier_merge_replica(
+lim: MultiTierLimiter,
+tenant_id: String,
+replica_id: String,
+remote_count: Int
+) : Option<MultiTierLimiter> {
+  if remote_count < 0 {
+    return Option::None
+  }
+  let tq_opt = map_get(lim.tenants, tenant_id)
+  if tq_opt.is_none() {
+    return Option::None
+  }
+  let tq = match tq_opt {
+    Option::Some(t) => t,
+    Option::None => TenantQuota { tenant_id: "", min_quota: 0, reserved_remaining: 0, borrowed_used: 0, replica_counts: map_empty() },
+  }
+  let local_val = match map_get(tq.replica_counts, replica_id) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+  let merged = max(local_val, remote_count)
+  let next_counts = map_insert(tq.replica_counts, replica_id, merged)
+  let ntq = TenantQuota {
+    tenant_id: tq.tenant_id,
+    min_quota: tq.min_quota,
+    reserved_remaining: tq.reserved_remaining,
+    borrowed_used: tq.borrowed_used,
+    replica_counts: next_counts,
+  }
+  return Option::Some(MultiTierLimiter {
+    shared_pool_cap: lim.shared_pool_cap,
+    shared_pool_used: lim.shared_pool_used,
+    tenants: map_insert(lim.tenants, tenant_id, ntq),
+  })
+}
+
+pub fn multi_tier_get_replica_count(lim: MultiTierLimiter, tenant_id: String, replica_id: String) : Int {
+  let tq_opt = map_get(lim.tenants, tenant_id)
+  if tq_opt.is_none() {
+    return 0
+  }
+  let tq = match tq_opt {
+    Option::Some(t) => t,
+    Option::None => TenantQuota { tenant_id: "", min_quota: 0, reserved_remaining: 0, borrowed_used: 0, replica_counts: map_empty() },
+  }
+  return match map_get(tq.replica_counts, replica_id) {
+    Option::Some(v) => v,
+    Option::None => 0,
+  }
+}

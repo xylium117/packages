@@ -1,0 +1,96 @@
+use src::lib
+
+test adversarial_missing_schema_attribute_and_deny_override {
+  let eng = new_abac_engine(["tenant_id", "clearance"])
+  let r_allow = AbacRule {
+    rule_id: "permit-all",
+    effect: "PERMIT",
+    priority: 1,
+    actions: ["*"],
+    resource_types: ["*"],
+    predicates: [],
+  }
+  let r_deny = AbacRule {
+    rule_id: "deny-sandbox",
+    effect: "DENY",
+    priority: 2,
+    actions: ["delete"],
+    resource_types: ["db"],
+    predicates: [pred_in("env", "region", ["us-east", "eu-west"])],
+  }
+  let eng = add_rule(eng, r_allow)
+  let eng = add_rule(eng, r_deny)
+
+  let bad_schema_req = AbacRequest {
+    subject_id: "eve",
+    action: "read",
+    resource_id: "db-1",
+    resource_type: "db",
+    subject_str: map_new(),
+    subject_int: map_new(),
+    resource_str: map_new(),
+    resource_int: map_new(),
+    env_str: map_new(),
+    env_int: map_new(),
+  }
+  let r_bad = evaluate(eng, bad_schema_req, 100)
+  assert !r_bad.allowed
+  assert r_bad.reason == "schema_validation_failed"
+  let eng = r_bad.engine
+
+  let deny_req = AbacRequest {
+    subject_id: "eve",
+    action: "delete",
+    resource_id: "db-1",
+    resource_type: "db",
+    subject_str: map_set(map_new(), "tenant_id", "t1"),
+    subject_int: map_set(map_new(), "clearance", 5),
+    resource_str: map_new(),
+    resource_int: map_new(),
+    env_str: map_set(map_new(), "region", "us-east"),
+    env_int: map_new(),
+  }
+  let r_deny_res = evaluate(eng, deny_req, 200)
+  assert !r_deny_res.allowed
+  assert r_deny_res.decision == "DENY"
+  assert r_deny_res.reason == "explicit_deny_rule:deny-sandbox"
+  assert r_deny_res.engine.audit_log.len() == 2
+}
+
+test adversarial_partial_eval_short_circuits_on_explicit_deny {
+  let eng = new_abac_engine([])
+  let r_allow = AbacRule {
+    rule_id: "allow-if-owner",
+    effect: "PERMIT",
+    priority: 1,
+    actions: ["read"],
+    resource_types: ["secret"],
+    predicates: [pred_str("resource", "owner", "eq", "alice")],
+  }
+  let r_deny = AbacRule {
+    rule_id: "deny-suspended",
+    effect: "DENY",
+    priority: 99,
+    actions: ["read"],
+    resource_types: ["secret"],
+    predicates: [pred_str("subject", "status", "eq", "suspended")],
+  }
+  let eng = add_rule(eng, r_allow)
+  let eng = add_rule(eng, r_deny)
+
+  let req = AbacRequest {
+    subject_id: "alice",
+    action: "read",
+    resource_id: "sec-1",
+    resource_type: "secret",
+    subject_str: map_set(map_new(), "status", "suspended"),
+    subject_int: map_new(),
+    resource_str: map_new(),
+    resource_int: map_new(),
+    env_str: map_new(),
+    env_int: map_new(),
+  }
+  let pe = partial_evaluate(eng, req)
+  assert pe.decision == "DENY"
+  assert pe.denied_by == "deny-suspended"
+}

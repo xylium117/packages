@@ -1,0 +1,473 @@
+/// `@core/temporal-map` — Persistent Tick-Indexed Key-Value Engine (Strand).
+///
+/// Implements path-copied persistent ordered key-value storage with:
+/// - Per-key monotonic tick history and O(log T) binary-search `get_at(k, t)`
+/// - Structural sharing across immutable snapshots
+/// - Lexicographical `range_scan_at(lo, hi, t)`
+/// - Structural `diff_ticks(t_from, t_to)` (Added / Modified / Removed)
+/// - Deterministic BLAKE3 snapshot digests via `std::hash`
+/// - History compaction (`compact_before`) preserving latest values at `min_tick`
+/// - Reversible tick rollback (`rollback_to`) and `~>` branch transitions
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state MapTick(t) : Int = 0
+state EntryCount(t) : Int = 0
+state VersionCount(t) : Int = 0
+state MapSnapshotValid(t) : Int = 1
+state CompactedLatestPreserved(t) : Int = 1
+state RollbackFloor(t) : Int = 0
+
+constraint MonotonicTick {
+  forall t: MapTick(t) >= 0
+}
+
+constraint VersionCountConsistent {
+  forall t: VersionCount(t) >= EntryCount(t)
+}
+
+constraint NonNegativeEntries {
+  forall t: EntryCount(t) >= 0
+}
+
+constraint SnapshotIntegrity {
+  forall t: MapSnapshotValid(t) == 1
+}
+
+constraint CompactionPreservesLatest {
+  forall t: CompactedLatestPreserved(t) == 1
+}
+
+constraint RollbackBoundsTick {
+  forall t: MapTick(t) >= RollbackFloor(t)
+}
+
+branch advance_tick(delta: Int) {
+  commit ~> MapTick(t + 1) = MapTick(t) + delta
+  revert ~> MapTick(t + 1) = MapTick(t)
+}
+
+branch put_entry(new_entries: Int, new_versions: Int) {
+  commit ~> MapTick(t + 1) = MapTick(t) + 1
+  commit ~> EntryCount(t + 1) = EntryCount(t) + new_entries
+  commit ~> VersionCount(t + 1) = VersionCount(t) + new_versions
+  revert ~> MapTick(t + 1) = MapTick(t)
+  revert ~> EntryCount(t + 1) = EntryCount(t)
+  revert ~> VersionCount(t + 1) = VersionCount(t)
+}
+
+branch rollback_tick(target_tick: Int) {
+  commit ~> MapTick(t + 1) = target_tick
+  revert ~> MapTick(t + 1) = MapTick(t)
+}
+
+// ── Persistent Data Structures ─────────────────────────────────────────────
+
+pub struct VersionEntry {
+  tick: Int,
+  present: Bool,
+  val: Int,
+}
+
+pub struct KeyChain {
+  key: String,
+  versions: List<VersionEntry>,
+}
+
+pub struct TemporalMap {
+  current_tick: Int,
+  chains: List<KeyChain>,
+  compacted_before: Int,
+}
+
+pub struct KvPair {
+  key: String,
+  val: Int,
+}
+
+pub enum DiffKind {
+  Added,
+  Removed,
+  Modified,
+}
+
+pub struct DiffEntry {
+  key: String,
+  kind: DiffKind,
+  old_val: Option<Int>,
+  new_val: Option<Int>,
+}
+
+pub struct MapSnapshot {
+  tick: Int,
+  entries: List<KvPair>,
+  root_hash: String,
+}
+
+// ── Constructors & Internal Binary Search Helpers ──────────────────────────
+
+/// Construct an empty `TemporalMap` at tick `0`.
+pub fn tmap_new() : TemporalMap {
+  return TemporalMap {
+    current_tick: 0,
+    chains: [],
+    compacted_before: 0,
+  }
+}
+
+/// Binary search `chains` for `key`, returning `(found, index)` where `index` is insertion point.
+fn find_chain_idx(chains: List<KeyChain>, key: String) : (Bool, Int) {
+  let lo = 0
+  let hi = chains.len()
+  let found = false
+  let found_idx = 0
+  while lo < hi && !found {
+    let mid = lo + ((hi - lo) / 2)
+    let k = chains[mid].key
+    if k == key {
+      let found = true
+      let found_idx = mid
+    } else {
+      if k < key {
+        let lo = mid + 1
+      } else {
+        let hi = mid
+      }
+    }
+  }
+  if found {
+    return (true, found_idx)
+  } else {
+    return (false, lo)
+  }
+}
+
+/// O(log T) binary search for the latest version in `versions` with `v.tick <= target_tick`.
+fn bsearch_version(versions: List<VersionEntry>, target_tick: Int) : Option<VersionEntry> {
+  let n = versions.len()
+  if n == 0 || target_tick < versions[0].tick {
+    return Option::None
+  }
+  let lo = 0
+  let hi = n - 1
+  let best = 0
+  while lo <= hi {
+    let mid = lo + ((hi - lo) / 2)
+    if versions[mid].tick <= target_tick {
+      let best = mid
+      let lo = mid + 1
+    } else {
+      let hi = mid - 1
+    }
+  }
+  return Option::Some(versions[best])
+}
+
+fn insert_chain_at(chains: List<KeyChain>, idx: Int, item: KeyChain) : List<KeyChain> {
+  let prefix = list_slice(chains, 0, idx)
+  let suffix = list_slice(chains, idx, chains.len())
+  return list_concat(list_push(prefix, item), suffix)
+}
+
+fn remove_chain_at(chains: List<KeyChain>, idx: Int) : List<KeyChain> {
+  let prefix = list_slice(chains, 0, idx)
+  let suffix = list_slice(chains, idx + 1, chains.len())
+  return list_concat(prefix, suffix)
+}
+
+// ── Core Persistent Operations ─────────────────────────────────────────────
+
+/// Insert or update `key -> val` at `tick`, returning a new path-copied `TemporalMap`.
+/// Rejects writes with `tick < m.current_tick` by returning `Option::None`.
+pub fn tmap_put_at(m: TemporalMap, key: String, val: Int, tick: Int) : Option<TemporalMap> {
+  if tick < m.current_tick || tick < m.compacted_before {
+    return Option::None
+  }
+  let found_pair = find_chain_idx(m.chains, key)
+  let found = found_pair[0]
+  let idx = found_pair[1]
+  let entry = VersionEntry { tick: tick, present: true, val: val }
+  if !found {
+    let new_chain = KeyChain { key: key, versions: [entry] }
+    let next_chains = insert_chain_at(m.chains, idx, new_chain)
+    return Option::Some(TemporalMap {
+      current_tick: tick,
+      chains: next_chains,
+      compacted_before: m.compacted_before,
+    })
+  } else {
+    let ch = m.chains[idx]
+    let vn = ch.versions.len()
+    let next_versions = if vn > 0 && ch.versions[vn - 1].tick == tick {
+      list_set(ch.versions, vn - 1, entry)
+    } else {
+      list_push(ch.versions, entry)
+    }
+    let next_chain = KeyChain { key: key, versions: next_versions }
+    let next_chains = list_set(m.chains, idx, next_chain)
+    return Option::Some(TemporalMap {
+      current_tick: tick,
+      chains: next_chains,
+      compacted_before: m.compacted_before,
+    })
+  }
+}
+
+/// Tombstone-delete `key` at `tick`, preserving historical reads for `t < tick`.
+pub fn tmap_delete_at(m: TemporalMap, key: String, tick: Int) : Option<TemporalMap> {
+  if tick < m.current_tick || tick < m.compacted_before {
+    return Option::None
+  }
+  let found_pair = find_chain_idx(m.chains, key)
+  let found = found_pair[0]
+  let idx = found_pair[1]
+  if !found {
+    return Option::Some(TemporalMap {
+      current_tick: tick,
+      chains: m.chains,
+      compacted_before: m.compacted_before,
+    })
+  }
+  let ch = m.chains[idx]
+  let entry = VersionEntry { tick: tick, present: false, val: 0 }
+  let vn = ch.versions.len()
+  let next_versions = if vn > 0 && ch.versions[vn - 1].tick == tick {
+    list_set(ch.versions, vn - 1, entry)
+  } else {
+    list_push(ch.versions, entry)
+  }
+  let next_chain = KeyChain { key: key, versions: next_versions }
+  let next_chains = list_set(m.chains, idx, next_chain)
+  return Option::Some(TemporalMap {
+    current_tick: tick,
+    chains: next_chains,
+    compacted_before: m.compacted_before,
+  })
+}
+
+/// O(log K + log T) point-in-time lookup of `key` at `tick`.
+pub fn tmap_get_at(m: TemporalMap, key: String, tick: Int) : Option<Int> {
+  if tick < m.compacted_before {
+    return Option::None
+  }
+  let found_pair = find_chain_idx(m.chains, key)
+  if !found_pair[0] {
+    return Option::None
+  }
+  let ch = m.chains[found_pair[1]]
+  return match bsearch_version(ch.versions, tick) {
+    Option::Some(v) => if v.present { Option::Some(v.val) } else { Option::None },
+    Option::None => Option::None,
+  }
+}
+
+/// Ordered range scan returning all live `(key, val)` pairs with `lo <= key <= hi` at `tick`.
+pub fn tmap_range_scan_at(m: TemporalMap, lo: String, hi: String, tick: Int) : List<KvPair> {
+  let out : List<KvPair> = []
+  if tick < m.compacted_before || hi < lo {
+    return out
+  }
+  let n = m.chains.len()
+  for i in 0..n {
+    let ch = m.chains[i]
+    if ch.key >= lo && ch.key <= hi {
+      let maybe = bsearch_version(ch.versions, tick)
+      let pushed = match maybe {
+        Option::Some(v) => if v.present {
+          list_push(out, KvPair { key: ch.key, val: v.val })
+        } else {
+          out
+        },
+        Option::None => out,
+      }
+      let out = pushed
+    }
+  }
+  return out
+}
+
+/// Compute exact structural diff between `t_from` and `t_to` in sorted key order.
+pub fn tmap_diff_ticks(m: TemporalMap, t_from: Int, t_to: Int) : List<DiffEntry> {
+  let out : List<DiffEntry> = []
+  let n = m.chains.len()
+  for i in 0..n {
+    let ch = m.chains[i]
+    let v0 = bsearch_version(ch.versions, t_from)
+    let v1 = bsearch_version(ch.versions, t_to)
+    let o0 = match v0 {
+      Option::Some(v) => if v.present { Option::Some(v.val) } else { Option::None },
+      Option::None => Option::None,
+    }
+    let o1 = match v1 {
+      Option::Some(v) => if v.present { Option::Some(v.val) } else { Option::None },
+      Option::None => Option::None,
+    }
+    let next_out = match o0 {
+      Option::None => match o1 {
+        Option::None => out,
+        Option::Some(nv) => list_push(out, DiffEntry {
+          key: ch.key,
+          kind: DiffKind::Added,
+          old_val: Option::None,
+          new_val: Option::Some(nv),
+        }),
+      },
+      Option::Some(ov) => match o1 {
+        Option::None => list_push(out, DiffEntry {
+          key: ch.key,
+          kind: DiffKind::Removed,
+          old_val: Option::Some(ov),
+          new_val: Option::None,
+        }),
+        Option::Some(nv) => if ov != nv {
+          list_push(out, DiffEntry {
+            key: ch.key,
+            kind: DiffKind::Modified,
+            old_val: Option::Some(ov),
+            new_val: Option::Some(nv),
+          })
+        } else {
+          out
+        },
+      },
+    }
+    let out = next_out
+  }
+  return out
+}
+
+/// Materialize an immutable point-in-time `MapSnapshot` with a deterministic BLAKE3 root hash.
+pub fn tmap_snapshot_at(m: TemporalMap, tick: Int) : MapSnapshot {
+  let entries : List<KvPair> = []
+  let leaves : List<String> = []
+  let n = m.chains.len()
+  for i in 0..n {
+    let ch = m.chains[i]
+    let maybe = bsearch_version(ch.versions, tick)
+    let is_live = match maybe {
+      Option::Some(v) => v.present,
+      Option::None => false,
+    }
+    if is_live {
+      let val = match maybe {
+        Option::Some(v) => v.val,
+        Option::None => 0,
+      }
+      let entries = list_push(entries, KvPair { key: ch.key, val: val })
+      let leaves = list_push(leaves, hash_state(KvPair { key: ch.key, val: val }))
+    }
+  }
+  return MapSnapshot {
+    tick: tick,
+    entries: entries,
+    root_hash: merkle_root(leaves),
+  }
+}
+
+/// Compact all versions strictly older than `min_tick`, folding the latest state at `<= min_tick`
+/// into a single baseline version at `min_tick` and pruning dead tombstoned chains.
+pub fn tmap_compact_before(m: TemporalMap, min_tick: Int) : Option<TemporalMap> {
+  if min_tick < m.compacted_before || min_tick > m.current_tick {
+    return Option::None
+  }
+  let next_chains : List<KeyChain> = []
+  let n = m.chains.len()
+  for i in 0..n {
+    let ch = m.chains[i]
+    let kept : List<VersionEntry> = []
+    let base = bsearch_version(ch.versions, min_tick)
+    let kept = match base {
+      Option::Some(v) => if v.present {
+        list_push(kept, VersionEntry { tick: min_tick, present: true, val: v.val })
+      } else {
+        kept
+      },
+      Option::None => kept,
+    }
+    let vn = ch.versions.len()
+    for j in 0..vn {
+      if ch.versions[j].tick > min_tick {
+        let kept = list_push(kept, ch.versions[j])
+      }
+    }
+    if kept.len() > 0 {
+      let next_chains = list_push(next_chains, KeyChain { key: ch.key, versions: kept })
+    }
+  }
+  return Option::Some(TemporalMap {
+    current_tick: m.current_tick,
+    chains: next_chains,
+    compacted_before: min_tick,
+  })
+}
+
+/// Roll back all versions strictly after `target_tick`, restoring exact state at `target_tick`.
+pub fn tmap_rollback_to(m: TemporalMap, target_tick: Int) : Option<TemporalMap> {
+  if target_tick < m.compacted_before || target_tick > m.current_tick {
+    return Option::None
+  }
+  let next_chains : List<KeyChain> = []
+  let n = m.chains.len()
+  for i in 0..n {
+    let ch = m.chains[i]
+    let kept : List<VersionEntry> = []
+    let vn = ch.versions.len()
+    for j in 0..vn {
+      if ch.versions[j].tick <= target_tick {
+        let kept = list_push(kept, ch.versions[j])
+      }
+    }
+    if kept.len() > 0 {
+      let next_chains = list_push(next_chains, KeyChain { key: ch.key, versions: kept })
+    }
+  }
+  return Option::Some(TemporalMap {
+    current_tick: target_tick,
+    chains: next_chains,
+    compacted_before: m.compacted_before,
+  })
+}
+
+/// Count total stored version entries across all key chains.
+pub fn tmap_total_versions(m: TemporalMap) : Int {
+  let acc = 0
+  let n = m.chains.len()
+  for i in 0..n {
+    let acc = acc + m.chains[i].versions.len()
+  }
+  return acc
+}
+
+/// Verify structural invariant: chains are strictly sorted by key and versions per key are strictly increasing by tick.
+pub fn tmap_invariants_hold(m: TemporalMap) : Bool {
+  if m.current_tick < 0 || m.compacted_before < 0 || m.compacted_before > m.current_tick {
+    return false
+  }
+  let n = m.chains.len()
+  for i in 0..n {
+    if i > 0 {
+      if m.chains[i].key <= m.chains[i - 1].key {
+        return false
+      }
+    }
+    let vs = m.chains[i].versions
+    let vn = vs.len()
+    if vn == 0 {
+      return false
+    }
+    for j in 0..vn {
+      if vs[j].tick < m.compacted_before || vs[j].tick > m.current_tick {
+        return false
+      }
+      if j > 0 {
+        if vs[j].tick <= vs[j - 1].tick {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}

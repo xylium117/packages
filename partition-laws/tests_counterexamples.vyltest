@@ -1,0 +1,65 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/partition-laws`.
+
+use std::sync
+use std::graph
+use src::lib
+
+// Adversarial branch: two writable primaries must be PRUNED by NoSplitBrainWriters.
+branch adversarial_split_brain() {
+  commit ~> PrimaryWritable(t + 1) = 2
+  revert ~> PrimaryWritable(t + 1) = PrimaryWritable(t)
+}
+
+// Adversarial branch: minority write must be PRUNED by MinorityReadOnly.
+branch adversarial_minority_write() {
+  commit ~> MinorityWrites(t + 1) = 1
+  revert ~> MinorityWrites(t + 1) = MinorityWrites(t)
+}
+
+// Adversarial branch: stale fencing token must be PRUNED by FencingTokenMonotonic.
+branch adversarial_stale_fence() {
+  commit ~> ActiveFenceToken(t + 1) = StaleFenceToken(t)
+  revert ~> ActiveFenceToken(t + 1) = ActiveFenceToken(t)
+}
+
+// Adversarial branch: unhealed divergence must be PRUNED by QuorumHealConverged.
+branch adversarial_unhealed_divergence() {
+  commit ~> DivergentReplicasAfterHeal(t + 1) = 2
+  revert ~> DivergentReplicasAfterHeal(t + 1) = DivergentReplicasAfterHeal(t)
+}
+
+test pruned_adversarial_partition_branches {
+  adversarial_split_brain()
+  assert PrimaryWritable(1) == 1
+  adversarial_minority_write()
+  assert MinorityWrites(2) == 0
+  adversarial_stale_fence()
+  assert ActiveFenceToken(3) == 10
+  adversarial_unhealed_divergence()
+  assert DivergentReplicasAfterHeal(4) == 0
+}
+
+test counterexamples_asymmetric_and_minority_writes {
+  let bad_min = PartitionGroup {
+    name: "rogue-minority",
+    nodes: ["n4", "n5"],
+    total_cluster: 5,
+    has_quorum: false,
+    write_enabled: true,
+    fence_token: 5,
+  }
+  assert !minority_degradation_valid(bad_min)
+
+  // Asymmetric one-way link n1 -> n2, n2 cannot reach n1
+  let asym = graph_add_edge(graph_new(), "n1", "n2")
+  assert is_asymmetric_partition(asym, "n1", "n2")
+  assert !cluster_is_fully_connected(asym, ["n1", "n2"])
+
+  // Overlapping leases violate exclusivity
+  let l1 = lease_new("n1", 0, 10)
+  let l2 = lease_new("n2", 5, 10)
+  assert !lease_exclusivity_holds(l1, l2, 7)
+
+  // Unhealed hashes
+  assert !heal_converged([100, 100, 101])
+}

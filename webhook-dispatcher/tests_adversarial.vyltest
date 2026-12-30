@@ -1,0 +1,40 @@
+/// Adversarial & Edge-Case Verification Suite for `@veyll/webhook-dispatcher`.
+
+use src::lib
+
+fn test_rejects_oversized_and_unknown_endpoint() : Bool {
+  let disp = dispatcher_new()
+  let cfg = EndpointConfig {
+    endpoint_id: "ep-tiny",
+    url: "https://example.com",
+    secret: "s",
+    failure_threshold: 2,
+    cooldown_ticks: 5,
+    max_attempts: 2,
+    base_backoff_ticks: 1,
+    max_payload_bytes: 5,
+  }
+  let disp = register_endpoint(disp, cfg)
+
+  let eq1 = enqueue_event(disp, "missing", "ev", "hi", 1)
+  let bad_ep = eq1[1]
+  let eq2 = enqueue_event(disp, "ep-tiny", "ev", "toolongpayload", 1)
+  let too_big = eq2[1]
+  let eq3 = enqueue_event(disp, "ep-tiny", "", "hi", 1)
+  let empty_ev = eq3[1]
+  return bad_ep.is_none() && too_big.is_none() && empty_ev.is_none()
+}
+
+fn test_rejects_forged_signature() : Bool {
+  let sig = sign_webhook_payload("real-secret", 100, "{\"amount\":99}")
+  let ok = verify_webhook_signature("real-secret", 100, "{\"amount\":99}", sig)
+  let wrong_secret = verify_webhook_signature("wrong-secret", 100, "{\"amount\":99}", sig)
+  let wrong_tick = verify_webhook_signature("real-secret", 101, "{\"amount\":99}", sig)
+  let empty_secret = verify_webhook_signature("", 100, "{\"amount\":99}", sig)
+  return ok && !wrong_secret && !wrong_tick && !empty_secret
+}
+
+test adversarial_payload_and_signature_guards {
+  assert test_rejects_oversized_and_unknown_endpoint()
+  assert test_rejects_forged_signature()
+}

@@ -1,0 +1,55 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@veyll/phi-accrual`.
+
+use src::lib
+
+fn feed_regular_heartbeats(det: PhiDetector, count: Int, period_ms: Int) : PhiDetector {
+  let cur = det
+  for i in 0..count {
+    let ts = i * period_ms
+    let cur = match phi_heartbeat(cur, ts) {
+      Option::Some(next) => next,
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_phi_monotonic_during_outage_and_replay {
+  let det0 = phi_new(16, 10.0, 6.0)
+  let det = feed_regular_heartbeats(det0, 10, 100)
+  assert phi_invariants_hold(det)
+  assert det.intervals.len() == 9
+
+  // Immediately after last heartbeat (900ms), phi is low and healthy
+  let eval_ok = phi_compute(det, 950)
+  assert !eval_ok.is_suspect
+  assert eval_ok.phi < 1.0
+
+  // During prolonged outage, phi grows monotonically and triggers suspicion
+  let eval_late1 = phi_compute(det, 1020)
+  let eval_late2 = phi_compute(det, 1150)
+  assert eval_late2.phi > eval_late1.phi
+  assert eval_late2.is_suspect
+
+  // Replay trace matches direct evaluation
+  let trace = phi_replay_trace(det0, [0, 100, 200, 300, 400], [450, 700])
+  assert trace.len() == 2
+  assert trace[1].phi > trace[0].phi
+}
+
+test property_adaptive_threshold_tuning {
+  let det = phi_new(8, 10.0, 6.0)
+  let det_up = phi_tune_adaptive(det, 7.2, true)
+  assert det_up.threshold >= 8.2
+  assert det_up.false_positive_count == 1
+  assert phi_invariants_hold(det_up)
+}
+
+test witness_reversible_strand_branches {
+  record_heartbeat(5)
+  tune_threshold(950)
+  set_suspect(1)
+  assert SampleCount(1) == 5
+  assert PhiThresholdScaled(2) == 950
+  assert SuspectState(3) == 1
+}

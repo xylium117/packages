@@ -1,0 +1,95 @@
+/// Adversarial tests for `@veyll/multisig-policy`.
+
+use src::lib
+
+fn adv_engine() : MultisigEngine {
+  let tiers = [
+    SpendingTier { name: "ops", max_amount: 1000, required_m: 2, timelock_ticks: 30 },
+  ]
+  return ms_new(["alice", "bob", "carol"], tiers)
+}
+
+test timelock_quorum_and_duplicate_delegation_blocked {
+  let e0 = adv_engine()
+  let e1 = match ms_delegate(e0, "alice", "proxy-a", 500) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e0,
+  }
+  let e2 = match ms_submit_proposal(e1, "p-1", 500, 100, 200) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e1,
+  }
+  let e3 = match ms_approve(e2, "p-1", "alice", 101) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e2,
+  }
+
+  // proxy-a resolves to alice, so duplicate effective signer must fail.
+  let dup = match ms_approve(e3, "p-1", "proxy-a", 102) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::DuplicateApproval => true,
+      _ => false,
+    },
+  }
+  assert dup
+
+  // Quorum not reached with only 1 approval.
+  let no_quorum = match ms_execute(e3, "p-1", 150) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::QuorumNotReached => true,
+      _ => false,
+    },
+  }
+  assert no_quorum
+
+  // Add second approval, but try executing before timelock (100 + 30 = 130).
+  let e4 = match ms_approve(e3, "p-1", "bob", 105) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e3,
+  }
+  let early = match ms_execute(e4, "p-1", 120) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::TimelockActive => true,
+      _ => false,
+    },
+  }
+  assert early
+
+  // Expired proposal cannot execute.
+  let late = match ms_execute(e4, "p-1", 350) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::ProposalExpired => true,
+      _ => false,
+    },
+  }
+  assert late
+}
+
+test excessive_amount_and_unauthorized_signer_rejected {
+  let e0 = adv_engine()
+  let over = match ms_submit_proposal(e0, "p-big", 999999, 10, 100) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::AmountExceedsAllTiers => true,
+      _ => false,
+    },
+  }
+  assert over
+
+  let e1 = match ms_submit_proposal(e0, "p-ok", 100, 10, 100) {
+    Result::Ok(e) => e,
+    Result::Err(_) => e0,
+  }
+  let unauth = match ms_approve(e1, "p-ok", "mallory", 12) {
+    Result::Ok(_) => false,
+    Result::Err(err) => match err {
+      MultisigError::UnauthorizedSigner => true,
+      _ => false,
+    },
+  }
+  assert unauth
+}

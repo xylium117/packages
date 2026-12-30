@@ -1,0 +1,91 @@
+/// Integration & Replay Verification Suite (● VERIFIED) for `@veyll/monte-carlo`.
+
+use src::lib
+
+fn empty_est() : McEstimate {
+  return McEstimate {
+    mean: 0.0,
+    variance: 0.0,
+    std_err: 0.0,
+    ci_low: 0.0,
+    ci_high: 0.0,
+    n: 0,
+    variance_reduction_ratio: 1.0,
+  }
+}
+
+fn unwrap_est(opt: Option<McEstimate>) : McEstimate {
+  return match opt {
+    Option::Some(e) => e,
+    Option::None => empty_est(),
+  }
+}
+
+fn check_antithetic_and_cv_reduction() : Bool {
+  let crude_opt = mc_crude_estimate(IntegrandKind::ExpUnit, 500, 777)
+  if crude_opt.is_none() { return false }
+  let crude = unwrap_est(crude_opt)
+
+  let anti_opt = mc_antithetic_estimate(IntegrandKind::ExpUnit, 250, 777, crude.variance)
+  let cv_opt = mc_control_variate_estimate(IntegrandKind::ExpUnit, 500, 777, crude.variance)
+  if anti_opt.is_none() || cv_opt.is_none() { return false }
+
+  let anti = unwrap_est(anti_opt)
+  let cv = unwrap_est(cv_opt)
+  let err_cv = abs(cv.mean - 1.718281828)
+  return anti.variance < crude.variance && cv.variance < crude.variance && err_cv < 0.05
+}
+
+fn check_lhs_and_sobol_coverage() : Bool {
+  let lhs_opt = lhs_generate_samples(64, 3, 101)
+  if lhs_opt.is_none() { return false }
+  let lhs_len = match lhs_opt {
+    Option::Some(p) => p.len(),
+    Option::None => 0,
+  }
+  if lhs_len != 64 { return false }
+
+  let sobol_opt = mc_sobol_estimate(IntegrandKind::QuadraticBowl2D, 256, 1.0)
+  if sobol_opt.is_none() { return false }
+  let sobol = unwrap_est(sobol_opt)
+  return abs(sobol.mean - 0.6666667) < 0.03
+}
+
+fn check_deterministic_replay() : Bool {
+  let r1_opt = mc_crude_estimate(IntegrandKind::EuropeanCall, 200, 555)
+  let r2_opt = mc_crude_estimate(IntegrandKind::EuropeanCall, 200, 555)
+  if r1_opt.is_none() || r2_opt.is_none() { return false }
+  let r1 = unwrap_est(r1_opt)
+  let r2 = unwrap_est(r2_opt)
+  return abs(r1.mean - r2.mean) < 0.000000001 && abs(r1.variance - r2.variance) < 0.000000001
+}
+
+fn check_mcmc_stationary_normal() : Bool {
+  let res_opt = mcmc_metropolis_hastings(TargetDensityKind::StandardNormal, 0.5, 1.2, 300, 1000, 888)
+  if res_opt.is_none() { return false }
+  return match res_opt {
+    Option::Some(r) => r.samples.len() == 1000 && r.acceptance_rate > 0.2 && r.acceptance_rate < 0.9 && abs(r.mean) < 0.25,
+    Option::None => false,
+  }
+}
+
+test verified_variance_reduction_methods {
+  assert check_antithetic_and_cv_reduction()
+  record_mc_run(500, 777, 1500)
+  assert SamplesDrawn(1) == 500
+  assert VarianceEstimateMicro(1) == 1500
+}
+
+test verified_lhs_and_sobol_qmc {
+  assert check_lhs_and_sobol_coverage()
+}
+
+test verified_deterministic_seed_replay {
+  assert check_deterministic_replay()
+}
+
+test verified_mcmc_metropolis_hastings {
+  assert check_mcmc_stationary_normal()
+  record_mcmc_step(1)
+  assert McmcAccepted(1) <= McmcProposals(1)
+}

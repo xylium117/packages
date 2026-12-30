@@ -1,0 +1,31 @@
+use src::lib
+
+test pruned_negative_filter_step {
+  record_filter_step(-1, 0, 1)
+  assert FilterSteps(1) == 0
+}
+
+test adversarial_psd_enforcement_repairs_negative_eigenvalues {
+  let bad = [
+    -0.5, 0.2,
+    0.2, -0.1,
+  ]
+  let fixed = enforce_psd(bad, 2, 0.0001)
+  assert fixed[0] > 0.0
+  assert fixed[3] > 0.0
+  assert abs(fixed[1] - fixed[2]) < 0.000000000001
+  assert fixed[0] * fixed[3] - fixed[1] * fixed[2] > 0.0
+}
+
+test adversarial_scalar_1d_and_ekf_zero_innovation {
+  let est = KalmanEstimate { x: [0.0], cov: [1.0], dim: 1 }
+  let pred = kf_predict(est, [1.0], [], [], [0.0])
+  let upd = kf_update(pred, [2.0], [1.0], [1.0])
+  assert abs(upd.est.x[0] - 1.0) < 0.0000000001
+  assert abs(upd.est.cov[0] - 0.5) < 0.0000000001
+
+  let pred2 = KalmanEstimate { x: [3.0, -2.0], cov: [0.5, 0.0, 0.0, 0.5], dim: 2 }
+  let upd2 = ekf_update(pred2, [3.0], [3.0], [1.0, 0.0], [0.1])
+  assert abs(upd2.nis) < 0.000000000001
+  assert abs(upd2.est.x[0] - 3.0) < 0.000000000001
+}

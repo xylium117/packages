@@ -1,0 +1,86 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/robotics-bounds`.
+
+use std::linalg
+use std::physics
+use src::lib
+
+branch adversarial_estop_with_nonzero_torque() {
+  commit ~> EStopEngaged(t + 1) = 1
+  commit ~> JointTorqueMnm(t + 1) = 10000
+  revert ~> EStopEngaged(t + 1) = EStopEngaged(t)
+  revert ~> JointTorqueMnm(t + 1) = JointTorqueMnm(t)
+}
+
+branch adversarial_collision_breach() {
+  commit ~> ObstacleClearanceMm(t + 1) = 10
+  revert ~> ObstacleClearanceMm(t + 1) = ObstacleClearanceMm(t)
+}
+
+branch adversarial_singularity_entry() {
+  commit ~> ManipulabilityDetScaled(t + 1) = 10
+  revert ~> ManipulabilityDetScaled(t + 1) = ManipulabilityDetScaled(t)
+}
+
+test pruned_robotics_safety_violations {
+  adversarial_estop_with_nonzero_torque()
+  assert EStopEngaged(1) == 0
+  adversarial_collision_breach()
+  assert ObstacleClearanceMm(2) == 250
+  adversarial_singularity_entry()
+  assert ManipulabilityDetScaled(3) == 500
+}
+
+test counterexamples_joint_and_power_limits {
+  let lim = JointLimits {
+    pos_min_rad: -3.14,
+    pos_max_rad: 3.14,
+    vel_max_rad_s: 2.0,
+    accel_max_rad_s2: 5.0,
+    jerk_max_rad_s3: 20.0,
+    torque_max_nm: 50.0,
+    power_max_w: 60.0,
+  }
+  // Torque 45 * Vel 1.8 = 81 W > 60 W power_max_w
+  let overpower = JointCommand {
+    pos_rad: 0.5,
+    vel_rad_s: 1.8,
+    accel_rad_s2: 1.0,
+    jerk_rad_s3: 1.0,
+    torque_nm: 45.0,
+    e_stop_active: false,
+  }
+  assert !joint_command_valid(overpower, lim)
+
+  let over_pos = JointCommand {
+    pos_rad: 3.5,
+    vel_rad_s: 0.5,
+    accel_rad_s2: 1.0,
+    jerk_rad_s3: 1.0,
+    torque_nm: 10.0,
+    e_stop_active: false,
+  }
+  assert !joint_command_valid(over_pos, lim)
+
+  let bad_estop = JointCommand {
+    pos_rad: 0.5,
+    vel_rad_s: 0.1,
+    accel_rad_s2: 0.0,
+    jerk_rad_s3: 0.0,
+    torque_nm: 0.0,
+    e_stop_active: true,
+  }
+  assert !joint_command_valid(bad_estop, lim)
+}
+
+test counterexamples_collision_singularity_and_braking {
+  let obs = [ObstacleSphere { center: vec3(0.3, 0.0, 0.0), radius_m: 0.25 }]
+  assert !workspace_clearance_safe(vec3(0.0, 0.0, 0.0), 0.05, 0.05, obs)
+
+  let singular_j2 = mat2(1.0, 2.0, 2.0, 4.0)
+  assert !jacobian_2x2_nonsingular(singular_j2, 0.05)
+
+  let singular_j3 = mat3(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+  assert !jacobian_3x3_nonsingular(singular_j3, 0.01)
+
+  assert !stopping_distance_safe(2.0, 2.0, 0.5)
+}

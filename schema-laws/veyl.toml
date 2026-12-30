@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/schema-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Forward/backward/full schema-evolution compatibility, required-field preservation, type-widening legality, enum monotonicity, and strict JSON contract rules."
+license = "MIT OR Apache-2.0"
+keywords = ["schema", "evolution", "compatibility", "json", "contract", "backward", "forward"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+BackwardCompatibilityPreserved = "forall t: BackwardBreaks(t) == 0"
+ForwardCompatibilityPreserved = "forall t: ForwardBreaks(t) == 0"
+RequiredFieldsPreserved = "forall t: DroppedRequiredFields(t) == 0"
+TypeWideningOnly = "forall t: IllegalTypeNarrowing(t) == 0"
+EnumMonotonicity = "forall t: RemovedEnumVariants(t) == 0"
+StrictJsonContractValid = "forall t: ContractViolations(t) == 0"

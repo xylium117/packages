@@ -1,0 +1,21 @@
+use src::lib
+
+fn main() {
+  let ccp = ccp_new("LCH-SIM", 50000, 1000)
+  let ccp = ccp_register_member(ccp, "BANK_A", 500000, 100, 20000, 30000)
+  let ccp = ccp_register_member(ccp, "BANK_B", 500000, 100, 20000, 30000)
+  let ccp = ccp_register_member(ccp, "BANK_C", 500000, 100, 20000, 30000)
+
+  let t1 = BilateralTrade { trade_id: "T1", buyer_id: "BANK_A", seller_id: "BANK_B", asset: "UST10Y", qty: 10, notional_cents: 100000, novated: false }
+  let t2 = BilateralTrade { trade_id: "T2", buyer_id: "BANK_B", seller_id: "BANK_C", asset: "UST10Y", qty: 10, notional_cents: 100000, novated: false }
+  let t3 = BilateralTrade { trade_id: "T3", buyer_id: "BANK_C", seller_id: "BANK_A", asset: "UST10Y", qty: 5, notional_cents: 50000, novated: false }
+
+  let ccp = ccp_novate_trade(ccp, t1)
+  let ccp = ccp_novate_trade(ccp, t2)
+  let ccp = ccp_novate_trade(ccp, t3)
+
+  let _nets = ccp_compute_multilateral_net(ccp)
+  let dvp = DvpInstruction { instr_id: "DVP-1", payer_id: "BANK_A", receiver_id: "BANK_C", cash_cents: 50000, sec_qty: 5, settled: false }
+  let ccp = ccp_execute_atomic_dvp(ccp, dvp)
+  let _wf = ccp_run_default_waterfall(ccp, "BANK_B", 110000)
+}

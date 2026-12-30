@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/auction-engine"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "English, Dutch, Vickrey, sealed-bid, and combinatorial auctions with anti-sniping, reserve prices, and collusion checks."
+license = "MIT OR Apache-2.0"
+keywords = ["auction", "vickrey", "dutch", "combinatorial", "anti-sniping", "collusion"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/uniqueness" = { version = "1.0.0", path = "../uniqueness" }
+"@veyll/deadline-rules" = { version = "1.0.0", path = "../deadline-rules" }
+"@core/priority-timeline" = { version = "1.0.0", path = "../priority-timeline" }
+
+[constraints]
+ClearingExceedsReserve = "forall t: ClearingPrice(t) == 0 || ClearingPrice(t) >= ReservePrice(t)"
+AntiSnipingExtensionBounded = "forall t: ExtendedDeadlineMs(t) >= BaseDeadlineMs(t)"
+VickreySecondPrice = "forall t: SecondPricePaid(t) <= WinningBid(t)"
+UniqueWinnerAssigned = "forall t: WinnerCount(t) <= 1"
+NoCollusionCleared = "forall t: CollusionFlagged(t) == 0 || AuctionCleared(t) == 0"

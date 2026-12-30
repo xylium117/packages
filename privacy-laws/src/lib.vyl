@@ -1,0 +1,163 @@
+/// `@veyll/privacy-laws` — Formal GDPR, CCPA & DPDP Privacy Law Pack.
+///
+/// Pure constraint and invariant specification (knot) built on `std::collections` and `std::time`.
+/// Covers:
+/// - Data minimization (`collected_fields ⊆ purpose_required_fields`)
+/// - Purpose limitation (`purpose ∈ consented_purposes`)
+/// - Consent-before-process temporal ordering & withdrawal checks
+/// - Retention window bounds
+/// - Cross-border data residency & adequacy/SCC transfer bounds
+/// - Verifiable right-to-erasure SLA & zero-residual-copy proofs
+
+use std::collections
+use std::time
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum PrivacyRegime {
+  GDPR,
+  CCPA,
+  DPDP,
+}
+
+pub struct ConsentRecord {
+  subject_id: String,
+  regime: PrivacyRegime,
+  granted: Bool,
+  withdrawn: Bool,
+  consented_at: Int,
+  withdrawn_at: Int,
+  retention_until: Int,
+  consented_purposes: StringSet,
+}
+
+pub struct TransferRequest {
+  subject_jurisdiction: String,
+  target_region: String,
+  has_adequacy_or_scc: Bool,
+  is_strictly_necessary: Bool,
+}
+
+pub struct ErasureProof {
+  subject_id: String,
+  requested_at: Int,
+  erased_at: Int,
+  residual_copies: Int,
+  backup_tombstoned: Bool,
+}
+
+// ── Read-Only Temporal Signals for Exported Constraints ───────────────────
+
+state ExcessiveFieldsCount(t) : Int = 0
+state UnconsentedPurposeCount(t) : Int = 0
+state ProcessingWithoutConsent(t) : Int = 0
+state ExpiredRetentionCount(t) : Int = 0
+state IllegalTransferCount(t) : Int = 0
+state ResidualErasedCopies(t) : Int = 0
+
+// ── Exported Formal Temporal Constraints ───────────────────────────────────
+
+/// Collected personal data fields must be a subset of fields strictly required for the purpose.
+constraint DataMinimizationEnforced {
+  forall t: ExcessiveFieldsCount(t) == 0
+}
+
+/// Processing is permitted only for explicitly consented purposes.
+constraint PurposeLimitationEnforced {
+  forall t: UnconsentedPurposeCount(t) == 0
+}
+
+/// Processing cannot occur before valid consent is granted or after withdrawal.
+constraint ConsentBeforeProcess {
+  forall t: ProcessingWithoutConsent(t) == 0
+}
+
+/// Personal data must not be processed or retained past its retention expiry.
+constraint RetentionBoundRespected {
+  forall t: ExpiredRetentionCount(t) == 0
+}
+
+/// Cross-border transfers must stay within approved residency regions or adequacy bounds.
+constraint CrossBorderResidencyValid {
+  forall t: IllegalTransferCount(t) == 0
+}
+
+/// Right-to-erasure must leave zero residual un-tombstoned copies.
+constraint RightToErasureVerified {
+  forall t: ResidualErasedCopies(t) == 0
+}
+
+// ── Pure Privacy Evaluators ───────────────────────────────────────────────
+
+/// Data minimization: `collected_fields` must be a subset of `required_fields`.
+pub fn check_data_minimization(collected_fields: StringSet, required_fields: StringSet) : Bool {
+  return strset_is_subset(collected_fields, required_fields)
+}
+
+/// Return excessive fields collected beyond `required_fields`.
+pub fn excessive_fields(collected_fields: StringSet, required_fields: StringSet) : StringSet {
+  return strset_diff(collected_fields, required_fields)
+}
+
+/// Purpose limitation: `purpose` must be non-empty and in `consented_purposes`.
+pub fn check_purpose_limitation(purpose: String, consented_purposes: StringSet) : Bool {
+  if purpose == "" {
+    return false
+  }
+  return strset_contains(consented_purposes, purpose)
+}
+
+/// Verify consent is active, precedes `process_tick`, is not withdrawn, and within retention.
+pub fn check_consent_before_process(rec: ConsentRecord, process_tick: Int) : Bool {
+  if !rec.granted {
+    return false
+  }
+  if rec.withdrawn && process_tick >= rec.withdrawn_at {
+    return false
+  }
+  if rec.retention_until <= rec.consented_at {
+    return false
+  }
+  let valid_window = time_range_new(rec.consented_at, rec.retention_until)
+  return time_range_contains(valid_window, process_tick)
+}
+
+/// Verify retention bound `[collected_at, collected_at + max_retention_ticks)`.
+pub fn check_retention_bound(collected_at: Int, max_retention_ticks: Int, now: Int) : Bool {
+  if max_retention_ticks <= 0 {
+    return false
+  }
+  let win = time_range_new(collected_at, collected_at + max_retention_ticks)
+  return time_range_contains(win, now)
+}
+
+/// Cross-border residency check: either `target_region` is in `allowed_regions` or adequacy/SCC holds.
+pub fn check_cross_border_residency(
+req: TransferRequest,
+allowed_regions: StringSet
+) : Bool {
+  if req.target_region == "" {
+    return false
+  }
+  if strset_contains(allowed_regions, req.target_region) {
+    return true
+  }
+  return req.has_adequacy_or_scc && req.is_strictly_necessary
+}
+
+/// Verify right-to-erasure proof: completed within SLA, zero residual copies, backups tombstoned.
+pub fn verify_erasure_proof(proof: ErasureProof, max_sla_ticks: Int) : Bool {
+  if max_sla_ticks <= 0 {
+    return false
+  }
+  if proof.erased_at < proof.requested_at {
+    return false
+  }
+  if (proof.erased_at - proof.requested_at) > max_sla_ticks {
+    return false
+  }
+  if proof.residual_copies != 0 {
+    return false
+  }
+  return proof.backup_tombstoned
+}

@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/canary-controller"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Automated SLO-gated progressive delivery controller (blue/green, canary, shadow) with statistical rollback triggers."
+license = "MIT OR Apache-2.0"
+keywords = ["canary", "blue-green", "shadow", "slo", "progressive-delivery", "rollback"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/sla-bounds" = { version = "1.0.0", path = "../sla-bounds" }
+"@veyll/ab-experiment" = { version = "1.0.0", path = "../ab-experiment" }
+
+[constraints]
+ValidCanaryTraffic = "forall t: CanaryTrafficPct(t) >= 0 && CanaryTrafficPct(t) <= 100"
+ValidRolloutPhase = "forall t: RolloutPhaseCode(t) >= 0 && RolloutPhaseCode(t) <= 3"
+NonNegativeSloBreaches = "forall t: SloBreachCount(t) >= 0"
+NonNegativeRollbacks = "forall t: RollbackCount(t) >= 0"

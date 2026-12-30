@@ -1,0 +1,83 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/patricia-trie`.
+
+use std::hash
+use src::lib
+
+test property_trie_insert_lookup_delete_and_compression {
+  let t0 = trie_new()
+  assert trie_invariants_hold(t0)
+  assert t0.key_count == 0
+
+  let t1 = trie_put(t0, "alpha", 10)
+  let t2 = trie_put(t1, "beta", 20)
+  let t3 = trie_put(t2, "gamma", 30)
+  let t4 = trie_put(t3, "beta", 25)
+
+  assert trie_invariants_hold(t4)
+  assert t4.key_count == 3
+  assert match trie_get(t4, "alpha") { Option::Some(v) => v == 10, Option::None => false }
+  assert match trie_get(t4, "beta") { Option::Some(v) => v == 25, Option::None => false }
+  assert match trie_get(t4, "gamma") { Option::Some(v) => v == 30, Option::None => false }
+  assert trie_get(t4, "delta").is_none()
+
+  // Delete beta and verify canonical root matches fresh {alpha, gamma}
+  let t5 = trie_delete(t4, "beta")
+  let t_fresh = trie_put(trie_put(trie_new(), "alpha", 10), "gamma", 30)
+  assert t5.root_hash == t_fresh.root_hash
+  assert trie_get(t5, "beta").is_none()
+}
+
+test property_trie_prefix_proofs_diffs_and_pruning {
+  let a = trie_put(trie_put(trie_new(), "k1", 1), "k2", 2)
+  let b = trie_put(trie_put(a, "k2", 200), "k3", 3)
+
+  let p_inc = trie_prove_prefix(b, "k2")
+  assert p_inc.included && p_inc.val == 200
+  assert trie_verify_prefix_proof(p_inc, b.root_hash)
+
+  let p_non = trie_prove_prefix(b, "absent")
+  assert !p_non.included
+  assert trie_verify_prefix_proof(p_non, b.root_hash)
+
+  let diffs = trie_diff(a, b)
+  assert diffs.len() == 2
+  assert diffs[0].key == "k2"
+  assert diffs[1].key == "k3"
+
+  // Prune unreachable nodes while preserving root_hash and snapshot digest
+  let snap_before = trie_snapshot(b)
+  let pruned = trie_prune(b)
+  let snap_after = trie_snapshot(pruned)
+  assert pruned.root_hash == b.root_hash
+  assert pruned.nodes.len() <= b.nodes.len()
+  assert snap_before.digest == snap_after.digest
+}
+
+fn build_seeded_trie(seed: Int, count: Int) : PatriciaTrie {
+  let rng = rng_from_seed(seed)
+  let t = trie_new()
+  for i in 0..count {
+    let ks = rng_next_range(rng, 1, 20)
+    let rng = ks[0]
+    let vs = rng_next_range(rng, 1, 500)
+    let rng = vs[0]
+    let t = trie_put(t, "k_" + hash_state(ks[1]), vs[1])
+  }
+  return t
+}
+
+test property_trie_seeded_replay_determinism {
+  let ta = build_seeded_trie(9001, 10)
+  let tb = build_seeded_trie(9001, 10)
+  assert ta.root_hash == tb.root_hash
+  assert trie_snapshot(ta).digest == trie_snapshot(tb).digest
+  assert trie_invariants_hold(ta)
+}
+
+test witness_reversible_trie_branches {
+  trie_commit_insert(2, 3)
+  trie_commit_prune(1)
+  assert TrieTick(2) == 2
+  assert TrieKeyCount(2) == 2
+  assert TrieNodeCount(2) == 2
+}

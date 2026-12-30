@@ -1,0 +1,26 @@
+/// End-to-end demonstration of `@veyll/change-approval`.
+
+use src::lib
+
+fn unwrap_ce(opt: Option<ChangeEngine>, fb: ChangeEngine) : ChangeEngine {
+  return match opt {
+    Option::Some(e) => e,
+    Option::None => fb,
+  }
+}
+
+fn run_change_approval_demo() : Bool {
+  let fw = FreezeWindow { window_id: "bf-2026", start_ms: 5000, end_ms: 6000, reason: "Peak Traffic" }
+  let e0 = change_engine_new(2, ["alice", "bob", "carol"], ["oncall-lead"], [fw])
+  let e1 = unwrap_ce(submit_change(e0, "CHG-101", "payments-api", "sha256:v2", "sha256:v1", "dev1", 1000), e0)
+  let e2 = unwrap_ce(approve_change(e1, "CHG-101", "alice", 1100), e1)
+  let e3 = unwrap_ce(approve_change(e2, "CHG-101", "bob", 1200), e2)
+  let e4 = unwrap_ce(execute_deploy(e3, "CHG-101", "ci-bot", 1300), e3)
+  let e5 = unwrap_ce(rollback_change(e4, "CHG-101", "sre-1", 1500), e4)
+
+  return verify_change_audit(e5) && len(e5.rollbacks) == 1 && e5.rollbacks[0].restored_digest == "sha256:v1"
+}
+
+test demo_change_approval_workflow {
+  assert run_change_approval_demo()
+}

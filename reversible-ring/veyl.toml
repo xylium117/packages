@@ -1,0 +1,18 @@
+[package]
+name = "@core/reversible-ring"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Zero-alloc invertible ring buffer with watermark checkpoints, exact backward stepping, chunked telemetry spill, and sliding statistical summaries."
+license = "MIT OR Apache-2.0"
+keywords = ["ring-buffer", "reversible", "watermark", "telemetry", "spill", "statistics"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeSeq = "forall t: RingSeq(t) >= 0"
+NonNegativeBuffered = "forall t: BufferedCount(t) >= 0"
+NonNegativeSpilled = "forall t: SpilledChunks(t) >= 0"
+NonNegativeCheckpoints = "forall t: CheckpointCount(t) >= 0"
+NonNegativeUndoDepth = "forall t: UndoDepth(t) >= 0"

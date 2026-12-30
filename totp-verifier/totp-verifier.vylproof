@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0xfd9bbcbcdba5dd4221c92df7daaef71e2912ad87fc35e6de3168168b58886cdd",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "FailedAttempts",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0x028c206daab9e086eb83fc8c1b5e3da9caa2c18842a47b1d3b1530604483a329",
+  "proof": {
+    "key": "FailedAttempts",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          62,
+          229,
+          52,
+          159,
+          94,
+          121,
+          81,
+          210,
+          171,
+          127,
+          177,
+          115,
+          109,
+          85,
+          30,
+          58,
+          82,
+          11,
+          167,
+          152,
+          82,
+          26,
+          64,
+          53,
+          51,
+          46,
+          131,
+          94,
+          119,
+          98,
+          40,
+          63
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xb407448a675863931914227e7f1a3a63e27433186ac411cc109fff7da20e999f"
+}

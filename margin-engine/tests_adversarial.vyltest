@@ -1,0 +1,29 @@
+use src::lib
+
+test adversarial_healthy_account_cannot_be_liquidated {
+  let eng = margin_engine_new(50000, 100)
+  let safe = MarginAccount {
+    account_id: "SAFE",
+    collaterals: [CollateralAsset { asset: "USD", amount_cents: 100000, haircut_bps: 0 }],
+    positions: [DerivativePos { symbol: "BTC", qty: 1, entry_px: 50000, mark_px: 50000, im_bps: 1000, mm_bps: 500, vega_bps: 0 }],
+    realized_pnl_cents: 0,
+  }
+  let eng = margin_upsert_account(eng, safe)
+  let eng = margin_execute_liquidation(eng, "SAFE")
+  assert eng.liq_count == 0
+  assert eng.accounts[0].positions.len() == 1
+}
+
+test adversarial_insurance_exhaustion_triggers_adl_counter {
+  let eng = margin_engine_new(1000, 100)
+  let deep_bankrupt = MarginAccount {
+    account_id: "WHALE_REKT",
+    collaterals: [CollateralAsset { asset: "USD", amount_cents: 1000, haircut_bps: 0 }],
+    positions: [DerivativePos { symbol: "BTC", qty: 10, entry_px: 5000, mark_px: 4000, im_bps: 1000, mm_bps: 500, vega_bps: 0 }],
+    realized_pnl_cents: 0,
+  }
+  let eng = margin_upsert_account(eng, deep_bankrupt)
+  let eng = margin_execute_liquidation(eng, "WHALE_REKT")
+  assert eng.insurance_fund_cents == 0
+  assert eng.adl_count == 1
+}

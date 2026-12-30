@@ -1,0 +1,52 @@
+/// End-to-end demonstration of `@veyll/merkle-log`.
+
+use src::lib
+
+fn run_merkle_log_demo() : Bool {
+  let log0 = tlog_new("example.com/tlog")
+  let l1_opt = tlog_append(log0, "cert-001", 1000, "log-signer", "k-secret")
+  if l1_opt.is_none() { return false }
+  let log1 = match l1_opt { Option::Some(l) => l, Option::None => log0 }
+
+  let l2_opt = tlog_append(log1, "cert-002", 2000, "log-signer", "k-secret")
+  if l2_opt.is_none() { return false }
+  let log2 = match l2_opt { Option::Some(l) => l, Option::None => log1 }
+
+  let l3_opt = tlog_append(log2, "cert-003", 3000, "log-signer", "k-secret")
+  if l3_opt.is_none() { return false }
+  let log3 = match l3_opt { Option::Some(l) => l, Option::None => log2 }
+
+  let sth2 = log2.sth_history[1]
+  let sth3 = log3.sth_history[2]
+
+  let inc_opt = tlog_prove_inclusion(log3, 1)
+  if inc_opt.is_none() { return false }
+  let inc_ok = match inc_opt {
+    Option::Some(p) => tlog_verify_inclusion(sth3.head.root_hash, "cert-002", p),
+    Option::None => false,
+  }
+
+  let cons_opt = tlog_prove_consistency(log3, 2, 3)
+  if cons_opt.is_none() { return false }
+  let cons_ok = match cons_opt {
+    Option::Some(p) => tlog_verify_consistency(sth2.head.root_hash, sth3.head.root_hash, p),
+    Option::None => false,
+  }
+
+  let w1 = witness_cosign(sth3.head, "w-alpha", "wk-1", 3010)
+  let w2 = witness_cosign(sth3.head, "w-beta", "wk-2", 3020)
+  let wks = map_insert(map_insert(map_empty(), "w-alpha", "wk-1"), "w-beta", "wk-2")
+  let reg_opt = gossip_registry_new(2)
+  if reg_opt.is_none() { return false }
+  let reg = match reg_opt {
+    Option::Some(r) => r,
+    Option::None => GossipRegistry { quorum_threshold: 2, seen_roots_by_size: map_empty(), split_view_detected: false },
+  }
+  let rep = gossip_submit_sth(reg, sth3, "k-secret", [w1, w2], wks)
+
+  return inc_ok && cons_ok && rep.accepted && rep.quorum_met && !rep.split_view_detected
+}
+
+test demo_merkle_transparency_log {
+  assert run_merkle_log_demo()
+}

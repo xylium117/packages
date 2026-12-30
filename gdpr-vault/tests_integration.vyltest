@@ -1,0 +1,39 @@
+use std::collections
+use src::lib
+
+test consent_grant_ingest_dsar_export_and_erasure_proof {
+    let v = new_gdpr_vault()
+    let v = set_consent(v, "alice", "marketing", true, "consent", 1000)
+    let v = set_consent(v, "alice", "billing", true, "contract", 1000)
+
+    let r1 = ingest_record(v, "m-1", "alice", "marketing", "email", "promo_opt_in", 1010, 3600, false)
+    assert r1.ok
+    let r2 = ingest_record(r1.vault, "b-1", "alice", "billing", "invoice", "inv_2026", 1020, 7200, true)
+    assert r2.ok
+
+    let dsar = build_dsar_export(r2.vault, "alice", 1030)
+    assert dsar.record_count == 2
+
+    let er = execute_erasure(r2.vault, "alice", 1040)
+    assert er.proof.erased_count == 1
+    assert er.proof.skipped_hold_count == 1
+
+    let dsar_post = build_dsar_export(er.vault, "alice", 1050)
+    assert dsar_post.record_count == 1
+}
+
+test retention_sweep_erases_expired_non_hold_records {
+    let v = new_gdpr_vault()
+    let v = set_consent(v, "bob", "analytics", true, "consent", 1000)
+    let r1 = ingest_record(v, "a-1", "bob", "analytics", "session", "ip_hash", 1000, 500, false)
+    assert r1.ok
+
+    let swept = enforce_retention_sweep(r1.vault, 1600)
+    let dsar = build_dsar_export(swept, "bob", 1605)
+    assert dsar.record_count == 0
+}
+
+test branch_gdpr_erasure_step {
+    GdprErasureStep()
+    assert true
+}

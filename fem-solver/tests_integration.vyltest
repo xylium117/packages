@@ -1,0 +1,67 @@
+/// Integration & Energy-Balance Verification Suite (● VERIFIED) for `@veyll/fem-solver`.
+
+use src::lib
+
+fn check_1d_heat_conduction_exact() : Bool {
+  // 1D steady heat conduction: T(0)=100, T(2)=20, uniform k*A -> linear T(1)=60
+  let coords = [0.0, 1.0, 2.0]
+  let elems = [
+    BarElement1D { n0: 0, n1: 1, youngs_modulus: 50.0, area: 1.0 },
+    BarElement1D { n0: 1, n1: 2, youngs_modulus: 50.0, area: 1.0 },
+  ]
+  let loads = [0.0, 0.0, 0.0]
+  let bcs = [
+    DirichletBc { dof_idx: 0, value: 100.0 },
+    DirichletBc { dof_idx: 2, value: 20.0 },
+  ]
+  let sol = solve_fem_1d(coords, elems, loads, bcs)
+  return match sol {
+    Option::Some(s) => s.converged && s.displacements[1] > 59.9 && s.displacements[1] < 60.1,
+    Option::None => false,
+  }
+}
+
+fn check_1d_h_refinement_doubles_elements() : Bool {
+  let coords = [0.0, 1.0, 2.0]
+  let elems = [
+    BarElement1D { n0: 0, n1: 1, youngs_modulus: 100.0, area: 1.0 },
+    BarElement1D { n0: 1, n1: 2, youngs_modulus: 100.0, area: 1.0 },
+  ]
+  let refined = refine_mesh_1d(coords, elems)
+  return refined.len() == 4
+}
+
+test verified_1d_elastic_and_heat_energy_proof {
+  assert check_1d_heat_conduction_exact()
+  assert check_1d_h_refinement_doubles_elements()
+  record_fem_solve(4, 2, 12, 1)
+  assert MeshNodes(1) == 4
+  assert MeshElements(1) == 2
+  assert EnergyResidualMicro(1) <= MaxEnergyResidualMicro(1)
+}
+
+test verified_2d_cst_plane_stress_energy_balance {
+  let nodes = [
+    Node2D { x: 0.0, y: 0.0 },
+    Node2D { x: 2.0, y: 0.0 },
+    Node2D { x: 2.0, y: 1.0 },
+    Node2D { x: 0.0, y: 1.0 },
+  ]
+  let tris = [
+    TriElement2D { n0: 0, n1: 1, n2: 2, youngs_modulus: 2000.0, poisson_ratio: 0.3, thickness: 1.0 },
+    TriElement2D { n0: 0, n1: 2, n2: 3, youngs_modulus: 2000.0, poisson_ratio: 0.3, thickness: 1.0 },
+  ]
+  let loads = [0.0, 0.0, 40.0, 0.0, 40.0, 0.0, 0.0, 0.0]
+  let bcs = [
+    DirichletBc { dof_idx: 0, value: 0.0 },
+    DirichletBc { dof_idx: 1, value: 0.0 },
+    DirichletBc { dof_idx: 6, value: 0.0 },
+    DirichletBc { dof_idx: 7, value: 0.0 },
+  ]
+  let sol = solve_fem_2d_cst(nodes, tris, loads, bcs)
+  let ok = match sol {
+    Option::Some(s) => s.converged && s.strain_energy > 0.0 && s.energy_residual < 0.001,
+    Option::None => false,
+  }
+  assert ok
+}

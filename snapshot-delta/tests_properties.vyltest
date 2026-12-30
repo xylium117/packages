@@ -1,0 +1,59 @@
+use src::lib
+
+fn count_copy_ops(ops: List<DeltaOp>) : Int {
+  let c = 0
+  let n = ops.len()
+  for i in 0..n {
+    let inc = match ops[i] {
+      DeltaOp::Copy(src_offset, len) => 1,
+      DeltaOp::Insert(data) => 0,
+    }
+    let c = c + inc
+  }
+  return c
+}
+
+test property_byte_delta_reconstructs_target {
+  let base = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+  let target = [10, 20, 30, 40, 99, 70, 80, 90, 100, 111]
+  let ops = compute_byte_delta(base, target, 3)
+  assert count_copy_ops(ops) >= 2
+  let restored = apply_byte_delta(base, ops)
+  assert match restored {
+    Option::Some(bytes) => bytes.len() == target.len() && bytes[4] == 99 && bytes[9] == 111,
+    Option::None => false,
+  }
+}
+
+test property_checksummed_patch_chain_materializes {
+  let s0 = make_snapshot(0, [
+    make_virtual_file("/etc/cfg.bin", [1, 2, 3, 4, 5, 6, 7, 8]),
+    make_virtual_file("/var/old.bin", [9, 9, 9]),
+  ])
+  let s1 = make_snapshot(1, [
+    make_virtual_file("/etc/cfg.bin", [1, 2, 3, 4, 42, 6, 7, 8]),
+    make_virtual_file("/var/old.bin", [9, 9, 9]),
+    make_virtual_file("/var/new.bin", [7, 7]),
+  ])
+  let s2 = make_snapshot(2, [
+    make_virtual_file("/etc/cfg.bin", [1, 2, 3, 4, 42, 6, 7, 8]),
+    make_virtual_file("/var/new.bin", [7, 8, 9]),
+  ])
+
+  let p1 = diff_snapshots(1, s0.tree_checksum, s0, s1, 3)
+  let p2 = diff_snapshots(2, p1.patch_checksum, s1, s2, 3)
+
+  let chain = PatchChain { base_snapshot: s0, patches: [p1, p2] }
+  let final_opt = materialize_chain(chain)
+  assert match final_opt {
+    Option::Some(final_snap) => final_snap.snapshot_id == 2 && final_snap.tree_checksum == s2.tree_checksum && final_snap.files.len() == 2,
+    Option::None => false,
+  }
+}
+
+test witness_reversible_snapshot_branches {
+  append_patch(1, 128)
+  assert LatestSnapshotId(1) == 1
+  assert ChainLen(1) == 1
+  assert TotalDeltaBytes(1) == 128
+}

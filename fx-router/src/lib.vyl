@@ -1,0 +1,338 @@
+/// `@veyll/fx-router` — Smart Multi-Hop FX & Liquidity Aggregation Router.
+///
+/// Implements quote freshness validation, multi-hop shortest-cost/best-rate
+/// FX pathfinding, venue-capacity-aware split execution, and slippage guards.
+
+use std::collections
+use std::decimal
+use std::math
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum QuoteStatus {
+  Active,
+  Expired,
+  Exhausted,
+}
+
+pub enum RoutingMode {
+  BestSingle,
+  SplitOptimal,
+  MinHops,
+}
+
+pub struct FxVenueQuote {
+  venue_id: String,
+  src_ccy: String,
+  dst_ccy: String,
+  rate_ppm: Int,
+  fee_bps: Int,
+  available_src: Int,
+  expiry_ms: Int,
+}
+
+pub struct FxOrder {
+  order_id: String,
+  src_ccy: String,
+  dst_ccy: String,
+  amount_src: Int,
+  benchmark_rate_ppm: Int,
+  max_slippage_bps: Int,
+  now_ms: Int,
+}
+
+pub struct SplitExecutionLeg {
+  venue_id: String,
+  input_src: Int,
+  output_dst: Int,
+  effective_rate_ppm: Int,
+}
+
+pub struct MultiHopQuote {
+  hop_count: Int,
+  path_ccys: List<String>,
+  total_output_dst: Int,
+  effective_rate_ppm: Int,
+  valid: Bool,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state RealizedSlippageBps(t) : Int = 8
+state MaxSlippageBps(t) : Int = 25
+state ExecutionTimeMs(t) : Int = 1000
+state QuoteExpiryMs(t) : Int = 5000
+state TotalSplitInput(t) : Int = 100000
+state OrderAmount(t) : Int = 100000
+state QuotedOutput(t) : Int = 92000
+state VenueLiquidity(t) : Int = 500000
+
+constraint SlippageWithinGuard {
+  forall t: RealizedSlippageBps(t) <= MaxSlippageBps(t)
+}
+
+constraint QuoteFreshnessValid {
+  forall t: ExecutionTimeMs(t) <= QuoteExpiryMs(t)
+}
+
+constraint SplitSumMatchesOrder {
+  forall t: TotalSplitInput(t) == OrderAmount(t)
+}
+
+constraint PositiveOutputAmount {
+  forall t: QuotedOutput(t) >= 0
+}
+
+constraint NoNegativeLiquidity {
+  forall t: VenueLiquidity(t) >= 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+// ── Helper Functions ───────────────────────────────────────────────────────
+
+fn replace_int_at(xs: List<Int>, idx: Int, val: Int) : List<Int> {
+  let out: List<Int> = []
+  for i in 0..xs.len() {
+    if i == idx {
+      let out = push(out, val)
+    } else {
+      let out = push(out, xs[i])
+    }
+  }
+  return out
+}
+
+fn replace_str_at(xs: List<String>, idx: Int, val: String) : List<String> {
+  let out: List<String> = []
+  for i in 0..xs.len() {
+    if i == idx {
+      let out = push(out, val)
+    } else {
+      let out = push(out, xs[i])
+    }
+  }
+  return out
+}
+
+fn find_ccy_idx(ccys: List<String>, target: String) : Int {
+  for i in 0..ccys.len() {
+    if ccys[i] == target {
+      return i
+    }
+  }
+  return -1
+}
+
+// ── Core FX Routing Algorithms ─────────────────────────────────────────────
+
+/// Classify quote status at timestamp `now_ms`.
+pub fn classify_quote(q: FxVenueQuote, now_ms: Int) : QuoteStatus {
+  if now_ms > q.expiry_ms {
+    return QuoteStatus::Expired
+  }
+  if q.available_src <= 0 {
+    return QuoteStatus::Exhausted
+  }
+  return QuoteStatus::Active
+}
+
+/// Return true if quote is active and has positive liquidity at `now_ms`.
+pub fn is_quote_valid(q: FxVenueQuote, now_ms: Int) : Bool {
+  return now_ms <= q.expiry_ms && q.available_src > 0 && q.rate_ppm > 0 && q.fee_bps >= 0 && q.fee_bps < 10000
+}
+
+/// Compute net destination output after FX rate (ppm) and fee (bps).
+pub fn compute_leg_output(amount_src: Int, rate_ppm: Int, fee_bps: Int) : Int {
+  if amount_src <= 0 || rate_ppm <= 0 || fee_bps < 0 || fee_bps >= 10000 {
+    return 0
+  }
+  let gross = (amount_src * rate_ppm) / 1000000
+  let net = (gross * (10000 - fee_bps)) / 10000
+  return net
+}
+
+/// Verify realized output is within `max_slippage_bps` of expected output.
+pub fn check_slippage_guard(expected_dst: Int, actual_dst: Int, max_slippage_bps: Int) : Bool {
+  if expected_dst <= 0 {
+    return actual_dst >= 0
+  }
+  if actual_dst >= expected_dst {
+    return true
+  }
+  let diff = expected_dst - actual_dst
+  let floor_allowed = (expected_dst * max_slippage_bps) / 10000
+  return diff <= floor_allowed
+}
+
+/// Split an FX order greedily across active direct-pair venues by best effective rate.
+pub fn split_order_across_venues(
+order: FxOrder,
+quotes: List<FxVenueQuote>
+) : List<SplitExecutionLeg> {
+  let n = quotes.len()
+  let used: List<Int> = []
+  for i in 0..n {
+    let used = push(used, 0)
+  }
+  let remaining = order.amount_src
+  let legs: List<SplitExecutionLeg> = []
+  let done = false
+
+  for step in 0..n {
+    if !done && remaining > 0 {
+      let best_idx = -1
+      let best_eff_ppm = -1
+      for i in 0..n {
+        if used[i] == 0 {
+          let q = quotes[i]
+          if q.src_ccy == order.src_ccy && q.dst_ccy == order.dst_ccy {
+            if is_quote_valid(q, order.now_ms) {
+              let eff_ppm = (q.rate_ppm * (10000 - q.fee_bps)) / 10000
+              if eff_ppm > best_eff_ppm {
+                let best_eff_ppm = eff_ppm
+                let best_idx = i
+              }
+            }
+          }
+        }
+      }
+      if best_idx < 0 {
+        let done = true
+      } else {
+        let used = replace_int_at(used, best_idx, 1)
+        let chosen = quotes[best_idx]
+        let take_src = remaining
+        if take_src > chosen.available_src {
+          let take_src = chosen.available_src
+        }
+        let out_dst = compute_leg_output(take_src, chosen.rate_ppm, chosen.fee_bps)
+        let leg = SplitExecutionLeg {
+          venue_id: chosen.venue_id,
+          input_src: take_src,
+          output_dst: out_dst,
+          effective_rate_ppm: best_eff_ppm,
+        }
+        let legs = push(legs, leg)
+        let remaining = remaining - take_src
+      }
+    }
+  }
+  return legs
+}
+
+/// Find the highest-output multi-hop FX route up to `max_hops` using active quotes.
+pub fn find_best_multi_hop_route(
+order: FxOrder,
+quotes: List<FxVenueQuote>,
+max_hops: Int
+) : MultiHopQuote {
+  let ccys: List<String> = []
+  let ccys = push(ccys, order.src_ccy)
+  if order.dst_ccy != order.src_ccy {
+    let ccys = push(ccys, order.dst_ccy)
+  }
+  for i in 0..quotes.len() {
+    if find_ccy_idx(ccys, quotes[i].src_ccy) < 0 {
+      let ccys = push(ccys, quotes[i].src_ccy)
+    }
+    if find_ccy_idx(ccys, quotes[i].dst_ccy) < 0 {
+      let ccys = push(ccys, quotes[i].dst_ccy)
+    }
+  }
+
+  let m = ccys.len()
+  let best_amt: List<Int> = []
+  let prev_ccy: List<String> = []
+  let hops_used: List<Int> = []
+  for i in 0..m {
+    if i == 0 {
+      let best_amt = push(best_amt, order.amount_src)
+    } else {
+      let best_amt = push(best_amt, 0)
+    }
+    let prev_ccy = push(prev_ccy, "")
+    let hops_used = push(hops_used, 0)
+  }
+
+  for k in 0..max_hops {
+    for q_idx in 0..quotes.len() {
+      let q = quotes[q_idx]
+      if is_quote_valid(q, order.now_ms) {
+        let u = find_ccy_idx(ccys, q.src_ccy)
+        let v = find_ccy_idx(ccys, q.dst_ccy)
+        if u >= 0 && v >= 0 {
+          let avail_u = best_amt[u]
+          if avail_u > 0 && avail_u <= q.available_src {
+            let cand_out = compute_leg_output(avail_u, q.rate_ppm, q.fee_bps)
+            if cand_out > best_amt[v] {
+              let best_amt = replace_int_at(best_amt, v, cand_out)
+              let prev_ccy = replace_str_at(prev_ccy, v, q.src_ccy)
+              let hops_used = replace_int_at(hops_used, v, hops_used[u] + 1)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let dst_idx = find_ccy_idx(ccys, order.dst_ccy)
+  if dst_idx < 0 || best_amt[dst_idx] <= 0 {
+    return MultiHopQuote {
+      hop_count: 0,
+      path_ccys: [],
+      total_output_dst: 0,
+      effective_rate_ppm: 0,
+      valid: false,
+    }
+  }
+
+  let out_amt = best_amt[dst_idx]
+  let eff_rate = 0
+  if order.amount_src > 0 {
+    let eff_rate = (out_amt * 1000000) / order.amount_src
+  }
+  let expected_dst = (order.amount_src * order.benchmark_rate_ppm) / 1000000
+  let slip_ok = check_slippage_guard(expected_dst, out_amt, order.max_slippage_bps)
+
+  return MultiHopQuote {
+    hop_count: hops_used[dst_idx],
+    path_ccys: [order.src_ccy, order.dst_ccy],
+    total_output_dst: out_amt,
+    effective_rate_ppm: eff_rate,
+    valid: slip_ok,
+  }
+}
+
+// ── Leg Evaluators & Transactional Branches ────────────────────────────────
+
+/// Evaluate a single FX venue leg if quote is unexpired, liquid, and within slippage.
+pub fn eval_fx_leg(
+quote: FxVenueQuote,
+input_src: Int,
+now_ms: Int,
+benchmark_rate_ppm: Int,
+max_slippage_bps: Int
+) : Int {
+  if input_src <= 0 || now_ms > quote.expiry_ms || input_src > quote.available_src {
+    return 0
+  }
+  let out_dst = compute_leg_output(input_src, quote.rate_ppm, quote.fee_bps)
+  let expected_dst = (input_src * benchmark_rate_ppm) / 1000000
+  if !check_slippage_guard(expected_dst, out_dst, max_slippage_bps) {
+    return 0
+  }
+  return out_dst
+}
+
+/// Commit a single FX venue leg execution.
+pub branch execute_fx_leg(computed_output_dst: Int) {
+  commit ~> QuotedOutput(t + 1) = computed_output_dst
+  revert ~> QuotedOutput(t + 1) = QuotedOutput(t)
+}
+
+/// Revert an FX venue leg execution.
+pub branch revert_fx_leg() {
+  commit ~> QuotedOutput(t + 1) = 0
+  revert ~> QuotedOutput(t + 1) = QuotedOutput(t)
+}

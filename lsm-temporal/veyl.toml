@@ -1,0 +1,18 @@
+[package]
+name = "@core/lsm-temporal"
+version = "1.0.0"
+edition = "2026"
+class = "strand"
+description = "Deterministic log-structured merge-tree with memtable, SSTable formatting, Bloom guards, leveled/tiered compaction, WAL replay, and tick-versioned keys."
+license = "MIT OR Apache-2.0"
+keywords = ["lsm", "sstable", "bloom", "compaction", "wal", "temporal"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["data-structures", "temporal-logic"]
+[constraints]
+NonNegativeTick = "forall t: LsmTick(t) >= 0"
+NonNegativeWalSeq = "forall t: WalSeq(t) >= 0"
+NonNegativeMemtable = "forall t: MemtableCount(t) >= 0"
+NonNegativeSst = "forall t: SstCount(t) >= 0"
+NonNegativeLiveKeys = "forall t: LiveKeyEstimate(t) >= 0"

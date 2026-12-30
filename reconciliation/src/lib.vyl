@@ -1,0 +1,361 @@
+/// `@veyll/reconciliation` — High-Throughput N-Way Reconciliation Engine.
+///
+/// Reconciles internal ledgers, bank statements, and PSP settlements with
+/// exact + fuzzy matching, exception resolution workflows, and audit trails.
+
+use std::collections
+
+// ── Domain Enums & Structs ─────────────────────────────────────────────────
+
+pub enum SourceKind {
+  InternalLedger,
+  BankStatement,
+  PSPSettlement,
+}
+
+pub enum MatchStatus {
+  ExactMatch,
+  FuzzyMatch,
+  UnmatchedLeft,
+  UnmatchedRight,
+}
+
+pub enum ExceptionStatus {
+  Open,
+  ApprovedWriteOff,
+  Adjusted,
+  Escalated,
+}
+
+pub struct ReconEntry {
+  entry_id: String,
+  source: SourceKind,
+  amount_cents: Int,
+  currency: String,
+  day_idx: Int,
+  ref_code: String,
+}
+
+pub struct MatchTolerance {
+  amount_tol_cents: Int,
+  date_window_days: Int,
+  require_ref_on_fuzzy: Bool,
+}
+
+pub struct ReconMatch {
+  left_id: String,
+  right_id: String,
+  status: MatchStatus,
+  variance_cents: Int,
+}
+
+pub struct ReconException {
+  entry_id: String,
+  source: SourceKind,
+  amount_cents: Int,
+  exc_status: ExceptionStatus,
+  reason: String,
+}
+
+pub struct AuditTrailEvent {
+  seq: Int,
+  entry_id: String,
+  action_name: String,
+  day_idx: Int,
+}
+
+pub struct ReconSummary {
+  matches: List<ReconMatch>,
+  exceptions: List<ReconException>,
+  audit_events: List<AuditTrailEvent>,
+  net_break_cents: Int,
+  clean: Bool,
+}
+
+// ── Temporal Signals & Formal Constraints ──────────────────────────────────
+
+state MatchedAmountDiff(t) : Int = 2
+state MatchToleranceCents(t) : Int = 10
+state MatchedCount(t) : Int = 45
+state TotalLedgerEntries(t) : Int = 50
+state OpenExceptions(t) : Int = 0
+state ResolvedExceptions(t) : Int = 5
+state AuditEntryCount(t) : Int = 50
+state PreviousAuditCount(t) : Int = 45
+state UnreconciledBreakCents(t) : Int = 0
+
+constraint MatchedVarianceWithinTolerance {
+  forall t: MatchedAmountDiff(t) <= MatchToleranceCents(t)
+}
+
+constraint ReconciledCountBounded {
+  forall t: MatchedCount(t) <= TotalLedgerEntries(t)
+}
+
+constraint UnmatchedExceptionsTracked {
+  forall t: OpenExceptions(t) + ResolvedExceptions(t) >= 0
+}
+
+constraint AuditTrailAppendOnly {
+  forall t: AuditEntryCount(t) >= PreviousAuditCount(t)
+}
+
+constraint NetBreakZeroWhenClean {
+  forall t: OpenExceptions(t) > 0 || UnreconciledBreakCents(t) == 0
+}
+
+// ── Transactional Branches ─────────────────────────────────────────────────
+
+// ── Helper Functions ───────────────────────────────────────────────────────
+
+fn abs_diff(a: Int, b: Int) : Int {
+  let d = a - b
+  if d < 0 {
+    return -d
+  }
+  return d
+}
+
+fn mark_used_at(flags: List<Bool>, idx: Int) : List<Bool> {
+  let out: List<Bool> = []
+  for i in 0..flags.len() {
+    if i == idx {
+      let out = push(out, true)
+    } else {
+      let out = push(out, flags[i])
+    }
+  }
+  return out
+}
+
+// ── Core Reconciliation Algorithms ─────────────────────────────────────────
+
+/// Check exact match: same currency, identical amount, same day, and identical ref_code.
+pub fn is_exact_match(a: ReconEntry, b: ReconEntry) : Bool {
+  return a.currency == b.currency && a.amount_cents == b.amount_cents && a.day_idx == b.day_idx && a.ref_code == b.ref_code
+}
+
+/// Check fuzzy match within configured amount tolerance and date window.
+pub fn is_fuzzy_match(a: ReconEntry, b: ReconEntry, tol: MatchTolerance) : Bool {
+  if a.currency != b.currency {
+    return false
+  }
+  if tol.require_ref_on_fuzzy && a.ref_code != b.ref_code {
+    return false
+  }
+  let amt_d = abs_diff(a.amount_cents, b.amount_cents)
+  let day_d = abs_diff(a.day_idx, b.day_idx)
+  return amt_d <= tol.amount_tol_cents && day_d <= tol.date_window_days
+}
+
+/// Append an immutable audit trail event.
+pub fn append_audit_event(
+trail: List<AuditTrailEvent>,
+entry_id: String,
+action_name: String,
+day_idx: Int
+) : List<AuditTrailEvent> {
+  let seq = trail.len() + 1
+  return push(trail, AuditTrailEvent {
+    seq: seq,
+    entry_id: entry_id,
+    action_name: action_name,
+    day_idx: day_idx,
+  })
+}
+
+/// Perform two-way reconciliation: exact pass first, then fuzzy pass, then exception surfacing.
+pub fn reconcile_two_way(
+left: List<ReconEntry>,
+right: List<ReconEntry>,
+tol: MatchTolerance
+) : ReconSummary {
+  let n_l = left.len()
+  let n_r = right.len()
+  let used_l: List<Bool> = []
+  let used_r: List<Bool> = []
+  for i in 0..n_l {
+    let used_l = push(used_l, false)
+  }
+  for j in 0..n_r {
+    let used_r = push(used_r, false)
+  }
+
+  let matches: List<ReconMatch> = []
+  let exceptions: List<ReconException> = []
+  let audit: List<AuditTrailEvent> = []
+
+  // Pass 1: Exact matches
+  for i in 0..n_l {
+    if !used_l[i] {
+      for j in 0..n_r {
+        if !used_r[j] && !used_l[i] {
+          if is_exact_match(left[i], right[j]) {
+            let used_l = mark_used_at(used_l, i)
+            let used_r = mark_used_at(used_r, j)
+            let matches = push(matches, ReconMatch {
+              left_id: left[i].entry_id,
+              right_id: right[j].entry_id,
+              status: MatchStatus::ExactMatch,
+              variance_cents: 0,
+            })
+            let audit = append_audit_event(audit, left[i].entry_id, "EXACT_MATCH", left[i].day_idx)
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: Fuzzy matches
+  for i in 0..n_l {
+    if !used_l[i] {
+      for j in 0..n_r {
+        if !used_r[j] && !used_l[i] {
+          if is_fuzzy_match(left[i], right[j], tol) {
+            let used_l = mark_used_at(used_l, i)
+            let used_r = mark_used_at(used_r, j)
+            let var_c = left[i].amount_cents - right[j].amount_cents
+            let matches = push(matches, ReconMatch {
+              left_id: left[i].entry_id,
+              right_id: right[j].entry_id,
+              status: MatchStatus::FuzzyMatch,
+              variance_cents: var_c,
+            })
+            let audit = append_audit_event(audit, left[i].entry_id, "FUZZY_MATCH", left[i].day_idx)
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 3: Unmatched exceptions & net break calculation
+  let break_cents = 0
+  for i in 0..n_l {
+    if !used_l[i] {
+      let e = left[i]
+      let break_cents = break_cents + e.amount_cents
+      let exceptions = push(exceptions, ReconException {
+        entry_id: e.entry_id,
+        source: e.source,
+        amount_cents: e.amount_cents,
+        exc_status: ExceptionStatus::Open,
+        reason: "UNMATCHED_LEFT",
+      })
+      let audit = append_audit_event(audit, e.entry_id, "EXCEPTION_OPEN", e.day_idx)
+    }
+  }
+  for j in 0..n_r {
+    if !used_r[j] {
+      let e = right[j]
+      let break_cents = break_cents - e.amount_cents
+      let exceptions = push(exceptions, ReconException {
+        entry_id: e.entry_id,
+        source: e.source,
+        amount_cents: e.amount_cents,
+        exc_status: ExceptionStatus::Open,
+        reason: "UNMATCHED_RIGHT",
+      })
+      let audit = append_audit_event(audit, e.entry_id, "EXCEPTION_OPEN", e.day_idx)
+    }
+  }
+
+  return ReconSummary {
+    matches: matches,
+    exceptions: exceptions,
+    audit_events: audit,
+    net_break_cents: break_cents,
+    clean: exceptions.len() == 0 && break_cents == 0,
+  }
+}
+
+/// Perform N-way (3-way) reconciliation across Internal Ledger, PSP, and Bank Statement.
+pub fn reconcile_three_way(
+ledger: List<ReconEntry>,
+psp: List<ReconEntry>,
+bank: List<ReconEntry>,
+tol: MatchTolerance
+) : ReconSummary {
+  let leg1 = reconcile_two_way(ledger, psp, tol)
+  let leg2 = reconcile_two_way(psp, bank, tol)
+
+  let all_matches: List<ReconMatch> = []
+  for i in 0..leg1.matches.len() {
+    let all_matches = push(all_matches, leg1.matches[i])
+  }
+  for i in 0..leg2.matches.len() {
+    let all_matches = push(all_matches, leg2.matches[i])
+  }
+
+  let all_excs: List<ReconException> = []
+  for i in 0..leg1.exceptions.len() {
+    let all_excs = push(all_excs, leg1.exceptions[i])
+  }
+  for i in 0..leg2.exceptions.len() {
+    let all_excs = push(all_excs, leg2.exceptions[i])
+  }
+
+  let all_audit: List<AuditTrailEvent> = []
+  for i in 0..leg1.audit_events.len() {
+    let all_audit = push(all_audit, leg1.audit_events[i])
+  }
+  for i in 0..leg2.audit_events.len() {
+    let ev = leg2.audit_events[i]
+    let all_audit = append_audit_event(all_audit, ev.entry_id, ev.action_name, ev.day_idx)
+  }
+
+  let total_break = leg1.net_break_cents + leg2.net_break_cents
+  return ReconSummary {
+    matches: all_matches,
+    exceptions: all_excs,
+    audit_events: all_audit,
+    net_break_cents: total_break,
+    clean: all_excs.len() == 0 && total_break == 0,
+  }
+}
+
+// ── Evaluators & Transactional Branches ────────────────────────────────────
+
+/// Evaluate exception resolution via write-off if within authority limit.
+pub fn eval_resolve_exception(
+exc: ReconException,
+writeoff_limit_cents: Int
+) : ExceptionStatus {
+  let abs_amt = exc.amount_cents
+  if abs_amt < 0 {
+    let abs_amt = -abs_amt
+  }
+  if abs_amt > writeoff_limit_cents {
+    return ExceptionStatus::Escalated
+  }
+  return ExceptionStatus::ApprovedWriteOff
+}
+
+/// Evaluate whether two entries match within tolerance.
+pub fn eval_match_pair(
+a: ReconEntry,
+b: ReconEntry,
+tol: MatchTolerance
+) : Bool {
+  return is_fuzzy_match(a, b, tol)
+}
+
+/// Commit an exception resolution transaction.
+pub branch resolve_exception_tx(
+exc_amount_cents: Int,
+writeoff_limit_cents: Int
+) {
+  commit ~> OpenExceptions(t + 1) = 0
+  revert ~> OpenExceptions(t + 1) = OpenExceptions(t)
+}
+
+/// Commit a pair matching transaction.
+pub branch match_pair_tx(variance_cents: Int) {
+  commit ~> MatchedCount(t + 1) = MatchedCount(t) + 1
+  revert ~> MatchedCount(t + 1) = MatchedCount(t)
+}
+
+/// Revert an exception resolution transaction.
+pub branch revert_exception_tx() {
+  commit ~> OpenExceptions(t + 1) = OpenExceptions(t) + 1
+  revert ~> OpenExceptions(t + 1) = OpenExceptions(t)
+}

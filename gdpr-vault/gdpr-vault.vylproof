@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x9da994bb1c323f10901254aeedb7d19befaa597a6adb08dda361ae23b0f37c3a",
+  "timeline_id": 2,
+  "tick": 0,
+  "key": "ErasedRecords",
+  "value": {
+    "Int": 0
+  },
+  "root_hash": "0xd63018fb88a493c5072c459bbec0c2c4786090a390bc8a644dd86d7693efc818",
+  "proof": {
+    "key": "ErasedRecords",
+    "siblings": [
+      [
+        true,
+        0,
+        [
+          90,
+          115,
+          107,
+          64,
+          242,
+          124,
+          137,
+          185,
+          177,
+          15,
+          24,
+          81,
+          152,
+          4,
+          200,
+          88,
+          249,
+          158,
+          186,
+          10,
+          195,
+          187,
+          108,
+          73,
+          31,
+          237,
+          175,
+          36,
+          91,
+          140,
+          136,
+          12
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0xc50302aff2671bc0552886f84ea79c67fa8dbdf519df025459e185df466c0f12"
+}

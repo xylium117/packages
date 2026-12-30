@@ -1,0 +1,86 @@
+/// Property-based, boundary & replay tests (● VERIFIED) for `@core/history-vec`.
+
+use std::hash
+use src::lib
+
+fn push_range(v: HistoryVec, count: Int, start_tick: Int) : HistoryVec {
+  let cur = v
+  for i in 0..count {
+    let tick = start_tick + i
+    let cur = match hvec_push_at(cur, i * 10, tick) {
+      Option::Some(nv) => nv,
+      Option::None => cur,
+    }
+  }
+  return cur
+}
+
+test property_rrb_push_across_32_boundary_and_time_travel {
+  let v0 = hvec_new()
+  // Push 70 elements -> forces 32-way leaf split and level-1 internal node
+  let v1 = push_range(v0, 70, 1)
+  assert hvec_invariants_hold(v1)
+  assert hvec_len(v1) == 70
+
+  // Verify every element at tick 70 and at historical tick 35
+  assert match hvec_get_at(v1, 0, 70) { Option::Some(x) => x == 0, Option::None => false }
+  assert match hvec_get_at(v1, 32, 70) { Option::Some(x) => x == 320, Option::None => false }
+  assert match hvec_get_at(v1, 69, 70) { Option::Some(x) => x == 690, Option::None => false }
+  assert hvec_len_at(v1, 35) == 35
+  assert match hvec_get_at(v1, 34, 35) { Option::Some(x) => x == 340, Option::None => false }
+  assert hvec_get_at(v1, 35, 35).is_none()
+
+  // Path-copied update at tick 71 preserves tick 70
+  let v2 = match hvec_set_at(v1, 32, 9999, 71) { Option::Some(nv) => nv, Option::None => v1 }
+  assert match hvec_get_at(v2, 32, 71) { Option::Some(x) => x == 9999, Option::None => false }
+  assert match hvec_get_at(v2, 32, 70) { Option::Some(x) => x == 320, Option::None => false }
+}
+
+test property_rrb_concat_slice_and_rollback {
+  let v0 = hvec_new()
+  let v1 = push_range(v0, 40, 1)
+  // Slice [10, 30) from tick 40 at tick 41
+  let v2 = match hvec_slice_at(v1, 40, 10, 30, 41) { Option::Some(nv) => nv, Option::None => v1 }
+  assert hvec_invariants_hold(v2)
+  assert hvec_len_at(v2, 41) == 20
+  assert match hvec_get_at(v2, 0, 41) { Option::Some(x) => x == 100, Option::None => false }
+  assert match hvec_get_at(v2, 19, 41) { Option::Some(x) => x == 290, Option::None => false }
+
+  // Concatenate tick 41 (len 20) with tick 5 (len 5) at tick 42
+  let v3 = match hvec_concat_at(v2, 41, 5, 42) { Option::Some(nv) => nv, Option::None => v2 }
+  assert hvec_invariants_hold(v3)
+  assert hvec_len_at(v3, 42) == 25
+  assert match hvec_get_at(v3, 20, 42) { Option::Some(x) => x == 0, Option::None => false }
+  assert match hvec_get_at(v3, 24, 42) { Option::Some(x) => x == 40, Option::None => false }
+
+  // Rollback to tick 41
+  let h41 = hvec_root_hash_at(v3, 41)
+  let v4 = match hvec_rollback_to(v3, 41) { Option::Some(nv) => nv, Option::None => v3 }
+  assert hvec_invariants_hold(v4)
+  assert v4.current_tick == 41
+  assert hvec_root_hash_at(v4, 41) == h41
+}
+
+fn build_seeded_hvec(seed: Int, count: Int) : HistoryVec {
+  let rng = rng_from_seed(seed)
+  let v = hvec_new()
+  for t in 1..count {
+    let step = rng_next_range(rng, 1, 1000)
+    let rng = step[0]
+    let v = match hvec_push_at(v, step[1], t) { Option::Some(nv) => nv, Option::None => v }
+  }
+  return v
+}
+
+test property_seeded_replay_and_strand_branches {
+  let a = build_seeded_hvec(2026, 20)
+  let b = build_seeded_hvec(2026, 20)
+  assert hvec_invariants_hold(a)
+  assert hvec_root_hash_at(a, 19) == hvec_root_hash_at(b, 19)
+
+  push_elem(3)
+  concat_vecs(2)
+  assert VecTick(2) == 2
+  assert VecLen(2) == 5
+  assert RootCount(2) == 3
+}

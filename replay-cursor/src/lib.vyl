@@ -1,0 +1,492 @@
+/// `@veyll/replay-cursor` — Bidirectional Seekable Log Cursor (Strand).
+///
+/// Implements a hash-chained append-only replay log with:
+/// - `step_fwd` / `step_rev` bidirectional stepping with inverse diff emission
+/// - `seek_tick` (binary search over monotonic ticks) and `seek_hash`
+/// - Named bookmark pools (`bookmark_set`, `bookmark_jump`, `bookmark_remove`)
+/// - Bidirectional `DiffStream` generation and state-snapshot application
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state CursorTick(t) : Int = 0
+state LogLength(t) : Int = 0
+state CursorPos(t) : Int = 0
+state BookmarkCount(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: CursorTick(t) >= 0
+}
+
+constraint NonNegativeLogLen {
+  forall t: LogLength(t) >= 0
+}
+
+constraint CursorInBounds {
+  forall t: CursorPos(t) >= 0 && CursorPos(t) <= LogLength(t)
+}
+
+constraint NonNegativeBookmarks {
+  forall t: BookmarkCount(t) >= 0
+}
+
+branch advance_cursor(new_pos: Int, new_len: Int) {
+  commit ~> CursorTick(t + 1) = CursorTick(t) + 1
+  commit ~> LogLength(t + 1) = new_len
+  commit ~> CursorPos(t + 1) = new_pos
+  revert ~> CursorTick(t + 1) = CursorTick(t)
+  revert ~> LogLength(t + 1) = LogLength(t)
+  revert ~> CursorPos(t + 1) = CursorPos(t)
+}
+
+branch add_bookmark(delta: Int) {
+  commit ~> CursorTick(t + 1) = CursorTick(t) + 1
+  commit ~> BookmarkCount(t + 1) = BookmarkCount(t) + delta
+  revert ~> CursorTick(t + 1) = CursorTick(t)
+  revert ~> BookmarkCount(t + 1) = BookmarkCount(t)
+}
+
+// ── Core Data Structures ───────────────────────────────────────────────────
+
+pub struct LogEntry {
+  tick: Int,
+  entry_hash: String,
+  prev_hash: String,
+  key: String,
+  old_val: String,
+  new_val: String,
+  op: String,
+}
+
+pub struct ReplayLog {
+  entries: List<LogEntry>,
+  head_hash: String,
+}
+
+pub struct Bookmark {
+  name: String,
+  pos: Int,
+  tick: Int,
+  entry_hash: String,
+}
+
+pub struct DiffDelta {
+  tick: Int,
+  direction: String,
+  key: String,
+  from_val: String,
+  to_val: String,
+  entry_hash: String,
+}
+
+pub struct DiffStream {
+  from_pos: Int,
+  to_pos: Int,
+  deltas: List<DiffDelta>,
+  stream_hash: String,
+}
+
+pub struct ReplayCursor {
+  log: ReplayLog,
+  pos: Int,
+  bookmarks: List<Bookmark>,
+}
+
+pub struct StepOutcome {
+  cursor: ReplayCursor,
+  delta: DiffDelta,
+}
+
+pub struct SeekOutcome {
+  cursor: ReplayCursor,
+  stream: DiffStream,
+}
+
+pub struct KvSnapshot {
+  keys: List<String>,
+  vals: List<String>,
+}
+
+// ── Log Construction & Chain Verification ──────────────────────────────────
+
+fn compute_entry_hash(tick: Int, prev_hash: String, key: String, old_val: String, new_val: String, op: String) : String {
+  let payload = hash_state(tick) + "|" + prev_hash + "|" + key + "|" + old_val + "|" + new_val + "|" + op
+  return blake3_str(payload)
+}
+
+pub fn log_new() : ReplayLog {
+  return ReplayLog {
+    entries: [],
+    head_hash: blake3_str("replay-genesis"),
+  }
+}
+
+pub fn log_append(log: ReplayLog, tick: Int, key: String, old_val: String, new_val: String, op: String) : Option<ReplayLog> {
+  if tick < 0 {
+    return Option::None
+  }
+  let n = log.entries.len()
+  if n > 0 {
+    let last_tick = log.entries[n - 1].tick
+    if tick <= last_tick {
+      return Option::None
+    }
+  }
+  let valid_op = op == "SET" || op == "DEL" || op == "NOP"
+  if !valid_op {
+    return Option::None
+  }
+  let prev = log.head_hash
+  let h = compute_entry_hash(tick, prev, key, old_val, new_val, op)
+  let entry = LogEntry {
+    tick: tick,
+    entry_hash: h,
+    prev_hash: prev,
+    key: key,
+    old_val: old_val,
+    new_val: new_val,
+    op: op,
+  }
+  let next_entries = list_push(log.entries, entry)
+  return Option::Some(ReplayLog {
+    entries: next_entries,
+    head_hash: h,
+  })
+}
+
+pub fn log_verify_chain(log: ReplayLog) : Bool {
+  let expected_prev = blake3_str("replay-genesis")
+  let n = log.entries.len()
+  let prev_tick = -1
+  for i in 0..n {
+    let e = log.entries[i]
+    if e.tick <= prev_tick {
+      return false
+    }
+    if e.prev_hash != expected_prev {
+      return false
+    }
+    let expected_h = compute_entry_hash(e.tick, e.prev_hash, e.key, e.old_val, e.new_val, e.op)
+    if e.entry_hash != expected_h {
+      return false
+    }
+    let expected_prev = e.entry_hash
+    let prev_tick = e.tick
+  }
+  return log.head_hash == expected_prev
+}
+
+// ── Cursor Construction & Inspection ───────────────────────────────────────
+
+pub fn cursor_new(log: ReplayLog) : ReplayCursor {
+  return ReplayCursor {
+    log: log,
+    pos: 0,
+    bookmarks: [],
+  }
+}
+
+pub fn cursor_at(cursor: ReplayCursor) : Option<LogEntry> {
+  if cursor.pos <= 0 || cursor.pos > cursor.log.entries.len() {
+    return Option::None
+  }
+  return Option::Some(cursor.log.entries[cursor.pos - 1])
+}
+
+pub fn cursor_tick(cursor: ReplayCursor) : Int {
+  if cursor.pos <= 0 || cursor.pos > cursor.log.entries.len() {
+    return 0
+  }
+  return cursor.log.entries[cursor.pos - 1].tick
+}
+
+// ── Bidirectional Stepping ─────────────────────────────────────────────────
+
+fn make_fwd_delta(e: LogEntry) : DiffDelta {
+  return DiffDelta {
+    tick: e.tick,
+    direction: "FWD",
+    key: e.key,
+    from_val: e.old_val,
+    to_val: e.new_val,
+    entry_hash: e.entry_hash,
+  }
+}
+
+fn make_rev_delta(e: LogEntry) : DiffDelta {
+  return DiffDelta {
+    tick: e.tick,
+    direction: "REV",
+    key: e.key,
+    from_val: e.new_val,
+    to_val: e.old_val,
+    entry_hash: e.entry_hash,
+  }
+}
+
+pub fn step_fwd(cursor: ReplayCursor) : Option<StepOutcome> {
+  let n = cursor.log.entries.len()
+  if cursor.pos < 0 || cursor.pos >= n {
+    return Option::None
+  }
+  let entry = cursor.log.entries[cursor.pos]
+  let next_cursor = ReplayCursor {
+    log: cursor.log,
+    pos: cursor.pos + 1,
+    bookmarks: cursor.bookmarks,
+  }
+  return Option::Some(StepOutcome {
+    cursor: next_cursor,
+    delta: make_fwd_delta(entry),
+  })
+}
+
+pub fn step_rev(cursor: ReplayCursor) : Option<StepOutcome> {
+  let n = cursor.log.entries.len()
+  if cursor.pos <= 0 || cursor.pos > n {
+    return Option::None
+  }
+  let entry = cursor.log.entries[cursor.pos - 1]
+  let prev_cursor = ReplayCursor {
+    log: cursor.log,
+    pos: cursor.pos - 1,
+    bookmarks: cursor.bookmarks,
+  }
+  return Option::Some(StepOutcome {
+    cursor: prev_cursor,
+    delta: make_rev_delta(entry),
+  })
+}
+
+// ── Diff Streaming ─────────────────────────────────────────────────────────
+
+pub fn stream_diff_range(log: ReplayLog, from_pos: Int, to_pos: Int) : Option<DiffStream> {
+  let n = log.entries.len()
+  if from_pos < 0 || from_pos > n || to_pos < 0 || to_pos > n {
+    return Option::None
+  }
+  let deltas : List<DiffDelta> = []
+  let acc_hash = blake3_str("stream-init:" + hash_state(from_pos) + ":" + hash_state(to_pos))
+  if from_pos < to_pos {
+    let count = to_pos - from_pos
+    for k in 0..count {
+      let e = log.entries[from_pos + k]
+      let d = make_fwd_delta(e)
+      let deltas = list_push(deltas, d)
+      let acc_hash = hash_pair(acc_hash, d.entry_hash)
+    }
+  } else if from_pos > to_pos {
+    let count = from_pos - to_pos
+    for k in 0..count {
+      let idx = from_pos - 1 - k
+      let e = log.entries[idx]
+      let d = make_rev_delta(e)
+      let deltas = list_push(deltas, d)
+      let acc_hash = hash_pair(acc_hash, d.entry_hash)
+    }
+  }
+  return Option::Some(DiffStream {
+    from_pos: from_pos,
+    to_pos: to_pos,
+    deltas: deltas,
+    stream_hash: acc_hash,
+  })
+}
+
+// ── Seeking by Tick (Binary Search) & Hash ─────────────────────────────────
+
+/// Seek cursor to the entry matching `target_tick` (position `idx + 1`), or position `0` for tick `0`.
+pub fn seek_tick(cursor: ReplayCursor, target_tick: Int) : Option<SeekOutcome> {
+  if target_tick < 0 {
+    return Option::None
+  }
+  let n = cursor.log.entries.len()
+  if target_tick == 0 {
+    let st_opt = stream_diff_range(cursor.log, cursor.pos, 0)
+    return match st_opt {
+      Option::Some(st) => Option::Some(SeekOutcome {
+        cursor: ReplayCursor { log: cursor.log, pos: 0, bookmarks: cursor.bookmarks },
+        stream: st,
+      }),
+      Option::None => Option::None,
+    }
+  }
+  let lo = 0
+  let hi = n - 1
+  let found = -1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    let t = cursor.log.entries[mid].tick
+    if t == target_tick {
+      let found = mid
+      let lo = hi + 1
+    } else if t < target_tick {
+      let lo = mid + 1
+    } else {
+      let hi = mid - 1
+    }
+  }
+  if found < 0 {
+    return Option::None
+  }
+  let target_pos = found + 1
+  let st_opt = stream_diff_range(cursor.log, cursor.pos, target_pos)
+  return match st_opt {
+    Option::Some(st) => Option::Some(SeekOutcome {
+      cursor: ReplayCursor { log: cursor.log, pos: target_pos, bookmarks: cursor.bookmarks },
+      stream: st,
+    }),
+    Option::None => Option::None,
+  }
+}
+
+/// Seek cursor to the entry with `entry_hash` (position `idx + 1`).
+pub fn seek_hash(cursor: ReplayCursor, target_hash: String) : Option<SeekOutcome> {
+  let n = cursor.log.entries.len()
+  let found = -1
+  for i in 0..n {
+    if cursor.log.entries[i].entry_hash == target_hash {
+      let found = i
+    }
+  }
+  if found < 0 {
+    return Option::None
+  }
+  let target_pos = found + 1
+  let st_opt = stream_diff_range(cursor.log, cursor.pos, target_pos)
+  return match st_opt {
+    Option::Some(st) => Option::Some(SeekOutcome {
+      cursor: ReplayCursor { log: cursor.log, pos: target_pos, bookmarks: cursor.bookmarks },
+      stream: st,
+    }),
+    Option::None => Option::None,
+  }
+}
+
+// ── Bookmark Pool Management ───────────────────────────────────────────────
+
+pub fn bookmark_set(cursor: ReplayCursor, name: String) : Option<ReplayCursor> {
+  if name.len() == 0 {
+    return Option::None
+  }
+  let cur_tick = cursor_tick(cursor)
+  let cur_hash = cursor.log.head_hash
+  if cursor.pos > 0 {
+    if cursor.pos <= cursor.log.entries.len() {
+      let cur_hash = cursor.log.entries[cursor.pos - 1].entry_hash
+    }
+  } else {
+    let cur_hash = blake3_str("replay-genesis")
+  }
+  let bm = Bookmark {
+    name: name,
+    pos: cursor.pos,
+    tick: cur_tick,
+    entry_hash: cur_hash,
+  }
+  let next_bms : List<Bookmark> = []
+  let replaced = false
+  for i in 0..cursor.bookmarks.len() {
+    let existing = cursor.bookmarks[i]
+    if existing.name == name {
+      let next_bms = list_push(next_bms, bm)
+      let replaced = true
+    } else {
+      let next_bms = list_push(next_bms, existing)
+    }
+  }
+  if !replaced {
+    let next_bms = list_push(next_bms, bm)
+  }
+  return Option::Some(ReplayCursor {
+    log: cursor.log,
+    pos: cursor.pos,
+    bookmarks: next_bms,
+  })
+}
+
+pub fn bookmark_get(cursor: ReplayCursor, name: String) : Option<Bookmark> {
+  for i in 0..cursor.bookmarks.len() {
+    if cursor.bookmarks[i].name == name {
+      return Option::Some(cursor.bookmarks[i])
+    }
+  }
+  return Option::None
+}
+
+pub fn bookmark_jump(cursor: ReplayCursor, name: String) : Option<SeekOutcome> {
+  let bm_opt = bookmark_get(cursor, name)
+  let bm = match bm_opt {
+    Option::Some(b) => b,
+    Option::None => Bookmark { name: "", pos: -1, tick: -1, entry_hash: "" },
+  }
+  if bm.pos < 0 || bm.pos > cursor.log.entries.len() {
+    return Option::None
+  }
+  let st_opt = stream_diff_range(cursor.log, cursor.pos, bm.pos)
+  return match st_opt {
+    Option::Some(st) => Option::Some(SeekOutcome {
+      cursor: ReplayCursor { log: cursor.log, pos: bm.pos, bookmarks: cursor.bookmarks },
+      stream: st,
+    }),
+    Option::None => Option::None,
+  }
+}
+
+pub fn bookmark_remove(cursor: ReplayCursor, name: String) : Option<ReplayCursor> {
+  let next_bms : List<Bookmark> = []
+  let found = false
+  for i in 0..cursor.bookmarks.len() {
+    let existing = cursor.bookmarks[i]
+    if existing.name == name {
+      let found = true
+    } else {
+      let next_bms = list_push(next_bms, existing)
+    }
+  }
+  if !found {
+    return Option::None
+  }
+  return Option::Some(ReplayCursor {
+    log: cursor.log,
+    pos: cursor.pos,
+    bookmarks: next_bms,
+  })
+}
+
+// ── Snapshot Application for Differential Verification ─────────────────────
+
+fn kv_set(snap: KvSnapshot, key: String, val: String) : KvSnapshot {
+  let keys = snap.keys
+  let vals = snap.vals
+  for i in 0..keys.len() {
+    if keys[i] == key {
+      let next_vals = list_set(vals, i, val)
+      return KvSnapshot { keys: keys, vals: next_vals }
+    }
+  }
+  return KvSnapshot {
+    keys: list_push(keys, key),
+    vals: list_push(vals, val),
+  }
+}
+
+pub fn kv_get(snap: KvSnapshot, key: String) : String {
+  for i in 0..snap.keys.len() {
+    if snap.keys[i] == key {
+      return snap.vals[i]
+    }
+  }
+  return ""
+}
+
+pub fn apply_diff_stream(snap: KvSnapshot, stream: DiffStream) : KvSnapshot {
+  let cur = snap
+  for i in 0..stream.deltas.len() {
+    let d = stream.deltas[i]
+    let cur = kv_set(cur, d.key, d.to_val)
+  }
+  return cur
+}

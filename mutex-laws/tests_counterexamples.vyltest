@@ -1,0 +1,79 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/mutex-laws`.
+
+use std::state_machine
+use std::graph
+use src::lib
+
+branch adversarial_two_holders_in_cs() {
+  commit ~> HoldersInCritical(t + 1) = 2
+  revert ~> HoldersInCritical(t + 1) = 0
+}
+
+branch adversarial_deadlock_cycle() {
+  commit ~> WaitGraphCycles(t + 1) = 1
+  revert ~> WaitGraphCycles(t + 1) = 0
+}
+
+branch adversarial_reader_writer_collision() {
+  commit ~> ActiveWriters(t + 1) = 1
+  commit ~> ActiveReaders(t + 1) = 2
+  revert ~> ActiveWriters(t + 1) = 0
+  revert ~> ActiveReaders(t + 1) = 0
+}
+
+test pruned_adversarial_mutex_branches {
+  adversarial_two_holders_in_cs()
+  assert HoldersInCritical(1) == 0
+  adversarial_deadlock_cycle()
+  assert WaitGraphCycles(2) == 0
+  adversarial_reader_writer_collision()
+  assert ActiveWriters(3) == 0
+  assert ActiveReaders(3) == 0
+}
+
+test counterexamples_deadlock_hierarchy_and_rwlock {
+  // Wait-for cycle T1 -> T2 -> T1
+  let cyclic = [
+    LockEdge { from_node: "T1", to_node: "T2" },
+    LockEdge { from_node: "T2", to_node: "T1" },
+  ]
+  assert !graph_edges_acyclic(cyclic)
+
+  // Lock hierarchy inversion: holding rank 5, trying to acquire rank 3
+  assert !lock_hierarchy_acquisition_valid([1, 5], 3)
+
+  // Reentrant acquire by wrong thread or exceeding max_depth
+  let rm = ReentrantMutexState { owner_id: 7, depth: 4, max_depth: 4 }
+  assert !reentrant_acquire_valid(rm, 7)
+  assert !reentrant_acquire_valid(ReentrantMutexState { owner_id: 7, depth: 1, max_depth: 4 }, 9)
+
+  // Starvation & livelock bound violations
+  assert !wait_ticket_bounded(WaitTicket {
+    thread_id: 2,
+    wait_ticks: 51,
+    max_wait_bound: 50,
+    spin_count: 5,
+    max_spin_bound: 100,
+  })
+  assert !wait_ticket_bounded(WaitTicket {
+    thread_id: 3,
+    wait_ticks: 5,
+    max_wait_bound: 50,
+    spin_count: 101,
+    max_spin_bound: 100,
+  })
+
+  // Writer + reader simultaneous & writer-preference blocking
+  assert !rwlock_invariant_valid(RwLockState {
+    active_readers: 1,
+    active_writers: 1,
+    waiting_writers: 0,
+    max_readers: 8,
+  })
+  assert !rwlock_can_acquire_read(RwLockState {
+    active_readers: 1,
+    active_writers: 0,
+    waiting_writers: 1,
+    max_readers: 8,
+  })
+}

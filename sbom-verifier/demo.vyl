@@ -1,0 +1,33 @@
+use std::collections
+use src::lib
+
+fn run_demo() : Bool {
+  let doc = new_sbom_document("sbom-2026-01", "CycloneDX", "1.5", "pkg:veyll/app@1.0.0")
+  let doc = add_component(doc, SbomComponent {
+    purl: "pkg:veyll/app@1.0.0",
+    name: "app",
+    version: "1.0.0",
+    license_id: "Apache-2.0",
+    checksum_sha256: "sha256:aaa111",
+    provenance_verified: true,
+    slsa_level: 3,
+  })
+  let doc = add_component(doc, SbomComponent {
+    purl: "pkg:veyll/json@2.1.0",
+    name: "json",
+    version: "2.1.0",
+    license_id: "MIT",
+    checksum_sha256: "sha256:bbb222",
+    provenance_verified: true,
+    slsa_level: 2,
+  })
+  let doc = add_dependency_edge(doc, "pkg:veyll/app@1.0.0", "pkg:veyll/json@2.1.0", "runtime")
+
+  let policy = default_license_policy(2)
+  let report = verify_sbom(doc, policy)
+  return report.passed && report.reachable_count == 2
+}
+
+fn main() {
+  assert(run_demo())
+}

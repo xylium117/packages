@@ -1,0 +1,53 @@
+/// Demo for `@veyll/treasury-ops`: cash pooling, FX hedging, liquidity forecast, and rail routing.
+
+use src::lib
+
+test demo_treasury_ops {
+  let accounts: List<TreasuryAccount> = [
+  TreasuryAccount {
+    account_id: "OPER-US-01",
+    currency: "USD",
+    role: AccountRole::SweepSource,
+    balance_cents: 850000,
+    min_buffer_cents: 100000,
+  },
+  TreasuryAccount {
+    account_id: "OPER-EU-01",
+    currency: "USD",
+    role: AccountRole::SweepSource,
+    balance_cents: 420000,
+    min_buffer_cents: 100000,
+  },
+  TreasuryAccount {
+    account_id: "CONC-HQ-00",
+    currency: "USD",
+    role: AccountRole::Concentration,
+    balance_cents: 500000,
+    min_buffer_cents: 250000,
+  },
+  ]
+
+  let rules: List<SweepRule> = [
+  SweepRule { source_idx: 0, target_idx: 2, target_min_cents: 250000, max_sweep_cents: 600000, priority: 1 },
+  SweepRule { source_idx: 1, target_idx: 2, target_min_cents: 250000, max_sweep_cents: 500000, priority: 2 },
+  ]
+
+  let transfers = compute_sweep_transfers(accounts, rules)
+  let pooled = apply_pool_concentration(accounts, rules, transfers)
+  let conserved = verify_pool_conservation(accounts, pooled)
+  assert conserved
+  assert pooled[2].balance_cents == 1420000
+
+  let hedges = schedule_fx_hedges([1000000, 500000], [14, 120], 7500, 180)
+  assert hedges[0].hedged_notional_cents == 750000
+
+  let forecast = forecast_liquidity_horizon(500000, [200000, 100000], [150000, 300000], 100000)
+  assert forecast[1].closing_cents == 350000
+
+  let rails: List<PaymentRailSpec> = [
+  PaymentRailSpec { rail: PaymentRail::ACH, daily_cap_cents: 500000, used_cents: 100000, fee_bps: 1, fixed_fee_cents: 25, supports_urgent: false },
+  PaymentRailSpec { rail: PaymentRail::Fedwire, daily_cap_cents: 2000000, used_cents: 0, fee_bps: 5, fixed_fee_cents: 1500, supports_urgent: true },
+  ]
+  let allocs = route_payment_across_rails(600000, false, rails)
+  assert allocs.len() == 2
+}

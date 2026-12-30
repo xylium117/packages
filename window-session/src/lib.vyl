@@ -1,0 +1,308 @@
+/// `@veyll/window-session` — Inactivity-Gap Sessionizer (Strand).
+
+use std::time
+use std::collections
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state OpenSessions(t) : Int = 0
+state ClosedSessions(t) : Int = 0
+state MergedSessions(t) : Int = 0
+state SpeculativeFires(t) : Int = 0
+
+constraint OpenSessionsNonNegative {
+  forall t: OpenSessions(t) >= 0
+}
+
+constraint ClosedSessionsNonNegative {
+  forall t: ClosedSessions(t) >= 0
+}
+
+constraint MergedNonNegative {
+  forall t: MergedSessions(t) >= 0
+}
+
+constraint SpeculativeNonNegative {
+  forall t: SpeculativeFires(t) >= 0
+}
+
+branch create_session_state(delta: Int) {
+  commit ~> OpenSessions(t + 1) = OpenSessions(t) + delta
+  revert ~> OpenSessions(t + 1) = OpenSessions(t)
+}
+
+branch close_session_state(delta: Int) {
+  commit ~> ClosedSessions(t + 1) = ClosedSessions(t) + delta
+  revert ~> ClosedSessions(t + 1) = ClosedSessions(t)
+}
+
+branch merge_session_state(delta: Int) {
+  commit ~> MergedSessions(t + 1) = MergedSessions(t) + delta
+  revert ~> MergedSessions(t + 1) = MergedSessions(t)
+}
+
+branch speculative_fire_state(delta: Int) {
+  commit ~> SpeculativeFires(t + 1) = SpeculativeFires(t) + delta
+  revert ~> SpeculativeFires(t + 1) = SpeculativeFires(t)
+}
+
+// ── Data Types ─────────────────────────────────────────────────────────────
+
+pub struct SessionWindow {
+  key_id: Int,
+  start_ms: Int,
+  end_ms: Int,
+  last_event_ms: Int,
+  event_count: Int,
+  sum_val: Int,
+  min_val: Int,
+  max_val: Int,
+  speculative_count: Int,
+  last_speculative_events: Int,
+}
+
+pub struct ClosedSession {
+  key_id: Int,
+  start_ms: Int,
+  end_ms: Int,
+  event_count: Int,
+  sum_val: Int,
+  min_val: Int,
+  max_val: Int,
+  is_speculative: Bool,
+}
+
+pub struct Sessionizer {
+  gap_ms: Int,
+  max_session_ms: Int,
+  early_trigger_count: Int,
+  sessions: List<SessionWindow>,
+  closed: List<ClosedSession>,
+  speculative_emissions: List<ClosedSession>,
+}
+
+pub fn new_sessionizer(gap_ms: Int, max_session_ms: Int, early_trigger_count: Int) : Sessionizer {
+  let g = clamp_int(gap_ms, 1, 86400000)
+  let m = clamp_int(max_session_ms, g, 864000000)
+  let e = clamp_int(early_trigger_count, 0, 1000000)
+  return Sessionizer {
+    gap_ms: g,
+    max_session_ms: m,
+    early_trigger_count: e,
+    sessions: [],
+    closed: [],
+    speculative_emissions: [],
+  }
+}
+
+fn sort_sessions(xs: List<SessionWindow>) : List<SessionWindow> {
+  let res = xs
+  let n = res.len()
+  let i = 1
+  while i < n {
+    let key = res[i]
+    let j = i - 1
+    let moving = true
+    while moving {
+      if j < 0 {
+        let moving = false
+      } else {
+        let cur = res[j]
+        let swap = false
+        if cur.key_id > key.key_id {
+          let swap = true
+        } else {
+          if cur.key_id == key.key_id {
+            if cur.start_ms > key.start_ms {
+              let swap = true
+            }
+          }
+        }
+        if swap {
+          let res = list_set(res, j + 1, cur)
+          let j = j - 1
+        } else {
+          let moving = false
+        }
+      }
+    }
+    let res = list_set(res, j + 1, key)
+    let i = i + 1
+  }
+  return res
+}
+
+fn merge_two_sessions(a: SessionWindow, b: SessionWindow) : SessionWindow {
+  let s_ms = a.start_ms
+  if b.start_ms < s_ms {
+    let s_ms = b.start_ms
+  }
+  let e_ms = a.end_ms
+  if b.end_ms > e_ms {
+    let e_ms = b.end_ms
+  }
+  let last_ev = a.last_event_ms
+  if b.last_event_ms > last_ev {
+    let last_ev = b.last_event_ms
+  }
+  let mn = a.min_val
+  if b.min_val < mn {
+    let mn = b.min_val
+  }
+  let mx = a.max_val
+  if b.max_val > mx {
+    let mx = b.max_val
+  }
+  return SessionWindow {
+    key_id: a.key_id,
+    start_ms: s_ms,
+    end_ms: e_ms,
+    last_event_ms: last_ev,
+    event_count: a.event_count + b.event_count,
+    sum_val: a.sum_val + b.sum_val,
+    min_val: mn,
+    max_val: mx,
+    speculative_count: a.speculative_count + b.speculative_count,
+    last_speculative_events: a.last_speculative_events + b.last_speculative_events,
+  }
+}
+
+pub fn ingest(sz: Sessionizer, key_id: Int, ts_ms: Int, value: Int) : Sessionizer {
+  let proto_end = ts_ms + sz.gap_ms
+  let proto = SessionWindow {
+    key_id: key_id,
+    start_ms: ts_ms,
+    end_ms: proto_end,
+    last_event_ms: ts_ms,
+    event_count: 1,
+    sum_val: value,
+    min_val: value,
+    max_val: value,
+    speculative_count: 0,
+    last_speculative_events: 0,
+  }
+
+  let combined = sort_sessions(list_push(sz.sessions, proto))
+
+  let merged_list : List<SessionWindow> = []
+  let n = combined.len()
+  for i in 0..n {
+    let cur = combined[i]
+    let m_len = merged_list.len()
+    if m_len == 0 {
+      let merged_list = list_push(merged_list, cur)
+    } else {
+      let prev = merged_list[m_len - 1]
+      let can_merge = false
+      if prev.key_id == cur.key_id {
+        if prev.end_ms >= cur.start_ms {
+          let cand_end = prev.end_ms
+          if cur.end_ms > cand_end {
+            let cand_end = cur.end_ms
+          }
+          if cand_end - prev.start_ms <= sz.max_session_ms {
+            let can_merge = true
+          }
+        }
+      }
+      if can_merge {
+        let m = merge_two_sessions(prev, cur)
+        let merged_list = list_set(merged_list, m_len - 1, m)
+      } else {
+        let capped_cur = cur
+        if capped_cur.end_ms - capped_cur.start_ms > sz.max_session_ms {
+          let capped_cur = SessionWindow {
+            key_id: cur.key_id,
+            start_ms: cur.start_ms,
+            end_ms: cur.start_ms + sz.max_session_ms,
+            last_event_ms: cur.last_event_ms,
+            event_count: cur.event_count,
+            sum_val: cur.sum_val,
+            min_val: cur.min_val,
+            max_val: cur.max_val,
+            speculative_count: cur.speculative_count,
+            last_speculative_events: cur.last_speculative_events,
+          }
+        }
+        let merged_list = list_push(merged_list, capped_cur)
+      }
+    }
+  }
+
+  let next_spec = sz.speculative_emissions
+  if sz.early_trigger_count > 0 {
+    let m2_len = merged_list.len()
+    for k in 0..m2_len {
+      let s = merged_list[k]
+      if s.event_count - s.last_speculative_events >= sz.early_trigger_count {
+        let snap = ClosedSession {
+          key_id: s.key_id,
+          start_ms: s.start_ms,
+          end_ms: s.end_ms,
+          event_count: s.event_count,
+          sum_val: s.sum_val,
+          min_val: s.min_val,
+          max_val: s.max_val,
+          is_speculative: true,
+        }
+        let next_spec = list_push(next_spec, snap)
+        let upd = SessionWindow {
+          key_id: s.key_id,
+          start_ms: s.start_ms,
+          end_ms: s.end_ms,
+          last_event_ms: s.last_event_ms,
+          event_count: s.event_count,
+          sum_val: s.sum_val,
+          min_val: s.min_val,
+          max_val: s.max_val,
+          speculative_count: s.speculative_count + 1,
+          last_speculative_events: s.event_count,
+        }
+        let merged_list = list_set(merged_list, k, upd)
+      }
+    }
+  }
+
+  return Sessionizer {
+    gap_ms: sz.gap_ms,
+    max_session_ms: sz.max_session_ms,
+    early_trigger_count: sz.early_trigger_count,
+    sessions: merged_list,
+    closed: sz.closed,
+    speculative_emissions: next_spec,
+  }
+}
+
+pub fn evict_watermark(sz: Sessionizer, watermark_ms: Int) : Sessionizer {
+  let kept : List<SessionWindow> = []
+  let next_closed = sz.closed
+
+  let n = sz.sessions.len()
+  for i in 0..n {
+    let s = sz.sessions[i]
+    if s.end_ms <= watermark_ms {
+      let cs = ClosedSession {
+        key_id: s.key_id,
+        start_ms: s.start_ms,
+        end_ms: s.end_ms,
+        event_count: s.event_count,
+        sum_val: s.sum_val,
+        min_val: s.min_val,
+        max_val: s.max_val,
+        is_speculative: false,
+      }
+      let next_closed = list_push(next_closed, cs)
+    } else {
+      let kept = list_push(kept, s)
+    }
+  }
+
+  return Sessionizer {
+    gap_ms: sz.gap_ms,
+    max_session_ms: sz.max_session_ms,
+    early_trigger_count: sz.early_trigger_count,
+    sessions: kept,
+    closed: next_closed,
+    speculative_emissions: sz.speculative_emissions,
+  }
+}

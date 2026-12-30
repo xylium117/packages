@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "source_file": "src/lib.vyl",
+  "trace_blake3": "0x5b92a8b5faefc19f02480dd21dea632759a8a6cc70a51a417bd5d2f0f01aff54",
+  "timeline_id": 3,
+  "tick": 0,
+  "key": "MaxDeltaVMps",
+  "value": {
+    "Int": 12000
+  },
+  "root_hash": "0xde3be91a64d66d56ed58f62dd6cfc0efc2238b33aabb9238956aa87a2e9d4b8e",
+  "proof": {
+    "key": "MaxDeltaVMps",
+    "siblings": [
+      [
+        false,
+        0,
+        [
+          17,
+          113,
+          132,
+          86,
+          130,
+          45,
+          101,
+          212,
+          211,
+          238,
+          196,
+          224,
+          254,
+          66,
+          200,
+          187,
+          252,
+          227,
+          220,
+          119,
+          206,
+          35,
+          210,
+          67,
+          39,
+          189,
+          35,
+          36,
+          224,
+          51,
+          18,
+          227
+        ]
+      ]
+    ]
+  },
+  "attestation_hash": "0x1fe59c5e5050642dec66d0d243875a7dbd566d764b692b667d22ac0c070cf2ed"
+}

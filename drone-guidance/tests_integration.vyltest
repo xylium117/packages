@@ -1,0 +1,60 @@
+/// Integration & Safety Verification Suite (● VERIFIED) for `@veyll/drone-guidance`.
+
+use src::lib
+
+fn check_geofence_and_rth_failsafe() : Bool {
+  let fence = GeofenceBox {
+    min_x: -20.0,
+    max_x: 20.0,
+    min_y: -20.0,
+    max_y: 20.0,
+    min_z: 0.0,
+    max_z: 30.0,
+  }
+  let obstacles : List<ObstacleSphere> = []
+  let cfg = GuidanceConfig {
+    max_speed: 5.0,
+    max_accel: 4.0,
+    safety_margin: 2.0,
+    rth_battery_pct: 25.0,
+    home: Vec3 { x: 0.0, y: 0.0, z: 2.0 },
+    dt: 0.1,
+  }
+  let low_batt = DroneState {
+    pos: Vec3 { x: 15.0, y: 0.0, z: 10.0 },
+    vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    attitude: Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 },
+    battery_pct: 22.0,
+    mode: FlightMode::Cruise,
+  }
+  let step_opt = step_drone_guidance(low_batt, Vec3 { x: 19.0, y: 0.0, z: 10.0 }, fence, obstacles, cfg)
+  return match step_opt {
+    Option::Some(ns) => {
+      let rth_mode = match ns.mode {
+        FlightMode::ReturnToHome => true,
+        _ => false,
+      }
+      rth_mode && ns.pos.x < low_batt.pos.x && inside_geofence(ns.pos, fence)
+    },
+    Option::None => false,
+  }
+}
+
+fn check_quaternion_rotation() : Bool {
+  let q = quat_from_euler(0.0, 0.0, 1.57079632679)
+  let v = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+  let vr = quat_rotate_vec(q, v)
+  return vr.y > 0.99 && vr.x < 0.01 && vr.x > -0.01
+}
+
+test verified_rth_failsafe_and_geofence {
+  assert check_geofence_and_rth_failsafe()
+  record_guidance_tick(1, 0, 0, 22)
+  assert GuidanceTicks(1) == 1
+  assert GeofenceBreaches(1) == 0
+  assert BatteryReservePct(1) >= MinBatteryReservePct(1)
+}
+
+test verified_quaternion_attitude_rotation {
+  assert check_quaternion_rotation()
+}

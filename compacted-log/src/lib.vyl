@@ -1,0 +1,483 @@
+/// `@veyll/compacted-log` — Key-Compacted Append-Only Log Engine (Strand).
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state HeadOffset(t) : Int = 0
+state SegmentCount(t) : Int = 1
+state ActiveSegment(t) : Int = 0
+state TotalBytes(t) : Int = 0
+state RetentionMs(t) : Int = 60000
+
+constraint MonotonicOffsets {
+  forall t: HeadOffset(t) >= 0
+}
+
+constraint ValidActiveSegment {
+  forall t: ActiveSegment(t) >= 0 && ActiveSegment(t) < SegmentCount(t)
+}
+
+constraint BoundedTombstoneRetention {
+  forall t: RetentionMs(t) >= 0
+}
+
+constraint NonNegativeBytes {
+  forall t: TotalBytes(t) >= 0
+}
+
+branch append_record(entry_bytes: Int) {
+  commit ~> HeadOffset(t + 1) = HeadOffset(t) + 1
+  commit ~> TotalBytes(t + 1) = TotalBytes(t) + entry_bytes
+  revert ~> HeadOffset(t + 1) = HeadOffset(t)
+  revert ~> TotalBytes(t + 1) = TotalBytes(t)
+}
+
+branch rotate_segment() {
+  commit ~> SegmentCount(t + 1) = SegmentCount(t) + 1
+  commit ~> ActiveSegment(t + 1) = SegmentCount(t)
+  revert ~> SegmentCount(t + 1) = SegmentCount(t)
+  revert ~> ActiveSegment(t + 1) = ActiveSegment(t)
+}
+
+// ── Data Structures ────────────────────────────────────────────────────────
+
+pub enum RecordKind {
+  Value,
+  Tombstone,
+}
+
+pub struct LogRecord {
+  offset: Int,
+  key: String,
+  value: String,
+  kind: RecordKind,
+  timestamp_ms: Int,
+  checksum: String,
+}
+
+pub struct SparseIndexEntry {
+  offset: Int,
+  byte_pos: Int,
+  record_idx: Int,
+}
+
+pub struct Segment {
+  id: Int,
+  base_offset: Int,
+  max_bytes: Int,
+  byte_size: Int,
+  records: List<LogRecord>,
+  sparse_index: List<SparseIndexEntry>,
+  index_interval_bytes: Int,
+  bytes_since_index: Int,
+  sealed: Bool,
+}
+
+pub struct CompactedLog {
+  segments: List<Segment>,
+  active_idx: Int,
+  next_offset: Int,
+  max_segment_bytes: Int,
+  index_interval_bytes: Int,
+  tombstone_retention_ms: Int,
+  total_bytes: Int,
+  corrupt_tail_trimmed: Int,
+}
+
+pub struct CompactionStats {
+  records_before: Int,
+  records_after: Int,
+  tombstones_dropped: Int,
+  bytes_reclaimed: Int,
+}
+
+// ── Checksum & Sizing Helpers ──────────────────────────────────────────────
+
+pub fn compute_record_checksum(offset: Int, key: String, value: String, kind: RecordKind, timestamp_ms: Int) : String {
+  let kind_tag = match kind {
+    RecordKind::Value => 1,
+    RecordKind::Tombstone => 2,
+  }
+  return hash_state((offset, key, value, kind_tag, timestamp_ms))
+}
+
+pub fn verify_record(rec: LogRecord) : Bool {
+  let expected = compute_record_checksum(rec.offset, rec.key, rec.value, rec.kind, rec.timestamp_ms)
+  return rec.checksum == expected
+}
+
+pub fn estimate_record_bytes(key: String, value: String) : Int {
+  return 32 + key.len() + value.len()
+}
+
+pub fn new_segment(id: Int, base_offset: Int, max_bytes: Int, index_interval_bytes: Int) : Segment {
+  return Segment {
+    id: id,
+    base_offset: base_offset,
+    max_bytes: max_bytes,
+    byte_size: 0,
+    records: [],
+    sparse_index: [],
+    index_interval_bytes: index_interval_bytes,
+    bytes_since_index: index_interval_bytes,
+    sealed: false,
+  }
+}
+
+pub fn new_compacted_log(max_segment_bytes: Int, index_interval_bytes: Int, tombstone_retention_ms: Int) : CompactedLog {
+  let safe_seg_bytes = clamp_int(max_segment_bytes, 64, 1073741824)
+  let safe_idx_bytes = clamp_int(index_interval_bytes, 16, safe_seg_bytes)
+  let safe_retention = tombstone_retention_ms
+  if safe_retention < 0 {
+    let safe_retention = 0
+  }
+  let first_seg = new_segment(0, 0, safe_seg_bytes, safe_idx_bytes)
+  return CompactedLog {
+    segments: [first_seg],
+    active_idx: 0,
+    next_offset: 0,
+    max_segment_bytes: safe_seg_bytes,
+    index_interval_bytes: safe_idx_bytes,
+    tombstone_retention_ms: safe_retention,
+    total_bytes: 0,
+    corrupt_tail_trimmed: 0,
+  }
+}
+
+fn append_to_segment(seg: Segment, rec: LogRecord) : Segment {
+  let rec_bytes = estimate_record_bytes(rec.key, rec.value)
+  let rec_idx = seg.records.len()
+  let byte_pos = seg.byte_size
+  let next_records = list_push(seg.records, rec)
+
+  let next_index = seg.sparse_index
+  let next_since = seg.bytes_since_index + rec_bytes
+  if seg.bytes_since_index >= seg.index_interval_bytes {
+    let entry = SparseIndexEntry {
+      offset: rec.offset,
+      byte_pos: byte_pos,
+      record_idx: rec_idx,
+    }
+    let next_index = list_push(next_index, entry)
+    let next_since = 0
+  }
+
+  return Segment {
+    id: seg.id,
+    base_offset: seg.base_offset,
+    max_bytes: seg.max_bytes,
+    byte_size: seg.byte_size + rec_bytes,
+    records: next_records,
+    sparse_index: next_index,
+    index_interval_bytes: seg.index_interval_bytes,
+    bytes_since_index: next_since,
+    sealed: seg.sealed,
+  }
+}
+
+// ── Append & Segment Rotation ──────────────────────────────────────────────
+
+pub fn append_entry(log: CompactedLog, key: String, value: String, kind: RecordKind, timestamp_ms: Int) : CompactedLog {
+  let entry_bytes = estimate_record_bytes(key, value)
+  let active = log.segments[log.active_idx]
+  let segs = log.segments
+  let cur_idx = log.active_idx
+
+  if active.byte_size > 0 {
+    if active.byte_size + entry_bytes > active.max_bytes {
+      let sealed_seg = Segment {
+        id: active.id,
+        base_offset: active.base_offset,
+        max_bytes: active.max_bytes,
+        byte_size: active.byte_size,
+        records: active.records,
+        sparse_index: active.sparse_index,
+        index_interval_bytes: active.index_interval_bytes,
+        bytes_since_index: active.bytes_since_index,
+        sealed: true,
+      }
+      let segs = list_set(segs, cur_idx, sealed_seg)
+      let next_seg = new_segment(segs.len(), log.next_offset, log.max_segment_bytes, log.index_interval_bytes)
+      let segs = list_push(segs, next_seg)
+      let cur_idx = segs.len() - 1
+    }
+  }
+
+  let csum = compute_record_checksum(log.next_offset, key, value, kind, timestamp_ms)
+  let rec = LogRecord {
+    offset: log.next_offset,
+    key: key,
+    value: value,
+    kind: kind,
+    timestamp_ms: timestamp_ms,
+    checksum: csum,
+  }
+
+  let updated_seg = append_to_segment(segs[cur_idx], rec)
+  let segs = list_set(segs, cur_idx, updated_seg)
+
+  return CompactedLog {
+    segments: segs,
+    active_idx: cur_idx,
+    next_offset: log.next_offset + 1,
+    max_segment_bytes: log.max_segment_bytes,
+    index_interval_bytes: log.index_interval_bytes,
+    tombstone_retention_ms: log.tombstone_retention_ms,
+    total_bytes: log.total_bytes + entry_bytes,
+    corrupt_tail_trimmed: log.corrupt_tail_trimmed,
+  }
+}
+
+pub fn append_kv(log: CompactedLog, key: String, value: String, timestamp_ms: Int) : CompactedLog {
+  return append_entry(log, key, value, RecordKind::Value, timestamp_ms)
+}
+
+pub fn append_tombstone(log: CompactedLog, key: String, timestamp_ms: Int) : CompactedLog {
+  return append_entry(log, key, "", RecordKind::Tombstone, timestamp_ms)
+}
+
+// ── Sparse Index Lookup & Key Scan ─────────────────────────────────────────
+
+fn find_start_record_idx(sparse_index: List<SparseIndexEntry>, target_offset: Int) : Int {
+  let n = sparse_index.len()
+  if n == 0 {
+    return 0
+  }
+  let lo = 0
+  let hi = n - 1
+  let best = 0
+  while lo <= hi {
+    let mid = lo + ((hi - lo) / 2)
+    let entry = sparse_index[mid]
+    if entry.offset <= target_offset {
+      let best = entry.record_idx
+      let lo = mid + 1
+    } else {
+      if mid == 0 {
+        return best
+      }
+      let hi = mid - 1
+    }
+  }
+  return best
+}
+
+pub fn lookup_offset(log: CompactedLog, target_offset: Int) : Option<LogRecord> {
+  let num_segs = log.segments.len()
+  for s in 0..num_segs {
+    let seg = log.segments[s]
+    let rec_count = seg.records.len()
+    if rec_count > 0 {
+      let last_rec = seg.records[rec_count - 1]
+      if target_offset >= seg.base_offset && target_offset <= last_rec.offset {
+        let idx = find_start_record_idx(seg.sparse_index, target_offset)
+        while idx < rec_count {
+          let rec = seg.records[idx]
+          if rec.offset == target_offset {
+            return Option::Some(rec)
+          }
+          if rec.offset > target_offset {
+            return Option::None
+          }
+          let idx = idx + 1
+        }
+        return Option::None
+      }
+    }
+  }
+  return Option::None
+}
+
+pub fn lookup_key(log: CompactedLog, key: String) : Option<LogRecord> {
+  let s = log.segments.len() - 1
+  while s >= 0 {
+    let seg = log.segments[s]
+    let r = seg.records.len() - 1
+    while r >= 0 {
+      let rec = seg.records[r]
+      if rec.key == key {
+        let is_val = match rec.kind {
+          RecordKind::Value => true,
+          RecordKind::Tombstone => false,
+        }
+        if is_val {
+          return Option::Some(rec)
+        } else {
+          return Option::None
+        }
+      }
+      let r = r - 1
+    }
+    let s = s - 1
+  }
+  return Option::None
+}
+
+// ── Crash-Safe Recovery ────────────────────────────────────────────────────
+
+pub fn recover_log(log: CompactedLog) : CompactedLog {
+  let num_segs = log.segments.len()
+  let recovered_segs : List<Segment> = []
+  let trimmed_total = log.corrupt_tail_trimmed
+  let total_bytes = 0
+  let max_seen_offset = -1
+
+  for s in 0..num_segs {
+    let seg = log.segments[s]
+    let rec_count = seg.records.len()
+    let rebuilt = new_segment(seg.id, seg.base_offset, seg.max_bytes, seg.index_interval_bytes)
+    let hit_corrupt = false
+    for r in 0..rec_count {
+      if !hit_corrupt {
+        let rec = seg.records[r]
+        let valid_csum = verify_record(rec)
+        let valid_off = rec.offset > max_seen_offset
+        if valid_csum && valid_off {
+          let rebuilt = append_to_segment(rebuilt, rec)
+          let max_seen_offset = rec.offset
+        } else {
+          let hit_corrupt = true
+          let trimmed_total = trimmed_total + (rec_count - r)
+        }
+      }
+    }
+    let total_bytes = total_bytes + rebuilt.byte_size
+    let final_seg = Segment {
+      id: rebuilt.id,
+      base_offset: rebuilt.base_offset,
+      max_bytes: rebuilt.max_bytes,
+      byte_size: rebuilt.byte_size,
+      records: rebuilt.records,
+      sparse_index: rebuilt.sparse_index,
+      index_interval_bytes: rebuilt.index_interval_bytes,
+      bytes_since_index: rebuilt.bytes_since_index,
+      sealed: seg.sealed,
+    }
+    let recovered_segs = list_push(recovered_segs, final_seg)
+  }
+
+  return CompactedLog {
+    segments: recovered_segs,
+    active_idx: recovered_segs.len() - 1,
+    next_offset: max_seen_offset + 1,
+    max_segment_bytes: log.max_segment_bytes,
+    index_interval_bytes: log.index_interval_bytes,
+    tombstone_retention_ms: log.tombstone_retention_ms,
+    total_bytes: total_bytes,
+    corrupt_tail_trimmed: trimmed_total,
+  }
+}
+
+// ── Key Compaction & Tombstone Retention ───────────────────────────────────
+
+fn contains_key(keys: List<String>, target: String) : Bool {
+  let n = keys.len()
+  for i in 0..n {
+    if keys[i] == target {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn count_total_records(log: CompactedLog) : Int {
+  let total = 0
+  let num_segs = log.segments.len()
+  for s in 0..num_segs {
+    let total = total + log.segments[s].records.len()
+  }
+  return total
+}
+
+pub fn compact(log: CompactedLog, now_ms: Int) : (CompactedLog, CompactionStats) {
+  let records_before = count_total_records(log)
+  let bytes_before = log.total_bytes
+
+  let seen_keys : List<String> = []
+  let kept_reversed : List<LogRecord> = []
+  let tombstones_dropped = 0
+
+  let s = log.segments.len() - 1
+  while s >= 0 {
+    let seg = log.segments[s]
+    let r = seg.records.len() - 1
+    while r >= 0 {
+      let rec = seg.records[r]
+      if !contains_key(seen_keys, rec.key) {
+        let seen_keys = list_push(seen_keys, rec.key)
+        let is_val = match rec.kind {
+          RecordKind::Value => true,
+          RecordKind::Tombstone => false,
+        }
+        if is_val {
+          let kept_reversed = list_push(kept_reversed, rec)
+        } else {
+          let age = now_ms - rec.timestamp_ms
+          if age <= log.tombstone_retention_ms {
+            let kept_reversed = list_push(kept_reversed, rec)
+          } else {
+            let tombstones_dropped = tombstones_dropped + 1
+          }
+        }
+      }
+      let r = r - 1
+    }
+    let s = s - 1
+  }
+
+  let kept_count = kept_reversed.len()
+  let new_segs : List<Segment> = [new_segment(0, 0, log.max_segment_bytes, log.index_interval_bytes)]
+  let cur_idx = 0
+  let total_bytes = 0
+
+  let k = kept_count - 1
+  while k >= 0 {
+    let rec = kept_reversed[k]
+    let entry_bytes = estimate_record_bytes(rec.key, rec.value)
+    let cur_seg = new_segs[cur_idx]
+    if cur_seg.byte_size > 0 {
+      if cur_seg.byte_size + entry_bytes > cur_seg.max_bytes {
+        let sealed_seg = Segment {
+          id: cur_seg.id,
+          base_offset: cur_seg.base_offset,
+          max_bytes: cur_seg.max_bytes,
+          byte_size: cur_seg.byte_size,
+          records: cur_seg.records,
+          sparse_index: cur_seg.sparse_index,
+          index_interval_bytes: cur_seg.index_interval_bytes,
+          bytes_since_index: cur_seg.bytes_since_index,
+          sealed: true,
+        }
+        let new_segs = list_set(new_segs, cur_idx, sealed_seg)
+        let next_seg = new_segment(new_segs.len(), rec.offset, log.max_segment_bytes, log.index_interval_bytes)
+        let new_segs = list_push(new_segs, next_seg)
+        let cur_idx = new_segs.len() - 1
+      }
+    }
+    let updated = append_to_segment(new_segs[cur_idx], rec)
+    let new_segs = list_set(new_segs, cur_idx, updated)
+    let total_bytes = total_bytes + entry_bytes
+    let k = k - 1
+  }
+
+  let compacted_log = CompactedLog {
+    segments: new_segs,
+    active_idx: cur_idx,
+    next_offset: log.next_offset,
+    max_segment_bytes: log.max_segment_bytes,
+    index_interval_bytes: log.index_interval_bytes,
+    tombstone_retention_ms: log.tombstone_retention_ms,
+    total_bytes: total_bytes,
+    corrupt_tail_trimmed: log.corrupt_tail_trimmed,
+  }
+
+  let stats = CompactionStats {
+    records_before: records_before,
+    records_after: kept_count,
+    tombstones_dropped: tombstones_dropped,
+    bytes_reclaimed: bytes_before - total_bytes,
+  }
+  return (compacted_log, stats)
+}

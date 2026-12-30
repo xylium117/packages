@@ -1,0 +1,71 @@
+/// Property-based convergence, rich-text marks, undo/redo & cursor tests (● VERIFIED) for `@veyll/crdt-seq`.
+
+use src::lib
+
+test property_rga_and_yata_convergence {
+  let base = rga_insert_at(rga_new(), 0, "A", "r1")[0]
+  let b1 = rga_insert_at(base, 1, "B", "r1")[0]
+  let b2 = rga_insert_at(base, 1, "C", "r2")[0]
+  let m12 = rga_merge(b1, b2)
+  let m21 = rga_merge(b2, b1)
+  assert rga_to_text(m12) == rga_to_text(m21)
+  assert rga_to_text(m12).len() == 3
+
+  // YATA concurrent insertions at same origin
+  let y0 = yata_insert_at(yata_new(), 0, "H", "r1")
+  let y1 = yata_insert_at(y0, 1, "i", "r1")
+  let y2 = yata_insert_at(y0, 1, "!", "r2")
+  let ym12 = yata_merge(y1, y2)
+  let ym21 = yata_merge(y2, y1)
+  assert yata_to_text(ym12) == yata_to_text(ym21)
+}
+
+test property_lseq_and_fugue_non_interleaving {
+  let l0 = lseq_insert_at(lseq_insert_at(lseq_new(), 0, "X", "r1"), 1, "Z", "r1")
+  let l1 = lseq_insert_at(l0, 1, "Y", "r2")
+  let l2 = lseq_delete_at(l0, 0)
+  let lm = lseq_merge(l1, l2)
+  assert lseq_to_text(lm) == "YZ"
+
+  // Fugue concurrent insertion
+  let f0 = fugue_insert_at(fugue_new(), 0, "A", "r1")
+  let f1 = fugue_insert_at(f0, 1, "B", "r1")
+  let f2 = fugue_insert_at(f0, 1, "C", "r2")
+  let fm12 = fugue_merge(f1, f2)
+  let fm21 = fugue_merge(f2, f1)
+  assert fugue_to_text(fm12) == fugue_to_text(fm21)
+}
+
+test property_rich_text_marks_undo_redo_and_cursor_mapping {
+  let d = rich_new()
+  let d = rich_insert_at(d, 0, "H", "r1")
+  let d = rich_insert_at(d, 1, "e", "r1")
+  let d = rich_insert_at(d, 2, "l", "r1")
+  let d = rich_insert_at(d, 3, "l", "r1")
+  let d = rich_insert_at(d, 4, "o", "r1")
+  assert rga_to_text(d.rga) == "Hello"
+
+  // Anchor at 'l' (index 2), then prepend ">>" at index 0 -> anchor shifts to 4
+  let anchor = rga_anchor_at(d.rga, 2, true)
+  let d = rich_insert_at(d, 0, ">", "r2")
+  let d = rich_insert_at(d, 1, ">", "r2")
+  assert rga_resolve_cursor(d.rga, anchor) == 4
+
+  // Add bold mark over "Hello" (indices 2..6)
+  let d = rich_add_mark(d, "m1", "bold", 2, 6, 10)
+  assert rich_active_marks_at(d, 3).len() == 1
+
+  // Undo mark, then redo mark
+  let d_un = rich_undo(d)
+  assert rich_active_marks_at(d_un, 3).len() == 0
+  let d_re = rich_redo(d_un)
+  assert rich_active_marks_at(d_re, 3).len() == 1
+}
+
+test witness_reversible_seq_strand {
+  seq_insert_char(3)
+  seq_delete_char(1)
+  assert VisibleLen(2) == 2
+  assert TotalNodes(2) == 3
+  assert UndoDepth(2) == 2
+}

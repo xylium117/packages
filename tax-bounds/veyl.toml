@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/tax-bounds"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Multi-bracket progressive/marginal tax rules, withholding reconciliation, VAT/GST reverse-charge laws, carryforward loss caps, and jurisdictional rounding."
+license = "MIT OR Apache-2.0"
+keywords = ["tax", "progressive-tax", "withholding", "vat", "gst", "reverse-charge", "carryforward"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[constraints]
+TaxNonNegative = "forall t: TaxLiability(t) >= 0"
+TaxBoundedByGrossIncome = "forall t: TaxLiability(t) <= GrossIncome(t)"
+MarginalRateMonotonic = "forall t: TopMarginalBps(t) >= BaseMarginalBps(t)"
+WithholdingReconciled = "forall t: TaxLiability(t) == WithheldTax(t) + NetBalanceDue(t)"
+VatReverseChargeZeroNet = "forall t: OutputVat(t) - InputVatCredit(t) == NetVatPayable(t)"
+CarryforwardLossCapped = "forall t: AppliedLossOffset(t) <= MaxLossOffsetCap(t)"
+TaxableIncomeNonNegative = "forall t: TaxableIncome(t) >= 0"
+EffectiveRateBounded = "forall t: EffectiveTaxBps(t) <= TopMarginalBps(t)"
+RoundingVarianceBounded = "forall t: TaxRoundingDelta(t) <= MaxRoundingCents(t)"
+JurisdictionRuleActive = "forall t: ActiveJurisdictionCount(t) >= 1"

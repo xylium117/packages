@@ -1,0 +1,56 @@
+use src::lib
+
+test demo_multi_echelon_sq_and_rs {
+  let retailer = EchelonState {
+    name: "Retailer",
+    day: 0,
+    on_hand: 80,
+    backorder: 0,
+    pipeline: [],
+    total_demand: 0,
+    total_fulfilled: 0,
+    stockout_days: 0,
+    last_order_qty: 0,
+  }
+  let warehouse = EchelonState {
+    name: "Warehouse",
+    day: 0,
+    on_hand: 200,
+    backorder: 0,
+    pipeline: [],
+    total_demand: 0,
+    total_fulfilled: 0,
+    stockout_days: 0,
+    last_order_qty: 0,
+  }
+  let pol_r = EchelonPolicy {
+    kind: PolicyKind::SQ,
+    reorder_point_s: 40,
+    order_qty_q: 60,
+    review_period_r: 1,
+    order_up_to_s: 0,
+    base_lead_days: 2,
+    lead_jitter_days: 1,
+  }
+  let pol_w = EchelonPolicy {
+    kind: PolicyKind::RS,
+    reorder_point_s: 0,
+    order_qty_q: 0,
+    review_period_r: 3,
+    order_up_to_s: 220,
+    base_lead_days: 3,
+    lead_jitter_days: 1,
+  }
+
+  let mc = run_monte_carlo_stockout_sim([retailer, warehouse], [pol_r, pol_w], 20, 5, 12, 3, 42)
+  assert mc.trials == 5
+  assert mc.mean_fill_rate > 0.7
+  assert mc.mean_fill_rate <= 1.0001
+  assert mc.bullwhip_ratio >= 0.0
+
+  let step1 = step_multi_echelon([retailer, warehouse], [pol_r, pol_w], 15, 99)
+  record_inventory_step(1, step1.total_on_hand, step1.total_in_transit, step1.total_backorders, 9800, 1200)
+  assert SimDay(1) == 1
+  assert TotalOnHand(1) >= 0
+  assert FillRateBps(1) <= 10000
+}

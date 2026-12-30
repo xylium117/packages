@@ -1,0 +1,43 @@
+use src::lib
+
+test adversarial_zero_inventory_and_backorder_recovery {
+  let empty_st = EchelonState {
+    name: "Empty",
+    day: 0,
+    on_hand: 0,
+    backorder: 0,
+    pipeline: [PipelineOrder { qty: 30, eta_day: 2 }],
+    total_demand: 0,
+    total_fulfilled: 0,
+    stockout_days: 0,
+    last_order_qty: 0,
+  }
+  let pol = EchelonPolicy {
+    kind: PolicyKind::SQ,
+    reorder_point_s: 10,
+    order_qty_q: 25,
+    review_period_r: 1,
+    order_up_to_s: 0,
+    base_lead_days: 2,
+    lead_jitter_days: 0,
+  }
+  let d1 = step_echelon(empty_st, pol, 10, 7)[0]
+  assert d1.on_hand == 0
+  assert d1.backorder == 10
+  assert d1.stockout_days == 1
+
+  let d2 = step_echelon(d1, pol, 5, 11)[0]
+  assert d2.on_hand == 15
+  assert d2.backorder == 0
+}
+
+test adversarial_constant_demand_bullwhip_guard {
+  let const_demands = [10.0, 10.0, 10.0, 10.0]
+  let orders = [10.0, 10.0, 10.0, 10.0]
+  assert compute_bullwhip_ratio(orders, const_demands) == 1.0
+  assert sample_variance([5.0]) == 0.0
+
+  record_inventory_step(1, 0, 0, 10, 0, 1000)
+  assert TotalOnHand(1) >= 0
+  assert FillRateBps(1) >= 0
+}

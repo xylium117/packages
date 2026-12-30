@@ -1,0 +1,86 @@
+/// Adversarial Counterexamples (✕ PRUNED) for `@veyll/fx-arbitrage`.
+
+use std::decimal
+use std::graph
+use src::lib
+
+// Crossed quote (bid > ask) must be PRUNED by BidAskMonotonic.
+branch adversarial_crossed_quote(bid: Int, ask: Int) {
+  commit ~> BidQuote(t + 1) = bid
+  commit ~> AskQuote(t + 1) = ask
+  revert ~> BidQuote(t + 1) = BidQuote(t)
+  revert ~> AskQuote(t + 1) = AskQuote(t)
+}
+
+// Stale quote exceeding MaxStaleMs must be PRUNED by QuoteFreshnessDeadline.
+branch adversarial_stale_quote(age: Int) {
+  commit ~> QuoteAgeMs(t + 1) = age
+  revert ~> QuoteAgeMs(t + 1) = QuoteAgeMs(t)
+}
+
+// Unbacked arbitrage cycle exceeding fee envelope must be PRUNED by TriangularNoArbitrage.
+branch adversarial_triangular_arb(prod: Int) {
+  commit ~> TriProduct(t + 1) = prod
+  revert ~> TriProduct(t + 1) = TriProduct(t)
+}
+
+test pruned_fx_adversarial_branches {
+  adversarial_crossed_quote(11000, 10900)
+  assert BidQuote(1) == 10950
+  assert AskQuote(1) == 10955
+
+  adversarial_stale_quote(900)
+  assert QuoteAgeMs(2) == 50
+
+  adversarial_triangular_arb(10250)
+  assert TriProduct(3) == 10000
+}
+
+test counterexamples_crossed_and_stale_quotes {
+  for k in 1..21 {
+    let crossed = FxQuote {
+      base_ccy: "EUR",
+      quote_ccy: "USD",
+      bid: decimal_new(11000 + k, 4),
+      ask: decimal_new(11000, 4),
+      timestamp_ms: 1000,
+      ttl_ms: 500,
+      status: QuoteStatus::Firm,
+    }
+    assert !quote_is_valid(crossed, 1100)
+
+    let stale = FxQuote {
+      base_ccy: "EUR",
+      quote_ccy: "USD",
+      bid: decimal_new(11000, 4),
+      ask: decimal_new(11005, 4),
+      timestamp_ms: 1000,
+      ttl_ms: 500,
+      status: QuoteStatus::Firm,
+    }
+    assert !quote_is_valid(stale, 1500 + k)
+  }
+}
+
+test counterexamples_triangular_arb_and_netting_violations {
+  for k in 1..16 {
+    assert !triangular_no_arbitrage(
+      decimal_new(11000, 4),
+      decimal_new(1500000, 4),
+      decimal_new(65 + k, 4),
+      5,
+    )
+
+    let bad_ob = NettingObligation {
+      entity_a: "BankA",
+      entity_b: "BankB",
+      ccy: "USD",
+      gross_a_to_b: decimal_cents(500000),
+      gross_b_to_a: decimal_cents(320000),
+      net_amount: decimal_cents(180000 + k * 100),
+      mode: NettingMode::Bilateral,
+    }
+    assert !netting_obligation_valid(bad_ob)
+  }
+  assert !multilateral_net_zero([decimal_cents(1000), decimal_cents(-999)])
+}

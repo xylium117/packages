@@ -1,0 +1,19 @@
+[package]
+name = "@veyll/zero-trust-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Continuous mutual authentication, short-lived credential TTLs, device-posture gating, least-route microsegmentation, and lateral-movement blocking specs."
+license = "MIT OR Apache-2.0"
+keywords = ["zero-trust", "mtls", "microsegmentation", "device-posture", "lateral-movement", "ttl"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["security", "compliance"]
+[constraints]
+MutualAuthVerified = "forall t: UnauthenticatedRequests(t) == 0"
+CredentialTtlBounded = "forall t: CredentialTtl(t) <= MaxCredentialTtl(t)"
+CredentialNotExpired = "forall t: ExpiredCredentialUses(t) == 0"
+DevicePostureCompliant = "forall t: UnhealthyDeviceGrants(t) == 0"
+LeastRouteMicrosegmented = "forall t: UnauthorizedRouteCount(t) == 0"
+LateralMovementBlocked = "forall t: LateralHopCount(t) == 0"

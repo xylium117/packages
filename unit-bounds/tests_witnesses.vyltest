@@ -1,0 +1,57 @@
+/// Passing witnesses (● VERIFIED) for `@veyll/unit-bounds`.
+
+use std::decimal
+use std::physics
+use src::lib
+
+branch scale_measurement_safely(dm: Int, dl: Int) {
+  commit ~> MassMilligrams(t + 1) = MassMilligrams(t) + dm
+  commit ~> LengthMicrometers(t + 1) = LengthMicrometers(t) + dl
+  revert ~> MassMilligrams(t + 1) = MassMilligrams(t)
+  revert ~> LengthMicrometers(t + 1) = LengthMicrometers(t)
+}
+
+test witness_temporal_physical_bounds {
+  scale_measurement_safely(500, 1000)
+  assert MassMilligrams(1) == 1000500
+  assert LengthMicrometers(1) == 1001000
+  assert TempMillikelvin(1) >= 0
+}
+
+test witness_dimensional_algebra {
+  let f = dim_mul(dim_mass(), dim_acceleration())
+  assert dim_eq(f, dim_force())
+  let e = dim_mul(dim_force(), dim_length())
+  assert dim_eq(e, dim_energy())
+  let p = dim_div(dim_force(), dim_pow(dim_length(), 2))
+  assert dim_eq(p, dim_pressure())
+  let ratio = dim_div(dim_energy(), dim_energy())
+  assert dim_is_dimensionless(ratio)
+}
+
+test witness_exact_unit_conversions {
+  // 12 inches == 1 foot == 0.3048 m
+  let twelve_in = length_to_meters(decimal_from_int(12), LengthUnit::Inch)
+  let one_ft = length_to_meters(decimal_from_int(1), LengthUnit::Foot)
+  assert dec_eq(twelve_in, one_ft)
+  assert dec_eq(one_ft, decimal_new(3048, 4))
+
+  // 16 ounces == 1 pound-mass == 0.45359237 kg
+  let sixteen_oz = mass_to_kg(decimal_from_int(16), MassUnit::Ounce)
+  let one_lb = mass_to_kg(decimal_from_int(1), MassUnit::PoundMass)
+  assert dec_eq(sixteen_oz, one_lb)
+
+  // 0 C == 273.15 K
+  let k0 = temp_to_kelvin(decimal_from_int(0), TempUnit::Celsius)
+  assert dec_eq(k0, decimal_new(27315, 2))
+}
+
+test witness_uncertainty_and_nonnegativity {
+  let qa = Quantity { value: decimal_new(1000, 2), uncertainty: decimal_new(5, 2), dim: dim_length() }
+  let qb = Quantity { value: decimal_new(2000, 2), uncertainty: decimal_new(10, 2), dim: dim_length() }
+  let qsum = Quantity { value: decimal_new(3000, 2), uncertainty: decimal_new(15, 2), dim: dim_length() }
+  assert non_negative_quantity_valid(qa)
+  assert additive_uncertainty_valid(qa, qb, qsum)
+  assert multiplicative_rel_uncertainty_valid(10.0, 0.1, 20.0, 0.2, 200.0, 4.0, 0.0001)
+  assert vec3_magnitude_non_negative(vec3(3.0, 4.0, 0.0))
+}

@@ -1,0 +1,63 @@
+/// Adversarial Counterexample Suite (✕ PRUNED) for `@veyll/schedule-laws`.
+
+use std::graph
+use std::time
+use src::lib
+
+// Adversarial branch: double-booking must be PRUNED by NoDoubleBooking.
+branch adversarial_double_booking() {
+  commit ~> DoubleBookedSlots(t + 1) = 1
+  revert ~> DoubleBookedSlots(t + 1) = DoubleBookedSlots(t)
+}
+
+// Adversarial branch: exceeding resource supply must be PRUNED by CapacityEnvelope.
+branch adversarial_capacity_exceeded() {
+  commit ~> ResourceDemand(t + 1) = 120
+  revert ~> ResourceDemand(t + 1) = ResourceDemand(t)
+}
+
+// Adversarial branch: insufficient rest period must be PRUNED by RestPeriodLaw.
+branch adversarial_rest_violation() {
+  commit ~> RestPeriodTicks(t + 1) = 4
+  revert ~> RestPeriodTicks(t + 1) = RestPeriodTicks(t)
+}
+
+test pruned_schedule_violations {
+  adversarial_double_booking()
+  assert DoubleBookedSlots(1) == 0
+  adversarial_capacity_exceeded()
+  assert ResourceDemand(2) == 0
+  adversarial_rest_violation()
+  assert RestPeriodTicks(3) == 10
+}
+
+test counterexamples_rcpsp_dag_and_shifts {
+  // Overlapping tasks on same worker
+  let a = TaskWindow { task_id: "a", worker_id: 1, start: 0, end: 10, resource_units: 30 }
+  let b = TaskWindow { task_id: "b", worker_id: 1, start: 8, end: 16, resource_units: 30 }
+  assert !no_double_booking([a, b])
+
+  // Precedence cycle
+  let c1 = TaskWindow { task_id: "x", worker_id: 1, start: 0, end: 5, resource_units: 10 }
+  let c2 = TaskWindow { task_id: "y", worker_id: 2, start: 5, end: 10, resource_units: 10 }
+  let cyclic_edges = [
+    PrecedenceEdge { pred: "x", succ: "y" },
+    PrecedenceEdge { pred: "y", succ: "x" },
+  ]
+  assert !precedence_order_valid([c1, c2], cyclic_edges)
+
+  // Precedence timing violation (succ starts before pred ends)
+  let early_succ = TaskWindow { task_id: "y", worker_id: 2, start: 3, end: 10, resource_units: 10 }
+  assert !precedence_order_valid([c1, early_succ], [PrecedenceEdge { pred: "x", succ: "y" }])
+
+  // RCPSP capacity overflow at tick 5
+  let p1 = TaskWindow { task_id: "p1", worker_id: 1, start: 0, end: 8, resource_units: 60 }
+  let p2 = TaskWindow { task_id: "p2", worker_id: 2, start: 4, end: 10, resource_units: 50 }
+  assert !rcpsp_capacity_respected([p1, p2], 100, 12)
+
+  // Insufficient rest between shifts
+  let s1 = TaskWindow { task_id: "s1", worker_id: 1, start: 0, end: 8, resource_units: 20 }
+  let s2 = TaskWindow { task_id: "s2", worker_id: 1, start: 12, end: 20, resource_units: 20 }
+  let rule = ShiftRule { max_shift_ticks: 12, min_rest_ticks: 8 }
+  assert !crew_shift_and_rest_valid(s1, s2, rule)
+}

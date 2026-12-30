@@ -1,0 +1,86 @@
+use src::lib
+
+fn max_cpx_diff(a: List<Cpx>, b: List<Cpx>) : Float {
+  let m = 0.0
+  for i in 0..a.len() {
+    let d = cpx_mag(cpx_sub(a[i], b[i]))
+    if d > m {
+      let m = d
+    }
+  }
+  return m
+}
+
+fn max_real_diff(a: List<Float>, b: List<Float>) : Float {
+  let m = 0.0
+  for i in 0..a.len() {
+    let d = abs(a[i] - b[i])
+    if d > m {
+      let m = d
+    }
+  }
+  return m
+}
+
+fn naive_conv(a: List<Float>, b: List<Float>) : List<Float> {
+  let n = a.len() + b.len() - 1
+  let out : List<Float> = []
+  for k in 0..n {
+    let out = list_push(out, 0.0)
+  }
+  for i in 0..a.len() {
+    for j in 0..b.len() {
+      let out = list_set(out, i + j, out[i + j] + a[i] * b[j])
+    }
+  }
+  return out
+}
+
+test property_radix2_and_mixed_radix_roundtrip {
+  let x8 = [
+    cpx_new(1.0, 0.0), cpx_new(2.0, -1.0), cpx_new(0.5, 0.5), cpx_new(-1.0, 2.0),
+    cpx_new(3.0, 0.0), cpx_new(-2.0, 1.0), cpx_new(0.0, -0.5), cpx_new(1.5, 1.5),
+  ]
+  let x8_rec = ifft(fft(x8))
+  assert max_cpx_diff(x8, x8_rec) < 0.00000000001
+
+  let x7 = [
+    cpx_new(1.0, 0.0), cpx_new(-2.0, 0.5), cpx_new(3.0, -1.0),
+    cpx_new(0.2, 0.8), cpx_new(-1.5, 0.0), cpx_new(2.2, 1.1), cpx_new(0.0, -0.7),
+  ]
+  let x7_rec = ifft(fft(x7))
+  assert max_cpx_diff(x7, x7_rec) < 0.0000000001
+}
+
+test property_rfft_and_dct_roundtrip {
+  let sig = [1.0, -0.5, 2.2, 0.3, -1.7, 0.8, 1.4, -0.2]
+  let spec = rfft(sig)
+  assert spec.len() == 5
+  let rec = irfft(spec, 8)
+  assert max_real_diff(sig, rec) < 0.00000000001
+
+  let dct = dct_ii(sig)
+  let idct = idct_ii(dct)
+  assert max_real_diff(sig, idct) < 0.00000000001
+}
+
+test property_stft_istft_and_ola_convolution {
+  let sig = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0, 0.0]
+  let win = make_window(4, WindowKind::Hann)
+  let st = stft(sig, 4, 2, win)
+  let rec = istft(st, win, 8)
+  assert abs(rec[2] - sig[2]) < 0.0000000001
+  assert abs(rec[4] - sig[4]) < 0.0000000001
+
+  let ker = [0.5, -0.25, 0.125]
+  let ola = convolve_ola(sig, ker, 3)
+  let ref_c = naive_conv(sig, ker)
+  assert max_real_diff(ola, ref_c) < 0.0000000001
+}
+
+test witness_reversible_fft_branch {
+  record_fft_run(4, 64, 1)
+  assert FftTransforms(1) == 4
+  assert LastFftSize(1) == 64
+  assert ParsevalValid(1) == 1
+}

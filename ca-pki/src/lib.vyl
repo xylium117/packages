@@ -1,0 +1,338 @@
+/// `@veyll/ca-pki` — Internal PKI & Certificate Lifecycle Engine
+/// (CSR Policy, Chain Validation, CRL/OCSP Stapling, Short-Lived Certs) (Weave).
+
+use std::collections
+
+// ── Temporal State & Constraints ──────────────────────────────────────────
+
+state IssuedCerts(t) : Int = 0
+state RevokedCerts(t) : Int = 0
+state MaxCertTtlMs(t) : Int = 86400000
+state LastCertTtlMs(t) : Int = 0
+state ChainViolations(t) : Int = 0
+
+constraint NonNegativeIssued {
+  forall t: IssuedCerts(t) >= 0
+}
+
+constraint RevokedWithinIssued {
+  forall t: RevokedCerts(t) <= IssuedCerts(t)
+}
+
+constraint ShortLivedCertTtl {
+  forall t: LastCertTtlMs(t) <= MaxCertTtlMs(t)
+}
+
+constraint ZeroChainViolations {
+  forall t: ChainViolations(t) == 0
+}
+
+branch issue_cert_branch(ttl_ms: Int, chain_err: Int) {
+  commit ~> IssuedCerts(t + 1) = IssuedCerts(t) + 1
+  commit ~> LastCertTtlMs(t + 1) = ttl_ms
+  commit ~> ChainViolations(t + 1) = ChainViolations(t) + chain_err
+  revert ~> IssuedCerts(t + 1) = IssuedCerts(t)
+  revert ~> LastCertTtlMs(t + 1) = LastCertTtlMs(t)
+  revert ~> ChainViolations(t + 1) = ChainViolations(t)
+}
+
+branch revoke_cert_branch() {
+  commit ~> RevokedCerts(t + 1) = RevokedCerts(t) + 1
+  revert ~> RevokedCerts(t + 1) = RevokedCerts(t)
+}
+
+// ── Domain Types ──────────────────────────────────────────────────────────
+
+pub enum CertStatus {
+  Valid,
+  Revoked,
+  Expired,
+}
+
+pub struct CsrRequest {
+  common_name: String,
+  san_domain: String,
+  public_key: String,
+  issuer_serial: String,
+  requested_ttl_ms: Int,
+}
+
+pub struct Certificate {
+  serial: String,
+  common_name: String,
+  san_domain: String,
+  public_key: String,
+  issuer_serial: String,
+  is_ca: Bool,
+  not_before_ms: Int,
+  not_after_ms: Int,
+  signature: String,
+}
+
+pub struct CrlEntry {
+  serial: String,
+  reason: String,
+  revoked_at_ms: Int,
+}
+
+pub struct OcspStaple {
+  serial: String,
+  status: CertStatus,
+  produced_at_ms: Int,
+  next_update_ms: Int,
+  responder_sig: String,
+}
+
+pub struct PkiAuthority {
+  root_serial: String,
+  max_leaf_ttl_ms: Int,
+  allowed_domain: String,
+  next_seq: Int,
+  certs: Map<String, Certificate>,
+  crl: Map<String, CrlEntry>,
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+fn fmt_int(n: Int) : String {
+  if n == 0 {
+    return "0"
+  }
+  let neg = n < 0
+  let v = if neg { -n } else { n }
+  let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+  let s = ""
+  for _i in 0..24 {
+    if v > 0 {
+      let d = v % 10
+      let s = digits[d] + s
+      let v = v / 10
+    }
+  }
+  if neg {
+    return "-" + s
+  }
+  return s
+}
+
+fn sign_cert(issuer: String, cn: String, serial: String) : String {
+  return "SIG(" + issuer + "->" + cn + "#" + serial + ")"
+}
+
+fn contains_domain(san: String, suffix: String) : Bool {
+  if suffix == "" {
+    return true
+  }
+  return san == suffix || len(san) > len(suffix)
+}
+
+// ── PKI Engine ────────────────────────────────────────────────────────────
+
+pub fn pki_new(
+root_cn: String,
+allowed_domain: String,
+max_leaf_ttl_ms: Int,
+now_ms: Int
+) : PkiAuthority {
+  let root_serial = "SER-0"
+  let root_cert = Certificate {
+    serial: root_serial,
+    common_name: root_cn,
+    san_domain: allowed_domain,
+    public_key: "PUB-ROOT",
+    issuer_serial: root_serial,
+    is_ca: true,
+    not_before_ms: now_ms,
+    not_after_ms: now_ms + (max_leaf_ttl_ms * 100),
+    signature: sign_cert(root_serial, root_cn, root_serial),
+  }
+  return PkiAuthority {
+    root_serial: root_serial,
+    max_leaf_ttl_ms: max_leaf_ttl_ms,
+    allowed_domain: allowed_domain,
+    next_seq: 1,
+    certs: map_insert(map_empty(), root_serial, root_cert),
+    crl: map_empty(),
+  }
+}
+
+pub fn issue_intermediate_ca(
+pki: PkiAuthority,
+common_name: String,
+public_key: String,
+parent_serial: String,
+ttl_ms: Int,
+now_ms: Int
+) : Option<PkiAuthority> {
+  if common_name == "" || public_key == "" || ttl_ms <= 0 {
+    return Option::None
+  }
+  return match map_get(pki.certs, parent_serial) {
+    Option::Some(parent) => {
+      if !parent.is_ca || map_get(pki.crl, parent_serial).is_some() {
+        Option::None
+      } else if now_ms < parent.not_before_ms || (now_ms + ttl_ms) > parent.not_after_ms {
+        Option::None
+      } else {
+        let ser = "SER-" + fmt_int(pki.next_seq)
+        let cert = Certificate {
+          serial: ser,
+          common_name: common_name,
+          san_domain: pki.allowed_domain,
+          public_key: public_key,
+          issuer_serial: parent_serial,
+          is_ca: true,
+          not_before_ms: now_ms,
+          not_after_ms: now_ms + ttl_ms,
+          signature: sign_cert(parent_serial, common_name, ser),
+        }
+        Option::Some(PkiAuthority {
+          root_serial: pki.root_serial,
+          max_leaf_ttl_ms: pki.max_leaf_ttl_ms,
+          allowed_domain: pki.allowed_domain,
+          next_seq: pki.next_seq + 1,
+          certs: map_insert(pki.certs, ser, cert),
+          crl: pki.crl,
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn submit_csr_and_issue(
+pki: PkiAuthority,
+csr: CsrRequest,
+now_ms: Int
+) : Option<PkiAuthority> {
+  if csr.common_name == "" || csr.public_key == "" {
+    return Option::None
+  }
+  if csr.requested_ttl_ms <= 0 || csr.requested_ttl_ms > pki.max_leaf_ttl_ms {
+    return Option::None
+  }
+  if !contains_domain(csr.san_domain, pki.allowed_domain) {
+    return Option::None
+  }
+  return match map_get(pki.certs, csr.issuer_serial) {
+    Option::Some(issuer) => {
+      if !issuer.is_ca || map_get(pki.crl, csr.issuer_serial).is_some() {
+        Option::None
+      } else if now_ms < issuer.not_before_ms || (now_ms + csr.requested_ttl_ms) > issuer.not_after_ms {
+        Option::None
+      } else {
+        let ser = "SER-" + fmt_int(pki.next_seq)
+        let cert = Certificate {
+          serial: ser,
+          common_name: csr.common_name,
+          san_domain: csr.san_domain,
+          public_key: csr.public_key,
+          issuer_serial: csr.issuer_serial,
+          is_ca: false,
+          not_before_ms: now_ms,
+          not_after_ms: now_ms + csr.requested_ttl_ms,
+          signature: sign_cert(csr.issuer_serial, csr.common_name, ser),
+        }
+        Option::Some(PkiAuthority {
+          root_serial: pki.root_serial,
+          max_leaf_ttl_ms: pki.max_leaf_ttl_ms,
+          allowed_domain: pki.allowed_domain,
+          next_seq: pki.next_seq + 1,
+          certs: map_insert(pki.certs, ser, cert),
+          crl: pki.crl,
+        })
+      }
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub fn revoke_cert(
+pki: PkiAuthority,
+serial: String,
+reason: String,
+now_ms: Int
+) : Option<PkiAuthority> {
+  if serial == pki.root_serial || !map_get(pki.certs, serial).is_some() {
+    return Option::None
+  }
+  if map_get(pki.crl, serial).is_some() {
+    return Option::None
+  }
+  let entry = CrlEntry {
+    serial: serial,
+    reason: reason,
+    revoked_at_ms: now_ms,
+  }
+  return Option::Some(PkiAuthority {
+    root_serial: pki.root_serial,
+    max_leaf_ttl_ms: pki.max_leaf_ttl_ms,
+    allowed_domain: pki.allowed_domain,
+    next_seq: pki.next_seq,
+    certs: pki.certs,
+    crl: map_insert(pki.crl, serial, entry),
+  })
+}
+
+pub fn verify_cert_chain(pki: PkiAuthority, serial: String, now_ms: Int) : CertStatus {
+  let cur = serial
+  let done = false
+  let result = CertStatus::Valid
+
+  for _hop in 0..17 {
+    if !done {
+      let cert_opt = map_get(pki.certs, cur)
+      if cert_opt.is_none() {
+        let result = CertStatus::Revoked
+        let done = true
+      } else {
+        let cert = match cert_opt {
+          Option::Some(c) => c,
+          Option::None => Certificate {
+            serial: "",
+            common_name: "",
+            san_domain: "",
+            public_key: "",
+            issuer_serial: "",
+            is_ca: false,
+            not_before_ms: 0,
+            not_after_ms: 0,
+            signature: "",
+          },
+        }
+        if map_get(pki.crl, cur).is_some() {
+          let result = CertStatus::Revoked
+          let done = true
+        } else if now_ms < cert.not_before_ms || now_ms > cert.not_after_ms {
+          let result = CertStatus::Expired
+          let done = true
+        } else if cur == pki.root_serial {
+          let done = true
+        } else {
+          let cur = cert.issuer_serial
+        }
+      }
+    }
+  }
+
+  if !done {
+    let result = CertStatus::Revoked
+  }
+  return result
+}
+
+pub fn generate_ocsp_staple(
+pki: PkiAuthority,
+serial: String,
+now_ms: Int,
+staple_ttl_ms: Int
+) : OcspStaple {
+  let status = verify_cert_chain(pki, serial, now_ms)
+  return OcspStaple {
+    serial: serial,
+    status: status,
+    produced_at_ms: now_ms,
+    next_update_ms: now_ms + staple_ttl_ms,
+    responder_sig: sign_cert(pki.root_serial, "OCSP", serial),
+  }
+}

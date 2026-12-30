@@ -1,0 +1,465 @@
+/// `@veyll/lease-timer` — Tick-bounded distributed lease engine (Strand).
+///
+/// Implements:
+/// - Monotonic fencing tokens across lease acquisitions
+/// - Clock-skew safety margins (`effective_expiry = issued_at + ttl - skew_margin`)
+/// - Renewal grace windows (`[effective_expiry, issued_at + ttl + grace_window)`)
+/// - Deterministic auto-expiry sweeping on tick advance
+/// - Reversible `~>` strand state transitions for lease lifecycle
+
+use std::collections
+use std::time
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state LeaseTick(t) : Int = 0
+state ActiveLeases(t) : Int = 0
+state FencingToken(t) : Int = 0
+state SkewMargin(t) : Int = 1
+state GraceWindow(t) : Int = 2
+state ExpiredCount(t) : Int = 0
+
+constraint NonNegativeTick {
+  forall t: LeaseTick(t) >= 0
+}
+
+constraint NonNegativeLeases {
+  forall t: ActiveLeases(t) >= 0
+}
+
+constraint MonotonicFencingToken {
+  forall t: FencingToken(t) >= 0
+}
+
+constraint PositiveSkewMargin {
+  forall t: SkewMargin(t) >= 0
+}
+
+constraint NonNegativeGraceWindow {
+  forall t: GraceWindow(t) >= 0
+}
+
+constraint NonNegativeExpired {
+  forall t: ExpiredCount(t) >= 0
+}
+
+branch acquire_lease(delta_leases: Int, token_step: Int) {
+  commit ~> LeaseTick(t + 1) = LeaseTick(t) + 1
+  commit ~> ActiveLeases(t + 1) = ActiveLeases(t) + delta_leases
+  commit ~> FencingToken(t + 1) = FencingToken(t) + token_step
+  revert ~> LeaseTick(t + 1) = LeaseTick(t)
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+  revert ~> FencingToken(t + 1) = FencingToken(t)
+}
+
+branch expire_leases(expired_n: Int) {
+  commit ~> LeaseTick(t + 1) = LeaseTick(t) + 1
+  commit ~> ActiveLeases(t + 1) = ActiveLeases(t) - expired_n
+  commit ~> ExpiredCount(t + 1) = ExpiredCount(t) + expired_n
+  revert ~> LeaseTick(t + 1) = LeaseTick(t)
+  revert ~> ActiveLeases(t + 1) = ActiveLeases(t)
+  revert ~> ExpiredCount(t + 1) = ExpiredCount(t)
+}
+
+branch configure_margins(skew: Int, grace: Int) {
+  commit ~> SkewMargin(t + 1) = skew
+  commit ~> GraceWindow(t + 1) = grace
+  revert ~> SkewMargin(t + 1) = SkewMargin(t)
+  revert ~> GraceWindow(t + 1) = GraceWindow(t)
+}
+
+// ── Lease Data Structures ──────────────────────────────────────────────────
+
+pub enum LeaseStatus {
+  Active,
+  GracePeriod,
+  Expired,
+  Revoked,
+}
+
+pub struct LeaseRecord {
+  resource: String,
+  holder: String,
+  fencing_token: Int,
+  issued_at: Int,
+  ttl: Int,
+  grace_window: Int,
+  skew_margin: Int,
+  revoked: Bool,
+  renewals: Int,
+}
+
+pub struct LeaseEngine {
+  now_tick: Int,
+  next_token: Int,
+  default_skew_margin: Int,
+  default_grace_window: Int,
+  leases: Map<String, LeaseRecord>,
+  total_expired: Int,
+  total_revoked: Int,
+}
+
+// ── Constructors & Pure Calculations ───────────────────────────────────────
+
+/// Construct a new `LeaseEngine` at tick `0` with clock-skew margin and renewal grace window.
+pub fn lease_engine_new(skew_margin: Int, grace_window: Int) : LeaseEngine {
+  return LeaseEngine {
+    now_tick: 0,
+    next_token: 0,
+    default_skew_margin: max(0, skew_margin),
+    default_grace_window: max(0, grace_window),
+    leases: map_empty(),
+    total_expired: 0,
+    total_revoked: 0,
+  }
+}
+
+/// Conservative expiry tick accounting for clock-skew safety margin.
+pub fn lease_effective_expiry(rec: LeaseRecord) : Int {
+  let raw = rec.issued_at + rec.ttl - rec.skew_margin
+  if raw < rec.issued_at {
+    return rec.issued_at
+  } else {
+    return raw
+  }
+}
+
+/// End of the renewal grace window (`issued_at + ttl + grace_window`).
+pub fn lease_grace_end(rec: LeaseRecord) : Int {
+  return rec.issued_at + rec.ttl + rec.grace_window
+}
+
+/// Determine the `LeaseStatus` of `rec` at logical `tick`.
+pub fn lease_status_at(rec: LeaseRecord, tick: Int) : LeaseStatus {
+  if rec.revoked {
+    return LeaseStatus::Revoked
+  }
+  if tick < rec.issued_at {
+    return LeaseStatus::Expired
+  }
+  let safe_end = lease_effective_expiry(rec)
+  if tick < safe_end {
+    return LeaseStatus::Active
+  }
+  let grace_end = lease_grace_end(rec)
+  if tick < grace_end {
+    return LeaseStatus::GracePeriod
+  }
+  return LeaseStatus::Expired
+}
+
+/// Return remaining safe active ticks at `tick` (`0` if not `Active`).
+pub fn lease_remaining_safe_ticks(rec: LeaseRecord, tick: Int) : Int {
+  if rec.revoked || tick < rec.issued_at {
+    return 0
+  }
+  let safe_end = lease_effective_expiry(rec)
+  if tick >= safe_end {
+    return 0
+  } else {
+    return safe_end - tick
+  }
+}
+
+fn is_status_active(st: LeaseStatus) : Bool {
+  return match st {
+    LeaseStatus::Active => true,
+    _ => false,
+  }
+}
+
+fn is_status_expired_or_revoked(st: LeaseStatus) : Bool {
+  return match st {
+    LeaseStatus::Expired => true,
+    LeaseStatus::Revoked => true,
+    _ => false,
+  }
+}
+
+// ── Core Lease Engine Operations ───────────────────────────────────────────
+
+/// Acquire an exclusive lease on `resource` for `holder` with `ttl` ticks.
+/// Rejects `ttl <= default_skew_margin` or contention from another non-expired holder.
+pub fn lease_acquire(
+eng: LeaseEngine,
+resource: String,
+holder: String,
+ttl: Int,
+) : Result<(LeaseEngine, LeaseRecord), String> {
+  if ttl <= eng.default_skew_margin {
+    return Result::Err("ttl must exceed clock-skew safety margin")
+  }
+  let existing = map_lookup(eng.leases, resource)
+  let blocked = match existing {
+    Option::Some(rec) => {
+      let st = lease_status_at(rec, eng.now_tick)
+      if !is_status_expired_or_revoked(st) && rec.holder != holder {
+        true
+      } else {
+        false
+      }
+    },
+    Option::None => false,
+  }
+  if blocked {
+    return Result::Err("resource lease held by another owner")
+  }
+  let token = eng.next_token + 1
+  let rec = LeaseRecord {
+    resource: resource,
+    holder: holder,
+    fencing_token: token,
+    issued_at: eng.now_tick,
+    ttl: ttl,
+    grace_window: eng.default_grace_window,
+    skew_margin: eng.default_skew_margin,
+    revoked: false,
+    renewals: 0,
+  }
+  let next_eng = LeaseEngine {
+    now_tick: eng.now_tick,
+    next_token: token,
+    default_skew_margin: eng.default_skew_margin,
+    default_grace_window: eng.default_grace_window,
+    leases: map_insert(eng.leases, resource, rec),
+    total_expired: eng.total_expired,
+    total_revoked: eng.total_revoked,
+  }
+  return Result::Ok((next_eng, rec))
+}
+
+/// Renew an existing lease during `Active` or `GracePeriod` if `holder` and `token` match.
+pub fn lease_renew(
+eng: LeaseEngine,
+resource: String,
+holder: String,
+token: Int,
+new_ttl: Int,
+) : Result<(LeaseEngine, LeaseRecord), String> {
+  if new_ttl <= eng.default_skew_margin {
+    return Result::Err("new_ttl must exceed clock-skew safety margin")
+  }
+  let existing = map_lookup(eng.leases, resource)
+  if existing.is_none() {
+    return Result::Err("lease not found")
+  }
+  let rec = match existing {
+    Option::Some(r) => r,
+    Option::None => LeaseRecord {
+      resource: "",
+      holder: "",
+      fencing_token: 0,
+      issued_at: 0,
+      ttl: 0,
+      grace_window: 0,
+      skew_margin: 0,
+      revoked: true,
+      renewals: 0,
+    },
+  }
+  if rec.holder != holder {
+    return Result::Err("holder mismatch")
+  }
+  if rec.fencing_token != token {
+    return Result::Err("stale fencing token")
+  }
+  let st = lease_status_at(rec, eng.now_tick)
+  if is_status_expired_or_revoked(st) {
+    return Result::Err("cannot renew expired or revoked lease")
+  }
+  let updated = LeaseRecord {
+    resource: rec.resource,
+    holder: rec.holder,
+    fencing_token: rec.fencing_token,
+    issued_at: eng.now_tick,
+    ttl: new_ttl,
+    grace_window: eng.default_grace_window,
+    skew_margin: eng.default_skew_margin,
+    revoked: false,
+    renewals: rec.renewals + 1,
+  }
+  let next_eng = LeaseEngine {
+    now_tick: eng.now_tick,
+    next_token: eng.next_token,
+    default_skew_margin: eng.default_skew_margin,
+    default_grace_window: eng.default_grace_window,
+    leases: map_insert(eng.leases, resource, updated),
+    total_expired: eng.total_expired,
+    total_revoked: eng.total_revoked,
+  }
+  return Result::Ok((next_eng, updated))
+}
+
+/// Revoke a lease early if `token` matches the current fencing token.
+pub fn lease_revoke(eng: LeaseEngine, resource: String, token: Int) : Result<LeaseEngine, String> {
+  let existing = map_lookup(eng.leases, resource)
+  if existing.is_none() {
+    return Result::Err("lease not found")
+  }
+  let rec = match existing {
+    Option::Some(r) => r,
+    Option::None => LeaseRecord {
+      resource: "",
+      holder: "",
+      fencing_token: 0,
+      issued_at: 0,
+      ttl: 0,
+      grace_window: 0,
+      skew_margin: 0,
+      revoked: true,
+      renewals: 0,
+    },
+  }
+  if rec.fencing_token != token {
+    return Result::Err("stale fencing token")
+  }
+  if rec.revoked {
+    return Result::Ok(eng)
+  }
+  let updated = LeaseRecord {
+    resource: rec.resource,
+    holder: rec.holder,
+    fencing_token: rec.fencing_token,
+    issued_at: rec.issued_at,
+    ttl: rec.ttl,
+    grace_window: rec.grace_window,
+    skew_margin: rec.skew_margin,
+    revoked: true,
+    renewals: rec.renewals,
+  }
+  return Result::Ok(LeaseEngine {
+    now_tick: eng.now_tick,
+    next_token: eng.next_token,
+    default_skew_margin: eng.default_skew_margin,
+    default_grace_window: eng.default_grace_window,
+    leases: map_insert(eng.leases, resource, updated),
+    total_expired: eng.total_expired,
+    total_revoked: eng.total_revoked + 1,
+  })
+}
+
+/// Advance logical clock by `delta >= 0` ticks and sweep newly expired leases.
+pub fn lease_advance_tick(eng: LeaseEngine, delta: Int) : Result<LeaseEngine, String> {
+  if delta < 0 {
+    return Result::Err("cannot advance clock backward")
+  }
+  let next_tick = eng.now_tick + delta
+  let keys = map_keys(eng.leases)
+  let n = keys.len()
+  let next_map = eng.leases
+  let newly_expired = 0
+  for i in 0..n {
+    let k = keys[i]
+    let maybe = map_lookup(eng.leases, k)
+    if maybe.is_some() {
+      let rec = match maybe {
+        Option::Some(r) => r,
+        Option::None => LeaseRecord {
+          resource: "",
+          holder: "",
+          fencing_token: 0,
+          issued_at: 0,
+          ttl: 0,
+          grace_window: 0,
+          skew_margin: 0,
+          revoked: true,
+          renewals: 0,
+        },
+      }
+      let st = lease_status_at(rec, next_tick)
+      let is_exp = match st {
+        LeaseStatus::Expired => true,
+        _ => false,
+      }
+      if is_exp {
+        let next_map = map_remove(next_map, k)
+        let newly_expired = newly_expired + 1
+      }
+    }
+  }
+  return Result::Ok(LeaseEngine {
+    now_tick: next_tick,
+    next_token: eng.next_token,
+    default_skew_margin: eng.default_skew_margin,
+    default_grace_window: eng.default_grace_window,
+    leases: next_map,
+    total_expired: eng.total_expired + newly_expired,
+    total_revoked: eng.total_revoked,
+  })
+}
+
+/// Validate a fencing token for `resource`: must match current active token and not be in grace/expired/revoked.
+pub fn lease_validate_fencing(eng: LeaseEngine, resource: String, presented_token: Int) : Bool {
+  return match map_lookup(eng.leases, resource) {
+    Option::Some(rec) => {
+      let st = lease_status_at(rec, eng.now_tick)
+      is_status_active(st) && presented_token == rec.fencing_token
+    },
+    Option::None => false,
+  }
+}
+
+/// Count currently active (non-expired, non-revoked) leases.
+pub fn lease_active_count(eng: LeaseEngine) : Int {
+  let keys = map_keys(eng.leases)
+  let n = keys.len()
+  let count = 0
+  for i in 0..n {
+    let k = keys[i]
+    let maybe = map_lookup(eng.leases, k)
+    if maybe.is_some() {
+      let rec = match maybe {
+        Option::Some(r) => r,
+        Option::None => LeaseRecord {
+          resource: "",
+          holder: "",
+          fencing_token: 0,
+          issued_at: 0,
+          ttl: 0,
+          grace_window: 0,
+          skew_margin: 0,
+          revoked: true,
+          renewals: 0,
+        },
+      }
+      if is_status_active(lease_status_at(rec, eng.now_tick)) {
+        let count = count + 1
+      }
+    }
+  }
+  return count
+}
+
+/// Verify structural invariants of `LeaseEngine`.
+pub fn lease_invariants_hold(eng: LeaseEngine) : Bool {
+  if eng.now_tick < 0 || eng.next_token < 0 || eng.default_skew_margin < 0 || eng.default_grace_window < 0 {
+    return false
+  }
+  let keys = map_keys(eng.leases)
+  let n = keys.len()
+  let ok = true
+  for i in 0..n {
+    let k = keys[i]
+    let maybe = map_lookup(eng.leases, k)
+    if maybe.is_some() {
+      let rec = match maybe {
+        Option::Some(r) => r,
+        Option::None => LeaseRecord {
+          resource: "",
+          holder: "",
+          fencing_token: 0,
+          issued_at: 0,
+          ttl: 0,
+          grace_window: 0,
+          skew_margin: 0,
+          revoked: true,
+          renewals: 0,
+        },
+      }
+      if rec.fencing_token <= 0 || rec.fencing_token > eng.next_token || rec.ttl <= 0 {
+        let ok = false
+      }
+    }
+  }
+  return ok
+}

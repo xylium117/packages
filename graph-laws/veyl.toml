@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/graph-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Acyclicity, k-connectivity, planarity, bipartiteness, degree bounds, dominator/post-dominator invariants, and DAG topological stability specs."
+license = "MIT OR Apache-2.0"
+keywords = ["graph", "dag", "planarity", "bipartite", "dominators", "connectivity", "topology"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[constraints]
+DagAcyclic = "forall t: CycleCount(t) == 0"
+KVertexConnected = "forall t: MinVertexCut(t) >= RequiredK(t)"
+PlanarEdgeBound = "forall t: PlanarEdges(t) <= 3 * PlanarVertices(t) - 6"
+PlanarEulerCharacteristic = "forall t: PlanarVertices(t) - PlanarEdges(t) + PlanarFaces(t) == 2"
+BipartiteTwoColored = "forall t: SamePartitionEdges(t) == 0"
+DegreeBounded = "forall t: MaxObservedDegree(t) <= MaxAllowedDegree(t)"
+HandshakingLemma = "forall t: DegreeSum(t) == 2 * UndirectedEdges(t)"
+EntryDominatesAll = "forall t: UnreachableFromEntry(t) == 0"
+PostDominatorExit = "forall t: NodesWithoutExitPath(t) == 0"
+TopoOrderStable = "forall t: BackEdgeViolations(t) == 0"

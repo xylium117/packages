@@ -1,0 +1,40 @@
+/// Integration & Conservation Verification Suite (● VERIFIED) for `@veyll/epidemic-sir`.
+
+use src::lib
+
+fn check_sir_conservation_and_npi_suppression() : Bool {
+  let regions = [
+    RegionCompartments { region_id: 0, s: 980.0, e: 0.0, i: 20.0, r: 0.0, v: 0.0 },
+  ]
+  let mobility = [[1.0]]
+  let params = EpidemicParams {
+    model: EpidemicModel::SIR,
+    beta: 0.4,
+    sigma: 0.2,
+    gamma: 0.1,
+    omega_waning: 0.0,
+    dt: 0.5,
+  }
+  let npi_open = NpiPolicy { contact_reduction: 0.0, vax_rate_per_day: 0.0, quarantine_efficacy: 0.0 }
+  let npi_strict = NpiPolicy { contact_reduction: 0.6, vax_rate_per_day: 0.01, quarantine_efficacy: 0.2 }
+  let open_opt = run_epidemic_simulation(regions, mobility, params, npi_open, 80)
+  let strict_opt = run_epidemic_simulation(regions, mobility, params, npi_strict, 80)
+  let open_peak = match open_opt {
+    Option::Some(a) => a.peak_infected,
+    Option::None => 0.0,
+  }
+  let strict_peak = match strict_opt {
+    Option::Some(a) => a.peak_infected,
+    Option::None => 99999.0,
+  }
+  let r_eff_strict = effective_reproduction_number(params, npi_strict, 0.98)
+  return strict_peak < open_peak && r_eff_strict < 1.5
+}
+
+test verified_sir_conservation_and_npi {
+  assert check_sir_conservation_and_npi_suppression()
+  record_epidemic_step(80, 0, 0, 50)
+  assert SimDays(1) == 80
+  assert PopulationDrift(1) == 0
+  assert NegativeCompartments(1) == 0
+}

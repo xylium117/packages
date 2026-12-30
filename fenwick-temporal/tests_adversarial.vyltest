@@ -1,0 +1,33 @@
+/// Adversarial & Temporal Pruning Suite (✕ PRUNED) for `@core/fenwick-temporal`.
+
+use src::lib
+
+test pruned_invalid_tick_and_snapshot_bounds {
+  // Negative tick violates NonNegativeTick -> commit pruned, revert survives
+  rollback_snapshots(-1, 1)
+  assert FenwickTick(1) == 0
+
+  // Zero snapshots violates AtLeastOneSnapshot -> commit pruned, revert survives
+  rollback_snapshots(0, 0)
+  assert HistorySnapshots(2) == 1
+}
+
+test adversarial_out_of_bounds_and_inverted_ranges {
+  let ft = fenwick_new([1, 2, 3])
+  assert fenwick_add(ft, -1, 5).is_none()
+  assert fenwick_add(ft, 3, 5).is_none()
+  assert fenwick_range_sum(ft, 2, 0) == 0
+  assert fenwick_prefix_sum_at(ft, 1, 99).is_none()
+  assert fenwick_rollback(ft, -1).is_none()
+
+  let st = segtree_new([5, 10, 15])
+  assert segtree_query_sum(st, 2, 1) == 0
+  assert segtree_query_min(st, 2, 1).is_none()
+  assert segtree_query_max(st, 2, 1).is_none()
+  assert segtree_query_gcd(st, 2, 1) == 0
+
+  let pst = pseg_new([5, 10, 15])
+  assert pseg_update(pst, 5, 100).is_none()
+  assert pseg_query_sum_at(pst, 0, 2, 1).is_none()
+  assert pseg_rollback(pst, 1).is_none()
+}

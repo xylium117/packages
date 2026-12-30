@@ -1,0 +1,54 @@
+use src::lib
+
+fn harmonic_sum(n: Int) : BigRat {
+  let s = rat_from_i64(0, 1)
+  for k in 1..(n + 1) {
+    let s = rat_add(s, rat_from_i64(1, k))
+  }
+  return s
+}
+
+test property_zero_rounding_drift {
+  let a = rat_from_i64(1, 3)
+  let b = rat_from_i64(1, 6)
+  let c = rat_from_i64(1, 2)
+  let res = rat_sub(rat_add(a, b), c)
+  assert rat_eq(res, rat_from_i64(0, 1))
+}
+
+test property_bigint_pow_and_div_roundtrip {
+  let two = big_from_i64(2)
+  let p100 = big_pow(two, 100)
+  let p50 = big_pow(two, 50)
+  let dm = big_div_mod(p100, p50)
+  assert big_eq(dm[0], p50)
+  assert big_eq(dm[1], big_zero())
+}
+
+test property_continued_fraction_roundtrip {
+  let r = rat_from_i64(355, 113)
+  let cf = to_continued_fraction(r)
+  let rec = from_continued_fraction(cf)
+  assert rat_eq(r, rec)
+
+  let convs = convergents(cf)
+  assert convs.len() >= 2
+  assert rat_eq(convs[convs.len() - 1], r)
+}
+
+test property_best_approx_max_denom {
+  let r = rat_from_i64(355, 113)
+  let approx = best_approx_with_max_denom(r, big_from_i64(10))
+  assert rat_eq(approx, rat_from_i64(22, 7))
+}
+
+test property_harmonic_sum_exact {
+  let h5 = harmonic_sum(5)
+  assert rat_eq(h5, rat_from_i64(137, 60))
+}
+
+test witness_reversible_rational_branch {
+  rational_op_step(3)
+  assert ExactOpsCount(1) == 1
+  assert ReductionCount(1) == 3
+}

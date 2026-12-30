@@ -1,0 +1,46 @@
+/// Adversarial, Type-Error & Depth-Bound Suite (✕ PRUNED) for `@veyll/query-parser`.
+
+use src::lib
+
+fn sample_schema_adv() : List<FieldSchema> {
+  return [
+    FieldSchema { name: "tick", ty: "Tick" },
+    FieldSchema { name: "service", ty: "String" },
+    FieldSchema { name: "status", ty: "Int" },
+  ]
+}
+
+test pruned_parse_depth_and_negative_nodes {
+  // ParseDepth > MaxParseDepth (64) violates DepthBounded -> commit pruned
+  parse_step(5, 65)
+  assert ParseDepth(1) == 0
+  assert AstNodeCount(1) == 0
+
+  // Negative AstNodeCount violates NonNegativeNodes
+  parse_step(-1, 2)
+  assert AstNodeCount(2) == 0
+}
+
+test adversarial_malformed_queries_depth_bombs_and_type_errors {
+  // Unterminated string, dangling operator, unbalanced parens
+  assert parse_query("service == \"unterminated", 32).is_none()
+  assert parse_query("status == ", 32).is_none()
+  assert parse_query("(status == 200", 32).is_none()
+  assert parse_query("", 32).is_none()
+
+  // Nesting depth bomb rejected when max_depth = 2
+  assert parse_query("(((status == 200)))", 2).is_none()
+
+  // Typecheck must reject unknown field, non-Bool root, =~ on Int, BETWEEN on String
+  let a_unk = match parse_query("missing_col == 1", 32) { Option::Some(a) => a, Option::None => AstArena { nodes: [], root: -1 } }
+  assert !typecheck_query(a_unk, sample_schema_adv()).ok
+
+  let a_int_root = match parse_query("status", 32) { Option::Some(a) => a, Option::None => AstArena { nodes: [], root: -1 } }
+  assert !typecheck_query(a_int_root, sample_schema_adv()).ok
+
+  let a_bad_re = match parse_query("status =~ \"20*\"", 32) { Option::Some(a) => a, Option::None => AstArena { nodes: [], root: -1 } }
+  assert !typecheck_query(a_bad_re, sample_schema_adv()).ok
+
+  let a_bad_btw = match parse_query("service BETWEEN 1 AND 5", 32) { Option::Some(a) => a, Option::None => AstArena { nodes: [], root: -1 } }
+  assert !typecheck_query(a_bad_btw, sample_schema_adv()).ok
+}

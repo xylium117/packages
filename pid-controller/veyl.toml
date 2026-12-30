@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/pid-controller"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Discrete PID/LQR/MPC control suite with back-calculation anti-windup, derivative filtering, bumpless transfer, and saturation bounds."
+license = "MIT OR Apache-2.0"
+keywords = ["pid", "lqr", "mpc", "control", "anti-windup", "bumpless", "saturation"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["science", "algorithms"]
+[dependencies]
+"@core/reversible-ring" = { version = "1.0.0", path = "../reversible-ring" }
+"@veyll/unit-bounds" = { version = "1.0.0", path = "../unit-bounds" }
+
+[constraints]
+NonNegativeControlSteps = "forall t: ControlSteps(t) >= 0"
+ZeroSaturationViolations = "forall t: ActuatorSaturationViolations(t) == 0"
+NonNegativeWindupEvents = "forall t: WindupClampedEvents(t) >= 0"
+BumplessTransferValid = "forall t: BumplessSwitchFlag(t) == 1"

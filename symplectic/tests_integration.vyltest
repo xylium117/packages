@@ -1,0 +1,59 @@
+/// Integration & Order-Accuracy Verification Suite (● VERIFIED) for `@veyll/symplectic`.
+
+use src::lib
+
+fn get_drift(opt: Option<TrajectoryResult>) : Float {
+  return match opt {
+    Option::Some(r) => r.max_energy_drift,
+    Option::None => 1000.0,
+  }
+}
+
+fn check_yoshida_order_hierarchy() : Bool {
+  let dt = 0.08
+  let steps = 80
+  let v2_opt = integrate_trajectory(HamiltonianSystem::NonlinearPendulum, IntegratorKind::VelocityVerlet, [1.0], [0.0], 1.0, dt, steps)
+  let y4_opt = integrate_trajectory(HamiltonianSystem::NonlinearPendulum, IntegratorKind::Yoshida4, [1.0], [0.0], 1.0, dt, steps)
+  let y6_opt = integrate_trajectory(HamiltonianSystem::NonlinearPendulum, IntegratorKind::Yoshida6, [1.0], [0.0], 1.0, dt, steps)
+  let y8_opt = integrate_trajectory(HamiltonianSystem::NonlinearPendulum, IntegratorKind::Yoshida8, [1.0], [0.0], 1.0, dt, steps)
+  if v2_opt.is_none() || y4_opt.is_none() || y6_opt.is_none() || y8_opt.is_none() {
+    return false
+  }
+  let dv2 = get_drift(v2_opt)
+  let dy4 = get_drift(y4_opt)
+  let dy6 = get_drift(y6_opt)
+  let dy8 = get_drift(y8_opt)
+  return dy4 < dv2 && dy6 < dy4 && dy8 < 0.000001
+}
+
+fn check_kepler_angular_momentum_conservation() : Bool {
+  let kep_opt = integrate_trajectory(HamiltonianSystem::Kepler2D, IntegratorKind::ForestRuth4, [1.0, 0.0], [0.0, 0.75], 1.0, 0.01, 400)
+  if kep_opt.is_none() { return false }
+  return match kep_opt {
+    Option::Some(r) => r.max_ang_mom_drift < 0.000001 && r.max_energy_drift < 0.0001,
+    Option::None => false,
+  }
+}
+
+fn check_leapfrog_and_implicit_midpoint() : Bool {
+  let lf_opt = integrate_trajectory(HamiltonianSystem::DoubleWell, IntegratorKind::Leapfrog, [0.8], [0.2], 1.0, 0.02, 200)
+  let imp_opt = integrate_trajectory(HamiltonianSystem::DoubleWell, IntegratorKind::ImplicitMidpoint, [0.8], [0.2], 1.0, 0.02, 200)
+  if lf_opt.is_none() || imp_opt.is_none() { return false }
+  let vol_err = estimate_phase_volume_error(HamiltonianSystem::HarmonicOscillator, IntegratorKind::VelocityVerlet, PhaseState { q: [1.0], p: [0.0], mass: 1.0, sim_time: 0.0 }, 0.05)
+  return get_drift(lf_opt) < 0.001 && get_drift(imp_opt) < 0.001 && vol_err < 0.0001
+}
+
+test verified_yoshida_higher_order_accuracy {
+  assert check_yoshida_order_hierarchy()
+  record_integration_step(100, 50000, 10, 0)
+  assert IntegrationSteps(1) == 100
+  assert EnergyDriftMicro(1) <= MaxDriftMicro(1)
+}
+
+test verified_kepler_angular_momentum {
+  assert check_kepler_angular_momentum_conservation()
+}
+
+test verified_leapfrog_implicit_midpoint_and_liouville {
+  assert check_leapfrog_and_implicit_midpoint()
+}

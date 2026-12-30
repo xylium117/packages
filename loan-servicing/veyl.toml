@@ -1,0 +1,23 @@
+[package]
+name = "@veyll/loan-servicing"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Loan servicing engine covering origination, amortization, escrow tax/insurance disbursement, delinquency buckets, forbearance, and payoff quotes."
+license = "MIT OR Apache-2.0"
+keywords = ["loan-servicing", "amortization", "escrow", "delinquency", "forbearance", "payoff"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["finance", "formal-verification"]
+[dependencies]
+"@veyll/interest-laws" = { version = "1.0.0", path = "../interest-laws" }
+"@veyll/ledger" = { version = "1.0.0", path = "../ledger" }
+"@veyll/deadline-rules" = { version = "1.0.0", path = "../deadline-rules" }
+
+[constraints]
+MonotonicLoanTick = "forall t: LoanTick(t) >= 0"
+NonNegativePrincipal = "forall t: PrincipalOutstandingCents(t) >= 0"
+NonNegativeEscrow = "forall t: EscrowBalanceCents(t) >= 0"
+NonNegativeDelinquent = "forall t: DelinquentLoans(t) >= 0"
+NonNegativeInterest = "forall t: TotalInterestCollectedCents(t) >= 0"

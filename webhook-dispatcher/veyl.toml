@@ -1,0 +1,21 @@
+[package]
+name = "@veyll/webhook-dispatcher"
+version = "1.0.0"
+edition = "2026"
+class = "weave"
+description = "Signed, retried, ordered webhook delivery platform with endpoint health breakers, payload inspection, and replay UI feeds."
+license = "MIT OR Apache-2.0"
+keywords = ["webhook", "dispatcher", "hmac", "circuit-breaker", "retry", "replay"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[dependencies]
+"@veyll/outbox-buffer" = { version = "1.0.0", path = "../outbox-buffer" }
+"@veyll/retry-backoff" = { version = "1.0.0", path = "../retry-backoff" }
+
+[constraints]
+NonNegativePendingDeliveries = "forall t: PendingDeliveries(t) >= 0"
+NonNegativeDelivered = "forall t: DeliveredCount(t) >= 0"
+NonNegativeDeadLetterWebhooks = "forall t: DeadLetterWebhooks(t) >= 0"
+NonNegativeOpenBreakers = "forall t: OpenBreakers(t) >= 0"

@@ -1,0 +1,37 @@
+use src::lib
+
+test demo_conjugate_vi_and_particle_filter {
+  let prior = [0.25, 0.25, 0.25, 0.25]
+  let lik = [0.1, 0.2, 0.5, 0.2]
+  let post = discrete_bayes_update(prior, lik)
+  assert post[2] == 0.5
+  let ci = discrete_credible_interval([1.0, 2.0, 3.0, 4.0], post, 0.1)
+  assert ci.lower <= ci.upper
+
+  let b0 = BetaPosterior { alpha: 2.0, beta: 2.0 }
+  let b1 = update_beta_binomial(b0, 14, 20)
+  assert beta_mean(b1) > 0.6
+  let bci = beta_credible_95(b1)
+  assert bci.lower > 0.4 && bci.upper < 0.9
+
+  let vi = vi_fit_gaussian_mean_field(
+  NormalPosterior { mean: 0.0, variance: 4.0 },
+  [2.1, 1.9, 2.0, 2.2],
+  0.25,
+  80,
+  0.02
+  )
+  assert vi.mu_q > 1.8 && vi.mu_q < 2.2
+
+  let pf0 = ParticleFilter {
+    states: [0.0, 1.0, 2.0, 3.0, 4.0],
+    weights: [0.2, 0.2, 0.2, 0.2, 0.2],
+    ess: 5.0,
+  }
+  let pf1 = pf_update_gaussian(pf0, 2.0, 0.5, 3.0)
+  assert pf1.ess >= 3.0
+
+  record_bayes_update(1, 1000000, 1000000, 50, 100)
+  assert UpdateStep(1) == 1
+  assert PosteriorSumMicro(1) == 1000000
+}

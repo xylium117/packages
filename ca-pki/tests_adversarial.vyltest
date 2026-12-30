@@ -1,0 +1,43 @@
+/// Adversarial & Temporal Pruning Suite for `@veyll/ca-pki`.
+
+use src::lib
+
+fn check_adversarial_pki() : Bool {
+  let p0 = pki_new("Root", "prod.veyll", 1000, 0)
+  let over_ttl = submit_csr_and_issue(p0, CsrRequest {
+    common_name: "web.prod.veyll",
+    san_domain: "web.prod.veyll",
+    public_key: "K1",
+    issuer_serial: "SER-0",
+    requested_ttl_ms: 5000,
+  }, 10)
+  let bad_domain = submit_csr_and_issue(p0, CsrRequest {
+    common_name: "evil.com",
+    san_domain: "evil.com",
+    public_key: "K2",
+    issuer_serial: "SER-0",
+    requested_ttl_ms: 500,
+  }, 10)
+  let root_revoke = revoke_cert(p0, "SER-0", "SELF", 20)
+
+  return over_ttl.is_none() && bad_domain.is_none() && root_revoke.is_none()
+}
+
+test pruned_ttl_and_chain_violations {
+  issue_cert_branch(3600000, 0)
+  assert IssuedCerts(1) == 1
+
+  issue_cert_branch(99999999, 0)
+  assert IssuedCerts(2) == 1
+
+  issue_cert_branch(1000, 1)
+  assert IssuedCerts(3) == 1
+  assert ChainViolations(3) == 0
+
+  revoke_cert_branch()
+  assert RevokedCerts(4) == 1
+}
+
+test adversarial_csr_policy_and_root_protection {
+  assert check_adversarial_pki()
+}

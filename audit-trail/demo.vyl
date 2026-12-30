@@ -1,0 +1,32 @@
+/// Demonstration of `@veyll/audit-trail` hash-chained logging, legal holds, and export.
+
+use src::lib
+
+fn run_demo() : Bool {
+  let a0 = audit_new()
+  let ap1 = match audit_append(a0, "alice", "LOGIN", "portal", 0, 100, 200) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a0, 0),
+  }
+  let a1 = ap1[0]
+  let s1 = ap1[1]
+  let ap2 = match audit_append(a1, "alice", "EXPORT", "ledger/q1", s1, 110, 200) {
+    Result::Ok(p) => p,
+    Result::Err(_) => (a1, 0),
+  }
+  let a2 = ap2[0]
+  let chain_ok = audit_verify_chain(a2)
+  let exp_ok = match audit_export_bundle(a2, "reg-2026-q1") {
+    Result::Ok(b) => b.verified,
+    Result::Err(_) => false,
+  }
+  return chain_ok && exp_ok
+}
+
+fn main() {
+  let _ = run_demo()
+}
+
+test demo_audit_trail {
+  assert run_demo()
+}

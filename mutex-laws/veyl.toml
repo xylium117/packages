@@ -1,0 +1,20 @@
+[package]
+name = "@veyll/mutex-laws"
+version = "1.0.0"
+edition = "2026"
+class = "knot"
+description = "Mutual exclusion, deadlock/livelock freedom, lock-hierarchy acyclicity, starvation bounds, reentrancy limits, and reader-writer fairness invariants."
+license = "MIT OR Apache-2.0"
+keywords = ["mutex", "locks", "deadlock", "livelock", "rwlock", "reentrancy", "concurrency"]
+
+repository = "https://github.com/veyll-lang/packages"
+homepage = "https://veyll-lang.github.io/loom/"
+categories = ["distributed-systems", "concurrency"]
+[constraints]
+MutualExclusion = "forall t: HoldersInCritical(t) <= 1 && HoldersInCritical(t) >= 0"
+DeadlockFreedom = "forall t: WaitGraphCycles(t) == 0"
+LivelockBounded = "forall t: LivelockSpins(t) <= MaxSpinBound(t)"
+LockHierarchyStrict = "forall t: NextLockRank(t) > HeldLockRank(t)"
+StarvationBounded = "forall t: WaitTicks(t) <= MaxWaitBound(t)"
+ReentrancyBounded = "forall t: ReentrantDepth(t) >= 0 && ReentrantDepth(t) <= MaxReentrantDepth(t)"
+ReaderWriterExclusion = "forall t: ActiveWriters(t) <= 1 && (ActiveWriters(t) == 0 || ActiveReaders(t) == 0)"

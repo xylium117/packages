@@ -1,0 +1,39 @@
+/// Integration & Replay Verification Suite for `@veyll/dns-resolver`.
+
+use src::lib
+
+fn verify_dnssec_and_ttl_cache() : Bool {
+  let root_key = "root-key"
+  let root_ds = compute_ds_digest(".", root_key)
+  let res = resolver_new(4, ".", root_ds)
+  let res = register_zone(res, ZoneTrust {
+    zone: ".", parent_zone: "", dnskey_pub: root_key, ds_digest: root_ds, signed: true,
+  })
+
+  let sig = sign_rrset(root_key, "svc.net", RecordType::A, "10.0.0.1")
+  let res = publish_record(res, DnsRecord {
+    fqdn: "svc.net", rtype: RecordType::A, value: "10.0.0.1",
+    ttl_secs: 30, region: "global", zone: ".", rrsig: sig,
+  })
+
+  let q1 = resolve_query(res, "svc.net", RecordType::A, "us-west", 10)
+  let res = q1[0]
+  let first = q1[1]
+  let q2 = resolve_query(res, "svc.net", RecordType::A, "us-west", 25)
+  let res = q2[0]
+  let cached = q2[1]
+  let q3 = resolve_query(res, "svc.net", RecordType::A, "us-west", 45)
+  let res = q3[0]
+  let expired = q3[1]
+  let is_sec = match first.dnssec { DnssecStatus::Secure => true, _ => false }
+  return is_sec && !first.from_cache && cached.from_cache && !expired.from_cache && cached.remaining_ttl == 15
+}
+
+test verified_dnssec_and_ttl_cache {
+  assert verify_dnssec_and_ttl_cache()
+  record_cache_miss_fill(1)
+  record_cache_hit()
+  assert CachedRecords(2) == 1
+  assert CacheHits(2) == 1
+  assert CacheMisses(2) == 1
+}

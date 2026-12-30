@@ -1,0 +1,59 @@
+/// Property-based, parser precedence & evaluator tests (● VERIFIED) for `@veyll/query-parser`.
+
+use src::lib
+
+fn sample_schema() : List<FieldSchema> {
+  return [
+    FieldSchema { name: "tick", ty: "Tick" },
+    FieldSchema { name: "service", ty: "String" },
+    FieldSchema { name: "status", ty: "Int" },
+    FieldSchema { name: "active", ty: "Bool" },
+  ]
+}
+
+fn sample_env(tick: Int, service: String, status: Int, active: Bool) : QueryEnv {
+  return QueryEnv {
+    keys: ["tick", "service", "status", "active"],
+    types: ["Tick", "String", "Int", "Bool"],
+    str_vals: ["", service, "", ""],
+    int_vals: [tick, 0, status, 0],
+    bool_vals: [false, false, false, active],
+  }
+}
+
+test property_pratt_precedence_between_regex_and_in {
+  let q = "active == true AND tick BETWEEN 100 AND 200 AND (service =~ \"^api-*\" OR status IN (200, 201))"
+  let arena = match parse_query(q, 32) {
+    Option::Some(a) => a,
+    Option::None => AstArena { nodes: [], root: -1 },
+  }
+  assert arena.root >= 0
+
+  let tc = typecheck_query(arena, sample_schema())
+  assert tc.ok
+  assert tc.result_ty == "Bool"
+
+  let env_match = sample_env(150, "api-gateway", 500, true)
+  assert match eval_query(arena, env_match) { Option::Some(b) => b, Option::None => false }
+
+  let env_status = sample_env(150, "worker", 201, true)
+  assert match eval_query(arena, env_status) { Option::Some(b) => b, Option::None => false }
+
+  let env_out_of_range = sample_env(250, "api-gateway", 200, true)
+  assert match eval_query(arena, env_out_of_range) { Option::Some(b) => !b, Option::None => false }
+
+  parse_step(arena.nodes.len(), 3)
+  assert AstNodeCount(1) == arena.nodes.len()
+  assert ParseDepth(1) == 3
+}
+
+test property_not_operator_and_escaped_strings {
+  let q = "NOT (status >= 500) AND service == \"auth\\\"v2\""
+  let arena = match parse_query(q, 32) {
+    Option::Some(a) => a,
+    Option::None => AstArena { nodes: [], root: -1 },
+  }
+  assert typecheck_query(arena, sample_schema()).ok
+  let env = sample_env(10, "auth\"v2", 200, true)
+  assert match eval_query(arena, env) { Option::Some(b) => b, Option::None => false }
+}

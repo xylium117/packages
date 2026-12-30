@@ -1,0 +1,695 @@
+/// `@core/priority-timeline` — Deterministic Discrete-Event Scheduler Strand.
+///
+/// Implements a deterministic discrete-event timeline with:
+/// - Total tie-breaking order `(tick ASC, priority ASC, seq_id ASC)`
+/// - Three selectable priority-queue backends:
+///   - `QueueBackend::BinaryHeap` (array-backed min-heap)
+///   - `QueueBackend::PairingHeap` (arena-backed pairing heap with two-pass meld)
+///   - `QueueBackend::CalendarQueue` (multi-bucket circular calendar queue)
+/// - O(1) lazy-generation `cancel(seq_id)` and `reschedule(seq_id, new_tick, new_priority)`
+/// - `step_next()` and `drain_until(max_tick)`
+
+use std::collections
+use std::hash
+
+// ── Strand Temporal State & Reversible Transitions ─────────────────────────
+
+state SimTick(t) : Int = 0
+state PendingEvents(t) : Int = 0
+state DispatchedEvents(t) : Int = 0
+state CancelledEvents(t) : Int = 0
+state NextSeqId(t) : Int = 1
+
+constraint MonotonicSimTick {
+  forall t: SimTick(t) >= 0
+}
+
+constraint NonNegativePending {
+  forall t: PendingEvents(t) >= 0
+}
+
+constraint NonNegativeDispatched {
+  forall t: DispatchedEvents(t) >= 0
+}
+
+constraint NonNegativeCancelled {
+  forall t: CancelledEvents(t) >= 0
+}
+
+constraint PositiveSeqId {
+  forall t: NextSeqId(t) >= 1
+}
+
+branch schedule_event() {
+  commit ~> PendingEvents(t + 1) = PendingEvents(t) + 1
+  commit ~> NextSeqId(t + 1) = NextSeqId(t) + 1
+  revert ~> PendingEvents(t + 1) = PendingEvents(t)
+  revert ~> NextSeqId(t + 1) = NextSeqId(t)
+}
+
+branch dispatch_event(next_tick: Int) {
+  commit ~> SimTick(t + 1) = next_tick
+  commit ~> PendingEvents(t + 1) = PendingEvents(t) - 1
+  commit ~> DispatchedEvents(t + 1) = DispatchedEvents(t) + 1
+  revert ~> SimTick(t + 1) = SimTick(t)
+  revert ~> PendingEvents(t + 1) = PendingEvents(t)
+  revert ~> DispatchedEvents(t + 1) = DispatchedEvents(t)
+}
+
+branch cancel_event() {
+  commit ~> PendingEvents(t + 1) = PendingEvents(t) - 1
+  commit ~> CancelledEvents(t + 1) = CancelledEvents(t) + 1
+  revert ~> PendingEvents(t + 1) = PendingEvents(t)
+  revert ~> CancelledEvents(t + 1) = CancelledEvents(t)
+}
+
+branch reschedule_event() {
+  commit ~> NextSeqId(t + 1) = NextSeqId(t)
+  revert ~> NextSeqId(t + 1) = NextSeqId(t)
+}
+
+// ── Event & Tie-Breaking Order ─────────────────────────────────────────────
+
+pub enum QueueBackend {
+  BinaryHeap,
+  PairingHeap,
+  CalendarQueue,
+}
+
+pub struct EventItem {
+  tick: Int,
+  priority: Int,
+  seq_id: Int,
+  gen: Int,
+  payload: Int,
+}
+
+/// Deterministic total order: `(tick ASC, priority ASC, seq_id ASC)`.
+pub fn event_comes_before(a: EventItem, b: EventItem) : Bool {
+  if a.tick != b.tick {
+    return a.tick < b.tick
+  }
+  if a.priority != b.priority {
+    return a.priority < b.priority
+  }
+  return a.seq_id < b.seq_id
+}
+
+// ── Backend 1: Binary Min-Heap ─────────────────────────────────────────────
+
+pub struct BinaryHeapQueue {
+  items: List<EventItem>,
+}
+
+pub fn bheap_new() : BinaryHeapQueue {
+  return BinaryHeapQueue { items: [] }
+}
+
+pub fn bheap_push(q: BinaryHeapQueue, item: EventItem) : BinaryHeapQueue {
+  let xs = list_push(q.items, item)
+  let idx = xs.len() - 1
+  let done = false
+  while idx > 0 && !done {
+    let parent = (idx - 1) / 2
+    if event_comes_before(xs[idx], xs[parent]) {
+      let tmp = xs[parent]
+      let xs = list_set(xs, parent, xs[idx])
+      let xs = list_set(xs, idx, tmp)
+      let idx = parent
+    } else {
+      let done = true
+    }
+  }
+  return BinaryHeapQueue { items: xs }
+}
+
+pub fn bheap_pop_min(q: BinaryHeapQueue) : (Option<EventItem>, BinaryHeapQueue) {
+  let n = q.items.len()
+  if n == 0 {
+    return (Option::None, q)
+  }
+  let top = q.items[0]
+  if n == 1 {
+    return (Option::Some(top), bheap_new())
+  }
+  let xs = list_set(q.items, 0, q.items[n - 1])
+  let xs = list_drop_last(xs)
+  let m = xs.len()
+  let idx = 0
+  let done = false
+  while !done {
+    let left = (2 * idx) + 1
+    let right = left + 1
+    let smallest = idx
+    if left < m {
+      if event_comes_before(xs[left], xs[smallest]) {
+        let smallest = left
+      }
+    }
+    if right < m {
+      if event_comes_before(xs[right], xs[smallest]) {
+        let smallest = right
+      }
+    }
+    if smallest != idx {
+      let tmp = xs[idx]
+      let xs = list_set(xs, idx, xs[smallest])
+      let xs = list_set(xs, smallest, tmp)
+      let idx = smallest
+    } else {
+      let done = true
+    }
+  }
+  return (Option::Some(top), BinaryHeapQueue { items: xs })
+}
+
+// ── Backend 2: Pairing Heap (Arena-Backed Two-Pass Meld) ───────────────────
+
+pub struct PairingNode {
+  item: EventItem,
+  first_child: Int,
+  next_sibling: Int,
+}
+
+pub struct PairingHeapQueue {
+  root: Int,
+  nodes: List<PairingNode>,
+}
+
+pub fn pheap_new() : PairingHeapQueue {
+  return PairingHeapQueue { root: -1, nodes: [] }
+}
+
+fn pheap_meld(nodes: List<PairingNode>, a: Int, b: Int) : (List<PairingNode>, Int) {
+  if a < 0 {
+    return (nodes, b)
+  }
+  if b < 0 {
+    return (nodes, a)
+  }
+  let na = nodes[a]
+  let nb = nodes[b]
+  if event_comes_before(na.item, nb.item) {
+    let nb_upd = PairingNode {
+      item: nb.item,
+      first_child: nb.first_child,
+      next_sibling: na.first_child,
+    }
+    let nodes = list_set(nodes, b, nb_upd)
+    let na_upd = PairingNode {
+      item: na.item,
+      first_child: b,
+      next_sibling: -1,
+    }
+    let nodes = list_set(nodes, a, na_upd)
+    return (nodes, a)
+  } else {
+    let na_upd = PairingNode {
+      item: na.item,
+      first_child: na.first_child,
+      next_sibling: nb.first_child,
+    }
+    let nodes = list_set(nodes, a, na_upd)
+    let nb_upd = PairingNode {
+      item: nb.item,
+      first_child: a,
+      next_sibling: -1,
+    }
+    let nodes = list_set(nodes, b, nb_upd)
+    return (nodes, b)
+  }
+}
+
+pub fn pheap_push(q: PairingHeapQueue, item: EventItem) : PairingHeapQueue {
+  let id = q.nodes.len()
+  let node = PairingNode { item: item, first_child: -1, next_sibling: -1 }
+  let nodes = list_push(q.nodes, node)
+  let res = pheap_meld(nodes, q.root, id)
+  return PairingHeapQueue { root: res[1], nodes: res[0] }
+}
+
+fn pheap_merge_pairs(nodes: List<PairingNode>, first: Int) : (List<PairingNode>, Int) {
+  if first < 0 {
+    return (nodes, -1)
+  }
+  // Collect sibling chain
+  let siblings : List<Int> = []
+  let cur = first
+  while cur >= 0 {
+    let next_sib = nodes[cur].next_sibling
+    let cleaned = PairingNode {
+      item: nodes[cur].item,
+      first_child: nodes[cur].first_child,
+      next_sibling: -1,
+    }
+    let nodes = list_set(nodes, cur, cleaned)
+    let siblings = list_push(siblings, cur)
+    let cur = next_sib
+  }
+  // Pass 1: left-to-right pairwise meld
+  let paired : List<Int> = []
+  let sn = siblings.len()
+  let i = 0
+  while i < sn {
+    if i + 1 < sn {
+      let mres = pheap_meld(nodes, siblings[i], siblings[i + 1])
+      let nodes = mres[0]
+      let paired = list_push(paired, mres[1])
+      let i = i + 2
+    } else {
+      let paired = list_push(paired, siblings[i])
+      let i = i + 1
+    }
+  }
+  // Pass 2: right-to-left cumulative meld
+  let pn = paired.len()
+  let acc = paired[pn - 1]
+  let idx = pn - 2
+  while idx >= 0 {
+    let mres = pheap_meld(nodes, paired[idx], acc)
+    let nodes = mres[0]
+    let acc = mres[1]
+    let idx = idx - 1
+  }
+  return (nodes, acc)
+}
+
+pub fn pheap_pop_min(q: PairingHeapQueue) : (Option<EventItem>, PairingHeapQueue) {
+  if q.root < 0 {
+    return (Option::None, q)
+  }
+  let top_node = q.nodes[q.root]
+  let merged = pheap_merge_pairs(q.nodes, top_node.first_child)
+  return (Option::Some(top_node.item), PairingHeapQueue { root: merged[1], nodes: merged[0] })
+}
+
+// ── Backend 3: Calendar Queue ──────────────────────────────────────────────
+
+pub struct CalendarQueue {
+  bucket_width: Int,
+  num_buckets: Int,
+  last_tick: Int,
+  buckets: List<List<EventItem>>,
+  count: Int,
+}
+
+pub fn cal_new(bucket_width: Int, num_buckets: Int) : CalendarQueue {
+  let bw = if bucket_width < 1 { 1 } else { bucket_width }
+  let nb = if num_buckets < 2 { 2 } else { num_buckets }
+  let bs : List<List<EventItem>> = []
+  for i in 0..nb {
+    let bs = list_push(bs, [])
+  }
+  return CalendarQueue {
+    bucket_width: bw,
+    num_buckets: nb,
+    last_tick: 0,
+    buckets: bs,
+    count: 0,
+  }
+}
+
+pub fn cal_enqueue(q: CalendarQueue, item: EventItem) : CalendarQueue {
+  let b_idx = (item.tick / q.bucket_width) % q.num_buckets
+  let bucket = list_push(q.buckets[b_idx], item)
+  let next_buckets = list_set(q.buckets, b_idx, bucket)
+  return CalendarQueue {
+    bucket_width: q.bucket_width,
+    num_buckets: q.num_buckets,
+    last_tick: q.last_tick,
+    buckets: next_buckets,
+    count: q.count + 1,
+  }
+}
+
+fn find_min_in_bucket(xs: List<EventItem>) : Int {
+  let best = 0
+  let n = xs.len()
+  for i in 1..n {
+    if event_comes_before(xs[i], xs[best]) {
+      let best = i
+    }
+  }
+  return best
+}
+
+fn remove_event_at(xs: List<EventItem>, idx: Int) : List<EventItem> {
+  let pre = list_slice(xs, 0, idx)
+  let suf = list_slice(xs, idx + 1, xs.len())
+  return list_concat(pre, suf)
+}
+
+pub fn cal_dequeue_min(q: CalendarQueue) : (Option<EventItem>, CalendarQueue) {
+  if q.count == 0 {
+    return (Option::None, q)
+  }
+  let year_span = q.bucket_width * q.num_buckets
+  let year_start = (q.last_tick / year_span) * year_span
+  let start_b = (q.last_tick / q.bucket_width) % q.num_buckets
+  // Scan current year's remaining buckets
+  for off in 0..q.num_buckets {
+    let b_idx = (start_b + off) % q.num_buckets
+    let bucket = q.buckets[b_idx]
+    if bucket.len() > 0 {
+      let min_i = find_min_in_bucket(bucket)
+      let cand = bucket[min_i]
+      if cand.tick < year_start + year_span {
+        let next_bucket = remove_event_at(bucket, min_i)
+        let next_buckets = list_set(q.buckets, b_idx, next_bucket)
+        return (Option::Some(cand), CalendarQueue {
+          bucket_width: q.bucket_width,
+          num_buckets: q.num_buckets,
+          last_tick: cand.tick,
+          buckets: next_buckets,
+          count: q.count - 1,
+        })
+      }
+    }
+  }
+  // Fallback: global minimum across all buckets (advances year)
+  let best_b = -1
+  let best_i = -1
+  for b_idx in 0..q.num_buckets {
+    let bucket = q.buckets[b_idx]
+    if bucket.len() > 0 {
+      let min_i = find_min_in_bucket(bucket)
+      if best_b < 0 {
+        let best_b = b_idx
+        let best_i = min_i
+      } else {
+        if event_comes_before(bucket[min_i], q.buckets[best_b][best_i]) {
+          let best_b = b_idx
+          let best_i = min_i
+        }
+      }
+    }
+  }
+  let winner = q.buckets[best_b][best_i]
+  let next_bucket = remove_event_at(q.buckets[best_b], best_i)
+  let next_buckets = list_set(q.buckets, best_b, next_bucket)
+  return (Option::Some(winner), CalendarQueue {
+    bucket_width: q.bucket_width,
+    num_buckets: q.num_buckets,
+    last_tick: winner.tick,
+    buckets: next_buckets,
+    count: q.count - 1,
+  })
+}
+
+// ── Unified Discrete-Event Timeline Scheduler ──────────────────────────────
+
+pub struct TimelineScheduler {
+  backend: QueueBackend,
+  current_tick: Int,
+  next_seq_id: Int,
+  pending_count: Int,
+  dispatched_count: Int,
+  cancelled_count: Int,
+  active_gens: List<Int>,
+  payloads: List<Int>,
+  bheap: BinaryHeapQueue,
+  pheap: PairingHeapQueue,
+  calq: CalendarQueue,
+}
+
+/// Construct a new `TimelineScheduler` with the chosen `QueueBackend`.
+pub fn scheduler_new(backend: QueueBackend, cal_width: Int, cal_buckets: Int) : TimelineScheduler {
+  return TimelineScheduler {
+    backend: backend,
+    current_tick: 0,
+    next_seq_id: 0,
+    pending_count: 0,
+    dispatched_count: 0,
+    cancelled_count: 0,
+    active_gens: [],
+    payloads: [],
+    bheap: bheap_new(),
+    pheap: pheap_new(),
+    calq: cal_new(cal_width, cal_buckets),
+  }
+}
+
+fn push_to_backend(sched: TimelineScheduler, item: EventItem) : TimelineScheduler {
+  return match sched.backend {
+    QueueBackend::BinaryHeap => TimelineScheduler {
+      backend: sched.backend,
+      current_tick: sched.current_tick,
+      next_seq_id: sched.next_seq_id,
+      pending_count: sched.pending_count,
+      dispatched_count: sched.dispatched_count,
+      cancelled_count: sched.cancelled_count,
+      active_gens: sched.active_gens,
+      payloads: sched.payloads,
+      bheap: bheap_push(sched.bheap, item),
+      pheap: sched.pheap,
+      calq: sched.calq,
+    },
+    QueueBackend::PairingHeap => TimelineScheduler {
+      backend: sched.backend,
+      current_tick: sched.current_tick,
+      next_seq_id: sched.next_seq_id,
+      pending_count: sched.pending_count,
+      dispatched_count: sched.dispatched_count,
+      cancelled_count: sched.cancelled_count,
+      active_gens: sched.active_gens,
+      payloads: sched.payloads,
+      bheap: sched.bheap,
+      pheap: pheap_push(sched.pheap, item),
+      calq: sched.calq,
+    },
+    QueueBackend::CalendarQueue => TimelineScheduler {
+      backend: sched.backend,
+      current_tick: sched.current_tick,
+      next_seq_id: sched.next_seq_id,
+      pending_count: sched.pending_count,
+      dispatched_count: sched.dispatched_count,
+      cancelled_count: sched.cancelled_count,
+      active_gens: sched.active_gens,
+      payloads: sched.payloads,
+      bheap: sched.bheap,
+      pheap: sched.pheap,
+      calq: cal_enqueue(sched.calq, item),
+    },
+  }
+}
+
+fn pop_from_backend(sched: TimelineScheduler) : (Option<EventItem>, TimelineScheduler) {
+  return match sched.backend {
+    QueueBackend::BinaryHeap => {
+      let res = bheap_pop_min(sched.bheap)
+      (res[0], TimelineScheduler {
+        backend: sched.backend,
+        current_tick: sched.current_tick,
+        next_seq_id: sched.next_seq_id,
+        pending_count: sched.pending_count,
+        dispatched_count: sched.dispatched_count,
+        cancelled_count: sched.cancelled_count,
+        active_gens: sched.active_gens,
+        payloads: sched.payloads,
+        bheap: res[1],
+        pheap: sched.pheap,
+        calq: sched.calq,
+      })
+    },
+    QueueBackend::PairingHeap => {
+      let res = pheap_pop_min(sched.pheap)
+      (res[0], TimelineScheduler {
+        backend: sched.backend,
+        current_tick: sched.current_tick,
+        next_seq_id: sched.next_seq_id,
+        pending_count: sched.pending_count,
+        dispatched_count: sched.dispatched_count,
+        cancelled_count: sched.cancelled_count,
+        active_gens: sched.active_gens,
+        payloads: sched.payloads,
+        bheap: sched.bheap,
+        pheap: res[1],
+        calq: sched.calq,
+      })
+    },
+    QueueBackend::CalendarQueue => {
+      let res = cal_dequeue_min(sched.calq)
+      (res[0], TimelineScheduler {
+        backend: sched.backend,
+        current_tick: sched.current_tick,
+        next_seq_id: sched.next_seq_id,
+        pending_count: sched.pending_count,
+        dispatched_count: sched.dispatched_count,
+        cancelled_count: sched.cancelled_count,
+        active_gens: sched.active_gens,
+        payloads: sched.payloads,
+        bheap: sched.bheap,
+        pheap: sched.pheap,
+        calq: res[1],
+      })
+    },
+  }
+}
+
+/// Schedule a new event at `(tick, priority)` with `payload`, returning `(seq_id, updated_scheduler)`.
+/// Returns `Option::None` if `tick < sched.current_tick`.
+pub fn scheduler_schedule(
+sched: TimelineScheduler,
+tick: Int,
+priority: Int,
+payload: Int
+) : Option<(Int, TimelineScheduler)> {
+  if tick < sched.current_tick || tick < 0 {
+    return Option::None
+  }
+  let seq_id = sched.next_seq_id
+  let item = EventItem {
+    tick: tick,
+    priority: priority,
+    seq_id: seq_id,
+    gen: 1,
+    payload: payload,
+  }
+  let base = TimelineScheduler {
+    backend: sched.backend,
+    current_tick: sched.current_tick,
+    next_seq_id: seq_id + 1,
+    pending_count: sched.pending_count + 1,
+    dispatched_count: sched.dispatched_count,
+    cancelled_count: sched.cancelled_count,
+    active_gens: list_push(sched.active_gens, 1),
+    payloads: list_push(sched.payloads, payload),
+    bheap: sched.bheap,
+    pheap: sched.pheap,
+    calq: sched.calq,
+  }
+  return Option::Some((seq_id, push_to_backend(base, item)))
+}
+
+/// Cancel a pending event by `seq_id`. Returns `Option::None` if not currently pending.
+pub fn scheduler_cancel(sched: TimelineScheduler, seq_id: Int) : Option<TimelineScheduler> {
+  if seq_id < 0 || seq_id >= sched.active_gens.len() {
+    return Option::None
+  }
+  if sched.active_gens[seq_id] < 0 {
+    return Option::None
+  }
+  let next_gens = list_set(sched.active_gens, seq_id, -1)
+  return Option::Some(TimelineScheduler {
+    backend: sched.backend,
+    current_tick: sched.current_tick,
+    next_seq_id: sched.next_seq_id,
+    pending_count: sched.pending_count - 1,
+    dispatched_count: sched.dispatched_count,
+    cancelled_count: sched.cancelled_count + 1,
+    active_gens: next_gens,
+    payloads: sched.payloads,
+    bheap: sched.bheap,
+    pheap: sched.pheap,
+    calq: sched.calq,
+  })
+}
+
+/// Reschedule a pending event `seq_id` to `(new_tick, new_priority)` while preserving `seq_id`.
+pub fn scheduler_reschedule(
+sched: TimelineScheduler,
+seq_id: Int,
+new_tick: Int,
+new_priority: Int
+) : Option<TimelineScheduler> {
+  if new_tick < sched.current_tick || seq_id < 0 || seq_id >= sched.active_gens.len() {
+    return Option::None
+  }
+  let cur_gen = sched.active_gens[seq_id]
+  if cur_gen < 0 {
+    return Option::None
+  }
+  let next_gen = cur_gen + 1
+  let next_gens = list_set(sched.active_gens, seq_id, next_gen)
+  let item = EventItem {
+    tick: new_tick,
+    priority: new_priority,
+    seq_id: seq_id,
+    gen: next_gen,
+    payload: sched.payloads[seq_id],
+  }
+  let base = TimelineScheduler {
+    backend: sched.backend,
+    current_tick: sched.current_tick,
+    next_seq_id: sched.next_seq_id,
+    pending_count: sched.pending_count,
+    dispatched_count: sched.dispatched_count,
+    cancelled_count: sched.cancelled_count,
+    active_gens: next_gens,
+    payloads: sched.payloads,
+    bheap: sched.bheap,
+    pheap: sched.pheap,
+    calq: sched.calq,
+  }
+  return Option::Some(push_to_backend(base, item))
+}
+
+/// Pop and dispatch the next live event in deterministic `(tick, priority, seq_id)` order.
+pub fn scheduler_step_next(sched: TimelineScheduler) : (Option<EventItem>, TimelineScheduler) {
+  let cur = sched
+  let done = false
+  let found : Option<EventItem> = Option::None
+  while !done {
+    let popped = pop_from_backend(cur)
+    let cur = popped[1]
+    let maybe = popped[0]
+    let is_none = maybe.is_none()
+    if is_none {
+      let done = true
+    } else {
+      let ev = match maybe {
+        Option::Some(x) => x,
+        Option::None => EventItem { tick: 0, priority: 0, seq_id: 0, gen: 0, payload: 0 },
+      }
+      if cur.active_gens[ev.seq_id] == ev.gen {
+        let next_gens = list_set(cur.active_gens, ev.seq_id, -1)
+        let cur = TimelineScheduler {
+          backend: cur.backend,
+          current_tick: ev.tick,
+          next_seq_id: cur.next_seq_id,
+          pending_count: cur.pending_count - 1,
+          dispatched_count: cur.dispatched_count + 1,
+          cancelled_count: cur.cancelled_count,
+          active_gens: next_gens,
+          payloads: cur.payloads,
+          bheap: cur.bheap,
+          pheap: cur.pheap,
+          calq: cur.calq,
+        }
+        let found = Option::Some(ev)
+        let done = true
+      }
+    }
+  }
+  return (found, cur)
+}
+
+/// Drain all live events with `tick <= max_tick`, returning `(dispatched_events, updated_scheduler)`.
+pub fn scheduler_drain_all(sched: TimelineScheduler) : (List<EventItem>, TimelineScheduler) {
+  let out : List<EventItem> = []
+  let cur = sched
+  let done = false
+  while !done {
+    let step = scheduler_step_next(cur)
+    let cur = step[1]
+    let maybe = step[0]
+    if maybe.is_none() {
+      let done = true
+    } else {
+      let ev = match maybe {
+        Option::Some(x) => x,
+        Option::None => EventItem { tick: 0, priority: 0, seq_id: 0, gen: 0, payload: 0 },
+      }
+      let out = list_push(out, ev)
+    }
+  }
+  return (out, cur)
+}
+
+/// Verify scheduler invariants: non-negative counts and `pending + dispatched + cancelled == next_seq_id`.
+pub fn scheduler_invariants_hold(sched: TimelineScheduler) : Bool {
+  if sched.current_tick < 0 || sched.pending_count < 0 || sched.dispatched_count < 0 || sched.cancelled_count < 0 {
+    return false
+  }
+  return (sched.pending_count + sched.dispatched_count + sched.cancelled_count) == sched.next_seq_id
+}
