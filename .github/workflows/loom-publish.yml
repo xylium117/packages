@@ -6,10 +6,23 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run loom publish with --dry-run instead of live OIDC publish"
+        description: "Run loom publish with --dry-run instead of live publish"
         required: false
         default: true
         type: boolean
+      tag:
+        description: "Release tag to publish from (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+        type: string
+      auth_mode:
+        description: "Authentication mode (token uses LOOM_TOKEN secret; oidc uses keyless GitHub OIDC)"
+        required: false
+        default: "token"
+        type: choice
+        options:
+          - token
+          - oidc
 
 permissions:
   id-token: write
@@ -21,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       dry_run: ${{ steps.mode.outputs.dry_run }}
+      release_tag: ${{ steps.mode.outputs.release_tag }}
+      auth_mode: ${{ steps.mode.outputs.auth_mode }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Veyll & Loom
@@ -34,13 +49,20 @@ jobs:
         id: mode
         env:
           INPUT_DRY: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_AUTH: ${{ inputs.auth_mode }}
           EVENT: ${{ github.event_name }}
+          REL_TAG: ${{ github.event.release.tag_name }}
         run: |
           DRY="false"
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_DRY" = "true" ]; then
             DRY="true"
           fi
+          TAG="${REL_TAG:-${INPUT_TAG:-v1.0.0}}"
+          AUTH="${INPUT_AUTH:-token}"
           echo "dry_run=$DRY" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "auth_mode=$AUTH" >> "$GITHUB_OUTPUT"
           loom publish --manifest-dir double-entry --dry-run --strict-classes --json
 
   publish-knots:
@@ -65,6 +87,10 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: 4
           DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.preflight-gate.outputs.release_tag }}
+          AUTH_MODE: ${{ needs.preflight-gate.outputs.auth_mode }}
+          GH_REPO: ${{ github.repository }}
+          LOOM_TOKEN: ${{ secrets.LOOM_TOKEN }}
         run: |
           python3 - <<'PY'
           import os, subprocess, tomllib
@@ -72,11 +98,26 @@ jobs:
 
           shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
           dry = os.environ["DRY_RUN"] == "true"
+          auth_mode = os.environ.get("AUTH_MODE", "token")
+          gh_repo = os.environ["GH_REPO"]
+          rel_tag = os.environ["RELEASE_TAG"]
+          if not dry and auth_mode == "token" and not os.environ.get("LOOM_TOKEN"):
+              raise SystemExit("LOOM_TOKEN secret is not set")
+
           dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "knot"]
           for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
-              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
+              if dry:
+                  cmd = ["loom", "publish", "--strict-classes", "--dry-run", "--json"]
+              else:
+                  cmd = ["loom", "publish", "--github", "--repo", gh_repo, "--tag", rel_tag, "--subdir", d.name, "--strict-classes", "--json"]
+                  if auth_mode == "oidc":
+                      cmd.append("--oidc")
               res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
               if res.returncode != 0:
+                  combined = (res.stdout + "\n" + res.stderr).lower()
+                  if "already exists" in combined or "already listed" in combined:
+                      print(f"SKIP {d.name}: already listed")
+                      continue
                   raise SystemExit(f"KNOT PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
           PY
 
@@ -102,6 +143,10 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: 4
           DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.preflight-gate.outputs.release_tag }}
+          AUTH_MODE: ${{ needs.preflight-gate.outputs.auth_mode }}
+          GH_REPO: ${{ github.repository }}
+          LOOM_TOKEN: ${{ secrets.LOOM_TOKEN }}
         run: |
           python3 - <<'PY'
           import os, subprocess, tomllib
@@ -109,11 +154,26 @@ jobs:
 
           shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
           dry = os.environ["DRY_RUN"] == "true"
+          auth_mode = os.environ.get("AUTH_MODE", "token")
+          gh_repo = os.environ["GH_REPO"]
+          rel_tag = os.environ["RELEASE_TAG"]
+          if not dry and auth_mode == "token" and not os.environ.get("LOOM_TOKEN"):
+              raise SystemExit("LOOM_TOKEN secret is not set")
+
           dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "strand"]
           for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
-              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
+              if dry:
+                  cmd = ["loom", "publish", "--strict-classes", "--dry-run", "--json"]
+              else:
+                  cmd = ["loom", "publish", "--github", "--repo", gh_repo, "--tag", rel_tag, "--subdir", d.name, "--strict-classes", "--json"]
+                  if auth_mode == "oidc":
+                      cmd.append("--oidc")
               res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
               if res.returncode != 0:
+                  combined = (res.stdout + "\n" + res.stderr).lower()
+                  if "already exists" in combined or "already listed" in combined:
+                      print(f"SKIP {d.name}: already listed")
+                      continue
                   raise SystemExit(f"STRAND PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
           PY
 
@@ -139,6 +199,10 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: 6
           DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
+          RELEASE_TAG: ${{ needs.preflight-gate.outputs.release_tag }}
+          AUTH_MODE: ${{ needs.preflight-gate.outputs.auth_mode }}
+          GH_REPO: ${{ github.repository }}
+          LOOM_TOKEN: ${{ secrets.LOOM_TOKEN }}
         run: |
           python3 - <<'PY'
           import os, subprocess, tomllib
@@ -146,11 +210,26 @@ jobs:
 
           shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
           dry = os.environ["DRY_RUN"] == "true"
+          auth_mode = os.environ.get("AUTH_MODE", "token")
+          gh_repo = os.environ["GH_REPO"]
+          rel_tag = os.environ["RELEASE_TAG"]
+          if not dry and auth_mode == "token" and not os.environ.get("LOOM_TOKEN"):
+              raise SystemExit("LOOM_TOKEN secret is not set")
+
           dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "weave"]
           for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
-              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
+              if dry:
+                  cmd = ["loom", "publish", "--strict-classes", "--dry-run", "--json"]
+              else:
+                  cmd = ["loom", "publish", "--github", "--repo", gh_repo, "--tag", rel_tag, "--subdir", d.name, "--strict-classes", "--json"]
+                  if auth_mode == "oidc":
+                      cmd.append("--oidc")
               res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
               if res.returncode != 0:
+                  combined = (res.stdout + "\n" + res.stderr).lower()
+                  if "already exists" in combined or "already listed" in combined:
+                      print(f"SKIP {d.name}: already listed")
+                      continue
                   raise SystemExit(f"WEAVE PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
           PY
 
@@ -163,10 +242,12 @@ jobs:
       - name: Write success summary
         env:
           DRY: ${{ needs.preflight-gate.outputs.dry_run }}
+          TAG: ${{ needs.preflight-gate.outputs.release_tag }}
+          AUTH: ${{ needs.preflight-gate.outputs.auth_mode }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## Loom Publish Completed (200/200)
-          - Mode: \`dry_run=$DRY\`
+          - Mode: \`dry_run=$DRY\` · Auth: \`$AUTH\` · Tag: \`$TAG\`
           - Stages: \`publish-knots\` -> \`publish-strands\` -> \`publish-weaves\` all succeeded.
           EOF
 

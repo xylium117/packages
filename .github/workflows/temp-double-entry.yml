@@ -8,6 +8,19 @@ on:
         required: false
         default: true
         type: boolean
+      tag:
+        description: "Release tag to publish from (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+        type: string
+      auth_mode:
+        description: "Authentication mode (token uses LOOM_TOKEN secret; oidc uses keyless GitHub OIDC)"
+        required: false
+        default: "token"
+        type: choice
+        options:
+          - token
+          - oidc
   push:
     branches: [main]
     paths:
@@ -78,9 +91,19 @@ jobs:
         working-directory: double-entry
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || true }}
+          RELEASE_TAG: ${{ inputs.tag || 'v1.0.0' }}
+          AUTH_MODE: ${{ inputs.auth_mode || 'token' }}
+          GH_REPO: ${{ github.repository }}
+          LOOM_TOKEN: ${{ secrets.LOOM_TOKEN }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             loom publish --strict-classes --dry-run --json
+          elif [ "$AUTH_MODE" = "oidc" ]; then
+            loom publish --github --repo "$GH_REPO" --tag "$RELEASE_TAG" --subdir double-entry --strict-classes --oidc --json
           else
-            loom publish --strict-classes --oidc --json
+            if [ -z "$LOOM_TOKEN" ]; then
+              echo "LOOM_TOKEN secret is not set" >&2
+              exit 1
+            fi
+            loom publish --github --repo "$GH_REPO" --tag "$RELEASE_TAG" --subdir double-entry --strict-classes --json
           fi
