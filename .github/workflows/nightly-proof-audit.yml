@@ -22,6 +22,7 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Run --verify --cegar on shard ${{ matrix.shard }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -53,6 +54,7 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Install Veyll (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -60,6 +62,7 @@ jobs:
           $env:VEYLL_NO_LOOM = "1"
           irm https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.ps1 | iex
           "$env:USERPROFILE\.veyll\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VEYLL_STD_PATH=$env:USERPROFILE\.veyll\std" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Run representative Knot/Strand/Weave trace verification
         run: |
           veyl run --save-trace /tmp/de.vyltrace double-entry/src/lib.vyl || veyl run --save-trace de.vyltrace double-entry/src/lib.vyl
@@ -74,6 +77,7 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Verify veyl doc (md + html) on sample Knot, Strand, Weave
         run: |
           for pkg in double-entry temporal-map ledger; do

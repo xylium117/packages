@@ -56,6 +56,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Canonical pack (Knots)
         run: |
           python3 - <<'PY'
@@ -82,6 +83,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Canonical pack (Strands)
         run: |
           python3 - <<'PY'
@@ -108,6 +110,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Canonical pack (Weaves)
         run: |
           python3 - <<'PY'

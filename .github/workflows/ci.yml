@@ -97,6 +97,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Verify Knot shard ${{ matrix.shard }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -150,6 +151,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Verify Strand shard ${{ matrix.shard }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -203,6 +205,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Verify Weave shard ${{ matrix.shard }}
         env:
           SHARD: ${{ matrix.shard }}
@@ -248,6 +251,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
       - name: Run veyl audit & validate .vylproof receipts
         env:
           SELECTED_JSON: ${{ needs.plan-and-lint.outputs.changed_slugs }}
