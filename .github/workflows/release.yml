@@ -1,0 +1,47 @@
+name: Release Tag Validation & Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-artifacts:
+    name: Validate Manifest & Upload Release Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate PRE_PUBLISH_MANIFEST.json
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          m = json.loads(Path("PRE_PUBLISH_MANIFEST.json").read_text(encoding="utf-8"))
+          assert m["totals"]["all"] == 200, m["totals"]
+          assert m["totals"]["publish_ready"] == 200, m["totals"]
+          assert m["totals"]["knot"]["ready"] == 52
+          assert m["totals"]["strand"]["ready"] == 66
+          assert m["totals"]["weave"]["ready"] == 82
+          print("PRE_PUBLISH_MANIFEST validated: 200/200 publish_ready")
+          PY
+
+      - name: Attach manifest & report to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md --clobber
+          else
+            gh release create "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md \
+              --title "$TAG — Veyll Loom Ecosystem (200 Verified Packages)" \
+              --notes "Verified release of all 200 Veyll Loom packages (52 Knots, 66 Strands, 82 Weaves) with .vylproof receipts and canonical .vylpkg archives."
+          fi

@@ -1,0 +1,55 @@
+name: CI Verification (All 200 Packages)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-packages:
+    name: Verify Knots, Strands & Weaves
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Veyll & Loom toolchains
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+
+      - name: Verify all 200 packages (knot -> strand -> weave)
+        run: |
+          python3 - <<'PY'
+          import subprocess, tomllib
+          from pathlib import Path
+
+          root = Path(".")
+          pkgs = []
+          for d in sorted(root.iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  cls = data.get("package", {}).get("class", "weave")
+                  order = {"knot": 0, "strand": 1, "weave": 2}.get(cls, 3)
+                  pkgs.append((order, d.name, d))
+          pkgs.sort(key=lambda x: (x[0], x[1]))
+          assert len(pkgs) == 200, f"Expected 200 packages, found {len(pkgs)}"
+
+          for _, slug, d in pkgs:
+              for cmd in [
+                  ["veyl", "fmt", "--check", "src/lib.vyl"],
+                  ["veyl", "check", "--timeline=all", "--verify", "src/lib.vyl"],
+                  ["veyl", "test", "."],
+                  ["loom", "check", "--strict-classes"],
+                  ["veyl", "audit", "--security", "--json", "."],
+              ]:
+                  res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+                  if res.returncode != 0:
+                      raise SystemExit(f"FAILED {slug} {cmd}:\n{res.stdout}\n{res.stderr}")
+          print(f"CI_VERIFIED_OK total={len(pkgs)}")
+          PY

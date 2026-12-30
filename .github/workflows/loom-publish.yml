@@ -1,0 +1,61 @@
+name: Loom Registry Publish (OIDC)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run loom publish with --dry-run"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish-loom:
+    name: Publish 200 Packages to Loom Registry
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Veyll & Loom toolchains
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+
+      - name: Publish packages in dependency order (knot -> strand -> weave)
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          dry = os.environ.get("DRY_RUN", "false").lower() == "true"
+          root = Path(".")
+          pkgs = []
+          for d in sorted(root.iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  cls = data.get("package", {}).get("class", "weave")
+                  order = {"knot": 0, "strand": 1, "weave": 2}.get(cls, 3)
+                  pkgs.append((order, d.name, d))
+          pkgs.sort(key=lambda x: (x[0], x[1]))
+
+          for _, slug, d in pkgs:
+              cmd = ["loom", "publish", "--strict-classes", "--json"]
+              if dry:
+                  cmd.append("--dry-run")
+              else:
+                  cmd.append("--oidc")
+              res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"PUBLISH FAILED {slug}:\n{res.stdout}\n{res.stderr}")
+          print(f"LOOM_PUBLISH_DONE total={len(pkgs)} dry_run={dry}")
+          PY
