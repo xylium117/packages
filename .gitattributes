@@ -1,0 +1,20 @@
+# Enforce LF line endings across all Veyll sources, proofs, and manifests
+* text=auto eol=lf
+
+*.vyl text eol=lf
+*.vyltest text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.vylproof text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+.vylignore text eol=lf
+.gitignore text eol=lf
+.gitmessage text eol=lf
+.gitattributes text eol=lf
+LICENSE-MIT text eol=lf
+LICENSE-APACHE text eol=lf
+
+# Binary archives
+*.vylpkg binary
+*.vyltrace binary

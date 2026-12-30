@@ -1,0 +1,11 @@
+# <type>(<scope>): <short summary>
+# Types: feat | fix | docs | proof | chore | refactor
+# Scopes: knot | strand | weave | <pkg-slug> | repo
+
+# Body: explain what invariant, proof, or package change was made and why.
+
+# Verification checklist:
+# - [ ] veyl check --timeline=all --verify src/lib.vyl
+# - [ ] veyl test .
+# - [ ] loom check --strict-classes
+# - [ ] loom pack --with-proofs
