@@ -1,4 +1,4 @@
-name: CI Branched Verification DAG
+name: CI
 
 on:
   push:
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   plan-and-lint:
-    name: Plan Scope & Lint Manifests
+    name: Plan
     runs-on: ubuntu-latest
     outputs:
       has_knots: ${{ steps.plan.outputs.has_knots }}
@@ -81,7 +81,7 @@ jobs:
           FORCE_FULL: ${{ inputs.force_full || 'false' }}
 
   verify-knots:
-    name: Verify Knots (Shard ${{ matrix.shard }}/4)
+    name: Knots (${{ matrix.shard }}/4)
     needs: plan-and-lint
     if: needs.plan-and-lint.outputs.has_knots == 'true'
     runs-on: ubuntu-latest
@@ -132,7 +132,7 @@ jobs:
           PY
 
   verify-strands:
-    name: Verify Strands (Shard ${{ matrix.shard }}/4)
+    name: Strands (${{ matrix.shard }}/4)
     needs: [plan-and-lint, verify-knots]
     if: |
       always() &&
@@ -186,7 +186,7 @@ jobs:
           PY
 
   verify-weaves:
-    name: Verify Weaves (Shard ${{ matrix.shard }}/6)
+    name: Weaves (${{ matrix.shard }}/6)
     needs: [plan-and-lint, verify-strands]
     if: |
       always() &&
@@ -240,7 +240,7 @@ jobs:
           PY
 
   security-and-proofs:
-    name: Security Audit & .vylproof Attestation Check
+    name: Security
     needs: plan-and-lint
     runs-on: ubuntu-latest
     steps:
@@ -274,7 +274,7 @@ jobs:
           PY
 
   ci-gate:
-    name: CI Fan-In Gate
+    name: Gate
     needs: [verify-knots, verify-strands, verify-weaves, security-and-proofs]
     if: always()
     runs-on: ubuntu-latest

@@ -1,4 +1,4 @@
-name: Loom Staged OIDC Publish DAG
+name: Publish
 
 on:
   release:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   preflight-gate:
-    name: Preflight Dry-Run Gate
+    name: Preflight
     runs-on: ubuntu-latest
     outputs:
       dry_run: ${{ steps.mode.outputs.dry_run }}
@@ -44,7 +44,7 @@ jobs:
           loom publish --manifest-dir double-entry --dry-run --strict-classes --json
 
   publish-knots:
-    name: Publish Knots (Shard ${{ matrix.shard }}/4)
+    name: Knots (${{ matrix.shard }}/4)
     needs: preflight-gate
     runs-on: ubuntu-latest
     strategy:
@@ -81,7 +81,7 @@ jobs:
           PY
 
   publish-strands:
-    name: Publish Strands (Shard ${{ matrix.shard }}/4)
+    name: Strands (${{ matrix.shard }}/4)
     needs: [preflight-gate, publish-knots]
     runs-on: ubuntu-latest
     strategy:
@@ -118,7 +118,7 @@ jobs:
           PY
 
   publish-weaves:
-    name: Publish Weaves (Shard ${{ matrix.shard }}/6)
+    name: Weaves (${{ matrix.shard }}/6)
     needs: [preflight-gate, publish-strands]
     runs-on: ubuntu-latest
     strategy:
@@ -155,7 +155,7 @@ jobs:
           PY
 
   post-publish-verify:
-    name: Post-Publish Verification Summary
+    name: Summary
     needs: [preflight-gate, publish-knots, publish-strands, publish-weaves]
     if: success()
     runs-on: ubuntu-latest
@@ -171,7 +171,7 @@ jobs:
           EOF
 
   notify-failure:
-    name: Publish Failure Diagnostics
+    name: Failure
     needs: [preflight-gate, publish-knots, publish-strands, publish-weaves]
     if: failure()
     runs-on: ubuntu-latest

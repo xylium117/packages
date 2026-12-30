@@ -1,4 +1,4 @@
-name: Nightly Proof, Cross-OS Determinism & Docs Audit
+name: Nightly
 
 on:
   schedule:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   smt-cegar-audit:
-    name: Deep SMT + CEGAR Audit (Shard ${{ matrix.shard }}/4)
+    name: SMT Audit (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -41,7 +41,7 @@ jobs:
           PY
 
   cross-os-determinism:
-    name: Cross-OS Determinism (${{ matrix.os }})
+    name: Determinism (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -69,7 +69,7 @@ jobs:
           veyl check --timeline=all ledger/src/lib.vyl
 
   docs-check:
-    name: Docs Generation Audit (md + html)
+    name: Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +88,7 @@ jobs:
           done
 
   nightly-summary:
-    name: Nightly Fan-In Summary
+    name: Summary
     needs: [smt-cegar-audit, cross-os-determinism, docs-check]
     if: always()
     runs-on: ubuntu-latest
