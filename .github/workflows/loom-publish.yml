@@ -25,7 +25,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Veyll & Loom
         run: |
-          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
       - name: Determine publish mode & run preflight checks
@@ -53,7 +54,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Loom
         run: |
-          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
       - name: Publish Knot shard ${{ matrix.shard }}
@@ -88,7 +90,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Loom
         run: |
-          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
       - name: Publish Strand shard ${{ matrix.shard }}
@@ -123,7 +126,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Loom
         run: |
-          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
       - name: Publish Weave shard ${{ matrix.shard }}
