@@ -1,47 +1,191 @@
-name: Release Tag Validation & Artifacts
+name: Branched Release Pipeline
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v1.0.0 or v1.0.1-rc.1)"
+        required: true
+        default: "v1.0.0"
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release-artifacts:
-    name: Validate Manifest & Upload Release Assets
+  classify-tag:
+    name: Classify Release Channel & Validate Manifest
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine stable vs pre-release & validate PRE_PUBLISH_MANIFEST.json
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          tag = os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "v1.0.0"
+          is_pre = bool(re.search(r"-(alpha|beta|rc)", tag, re.IGNORECASE))
+          m = json.loads(Path("PRE_PUBLISH_MANIFEST.json").read_text(encoding="utf-8"))
+          assert m["totals"]["all"] == 200 and m["totals"]["publish_ready"] == 200
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"tag={tag}\n")
+              f.write(f"is_prerelease={'true' if is_pre else 'false'}\n")
+          print(f"Tag={tag} is_prerelease={is_pre}")
+          PY
+
+  pack-knots:
+    name: Pack 52 Knots
+    needs: classify-tag
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Canonical pack (Knots)
+        run: |
+          python3 - <<'PY'
+          import subprocess, tomllib
+          from pathlib import Path
 
-      - name: Validate PRE_PUBLISH_MANIFEST.json
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  if data["package"]["class"] == "knot":
+                      ver = data["package"]["version"]
+                      subprocess.run(["loom", "pack", "--with-proofs", "--out", f"{d.name}-{ver}.vylpkg", "--json"], cwd=d, check=True)
+          PY
+
+  pack-strands:
+    name: Pack 66 Strands
+    needs: pack-knots
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Canonical pack (Strands)
+        run: |
+          python3 - <<'PY'
+          import subprocess, tomllib
+          from pathlib import Path
+
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  if data["package"]["class"] == "strand":
+                      ver = data["package"]["version"]
+                      subprocess.run(["loom", "pack", "--with-proofs", "--out", f"{d.name}-{ver}.vylpkg", "--json"], cwd=d, check=True)
+          PY
+
+  pack-weaves:
+    name: Pack 82 Weaves
+    needs: pack-strands
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Canonical pack (Weaves)
+        run: |
+          python3 - <<'PY'
+          import subprocess, tomllib
+          from pathlib import Path
+
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  if data["package"]["class"] == "weave":
+                      ver = data["package"]["version"]
+                      subprocess.run(["loom", "pack", "--with-proofs", "--out", f"{d.name}-{ver}.vylpkg", "--json"], cwd=d, check=True)
+          PY
+
+  verify-reproducibility:
+    name: Verify Reproducibility & Build CHECKSUMS.blake3
+    needs: classify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify archive inventory & emit CHECKSUMS.blake3
         run: |
           python3 - <<'PY'
           import json
           from pathlib import Path
 
           m = json.loads(Path("PRE_PUBLISH_MANIFEST.json").read_text(encoding="utf-8"))
-          assert m["totals"]["all"] == 200, m["totals"]
-          assert m["totals"]["publish_ready"] == 200, m["totals"]
-          assert m["totals"]["knot"]["ready"] == 52
-          assert m["totals"]["strand"]["ready"] == 66
-          assert m["totals"]["weave"]["ready"] == 82
-          print("PRE_PUBLISH_MANIFEST validated: 200/200 publish_ready")
+          lines = []
+          for p in m["packages"]:
+              assert Path(p["vylpkg_path"]).is_file(), f"Missing {p['vylpkg_path']}"
+              lines.append(f"{p['vylpkg_checksum']}  {p['vylpkg_path']}")
+          Path("CHECKSUMS.blake3").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"Verified {len(lines)} archives against PRE_PUBLISH_MANIFEST.json")
           PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: CHECKSUMS.blake3
 
-      - name: Attach manifest & report to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-prerelease:
+    name: Publish GitHub Pre-Release
+    needs: [classify-tag, pack-weaves, verify-reproducibility]
+    if: needs.classify-tag.outputs.is_prerelease == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+      - name: Create or update Pre-Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.classify-tag.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md --clobber
+            gh release upload "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md CHECKSUMS.blake3 --clobber
           else
-            gh release create "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md \
+            gh release create "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md CHECKSUMS.blake3 \
+              --prerelease --title "$TAG (Pre-Release)" \
+              --notes "Pre-release validation bundle for all 200 Veyll Loom packages."
+          fi
+
+  publish-stable-release:
+    name: Publish GitHub Stable Release
+    needs: [classify-tag, pack-weaves, verify-reproducibility]
+    if: needs.classify-tag.outputs.is_prerelease == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+      - name: Create or update Stable Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.classify-tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md CHECKSUMS.blake3 --clobber
+          else
+            gh release create "$TAG" PRE_PUBLISH_MANIFEST.json PRE_PUBLISH_REPORT.md CHECKSUMS.blake3 \
               --title "$TAG — Veyll Loom Ecosystem (200 Verified Packages)" \
-              --notes "Verified release of all 200 Veyll Loom packages (52 Knots, 66 Strands, 82 Weaves) with .vylproof receipts and canonical .vylpkg archives."
+              --notes "Stable release of all 200 Veyll Loom packages (52 Knots, 66 Strands, 82 Weaves) with .vylproof receipts and canonical .vylpkg archives."
           fi

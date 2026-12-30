@@ -1,0 +1,109 @@
+name: Nightly Proof, Cross-OS Determinism & Docs Audit
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smt-cegar-audit:
+    name: Deep SMT + CEGAR Audit (Shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+      - name: Run --verify --cegar on shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+
+          shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
+          dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file()]
+          for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
+              res = subprocess.run(["veyl", "check", "--timeline=all", "--verify", "--cegar", "src/lib.vyl"], cwd=d, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"CEGAR FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
+          PY
+
+  cross-os-determinism:
+    name: Cross-OS Determinism (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+      - name: Install Veyll (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://veyll-lang.github.io/install.ps1 | iex
+          "$env:USERPROFILE\.veyll\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Run representative Knot/Strand/Weave trace verification
+        run: |
+          veyl run --save-trace /tmp/de.vyltrace double-entry/src/lib.vyl || veyl run --save-trace de.vyltrace double-entry/src/lib.vyl
+          veyl check --timeline=all ledger/src/lib.vyl
+
+  docs-check:
+    name: Docs Generation Audit (md + html)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+      - name: Verify veyl doc (md + html) on sample Knot, Strand, Weave
+        run: |
+          for pkg in double-entry temporal-map ledger; do
+            veyl doc --format md "$pkg/src/lib.vyl" -o "/tmp/$pkg.md"
+            veyl doc --format html "$pkg/src/lib.vyl" -o "/tmp/$pkg.html"
+            test -s "/tmp/$pkg.md"
+            test -s "/tmp/$pkg.html"
+          done
+
+  nightly-summary:
+    name: Nightly Fan-In Summary
+    needs: [smt-cegar-audit, cross-os-determinism, docs-check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report nightly results
+        env:
+          R_SMT: ${{ needs.smt-cegar-audit.result }}
+          R_OS: ${{ needs.cross-os-determinism.result }}
+          R_DOC: ${{ needs.docs-check.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Nightly Deep Verification Summary
+          | Check | Result |
+          |---|---|
+          | `smt-cegar-audit` (4 shards) | \`$R_SMT\` |
+          | `cross-os-determinism` (Linux/Win/macOS) | \`$R_OS\` |
+          | `docs-check` (`md` + `html`) | \`$R_DOC\` |
+          EOF
+          for r in "$R_SMT" "$R_OS" "$R_DOC"; do
+            if [ "$r" != "success" ]; then
+              exit 1
+            fi
+          done

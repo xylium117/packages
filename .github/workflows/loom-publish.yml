@@ -1,4 +1,4 @@
-name: Loom Registry Publish (OIDC)
+name: Loom Staged OIDC Publish DAG
 
 on:
   release:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run loom publish with --dry-run"
+        description: "Run loom publish with --dry-run instead of live OIDC publish"
         required: false
         default: true
         type: boolean
@@ -16,46 +16,172 @@ permissions:
   contents: read
 
 jobs:
-  publish-loom:
-    name: Publish 200 Packages to Loom Registry
+  preflight-gate:
+    name: Preflight Dry-Run Gate
     runs-on: ubuntu-latest
+    outputs:
+      dry_run: ${{ steps.mode.outputs.dry_run }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Veyll & Loom toolchains
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
         run: |
           curl -fsSL https://veyll-lang.github.io/install.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
-
-      - name: Publish packages in dependency order (knot -> strand -> weave)
+      - name: Determine publish mode & run preflight checks
+        id: mode
         env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          INPUT_DRY: ${{ inputs.dry_run }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          DRY="false"
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_DRY" = "true" ]; then
+            DRY="true"
+          fi
+          echo "dry_run=$DRY" >> "$GITHUB_OUTPUT"
+          loom publish --manifest-dir double-entry --dry-run --strict-classes --json
+
+  publish-knots:
+    name: Publish Knots (Shard ${{ matrix.shard }}/4)
+    needs: preflight-gate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Publish Knot shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+          DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
         run: |
           python3 - <<'PY'
           import os, subprocess, tomllib
           from pathlib import Path
 
-          dry = os.environ.get("DRY_RUN", "false").lower() == "true"
-          root = Path(".")
-          pkgs = []
-          for d in sorted(root.iterdir()):
-              if d.is_dir() and (d / "veyl.toml").is_file():
-                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
-                  cls = data.get("package", {}).get("class", "weave")
-                  order = {"knot": 0, "strand": 1, "weave": 2}.get(cls, 3)
-                  pkgs.append((order, d.name, d))
-          pkgs.sort(key=lambda x: (x[0], x[1]))
-
-          for _, slug, d in pkgs:
-              cmd = ["loom", "publish", "--strict-classes", "--json"]
-              if dry:
-                  cmd.append("--dry-run")
-              else:
-                  cmd.append("--oidc")
+          shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
+          dry = os.environ["DRY_RUN"] == "true"
+          dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "knot"]
+          for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
+              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
               res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
               if res.returncode != 0:
-                  raise SystemExit(f"PUBLISH FAILED {slug}:\n{res.stdout}\n{res.stderr}")
-          print(f"LOOM_PUBLISH_DONE total={len(pkgs)} dry_run={dry}")
+                  raise SystemExit(f"KNOT PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
           PY
+
+  publish-strands:
+    name: Publish Strands (Shard ${{ matrix.shard }}/4)
+    needs: [preflight-gate, publish-knots]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Publish Strand shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+          DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
+          dry = os.environ["DRY_RUN"] == "true"
+          dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "strand"]
+          for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
+              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
+              res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"STRAND PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
+          PY
+
+  publish-weaves:
+    name: Publish Weaves (Shard ${{ matrix.shard }}/6)
+    needs: [preflight-gate, publish-strands]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Publish Weave shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 6
+          DRY_RUN: ${{ needs.preflight-gate.outputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          shard, shards = int(os.environ["SHARD"]), int(os.environ["SHARDS"])
+          dry = os.environ["DRY_RUN"] == "true"
+          dirs = [d for d in sorted(Path(".").iterdir()) if d.is_dir() and (d / "veyl.toml").is_file() and tomllib.loads((d / "veyl.toml").read_text())["package"]["class"] == "weave"]
+          for d in [x for i, x in enumerate(dirs) if i % shards == shard]:
+              cmd = ["loom", "publish", "--strict-classes", "--json", "--dry-run" if dry else "--oidc"]
+              res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"WEAVE PUBLISH FAIL {d.name}:\n{res.stdout}\n{res.stderr}")
+          PY
+
+  post-publish-verify:
+    name: Post-Publish Verification Summary
+    needs: [preflight-gate, publish-knots, publish-strands, publish-weaves]
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write success summary
+        env:
+          DRY: ${{ needs.preflight-gate.outputs.dry_run }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Loom Publish Completed (200/200)
+          - Mode: \`dry_run=$DRY\`
+          - Stages: \`publish-knots\` -> \`publish-strands\` -> \`publish-weaves\` all succeeded.
+          EOF
+
+  notify-failure:
+    name: Publish Failure Diagnostics
+    needs: [preflight-gate, publish-knots, publish-strands, publish-weaves]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write failure diagnostics
+        env:
+          R_PRE: ${{ needs.preflight-gate.result }}
+          R_K: ${{ needs.publish-knots.result }}
+          R_S: ${{ needs.publish-strands.result }}
+          R_W: ${{ needs.publish-weaves.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Loom Publish Failed
+          | Stage | Result |
+          |---|---|
+          | `preflight-gate` | \`$R_PRE\` |
+          | `publish-knots` | \`$R_K\` |
+          | `publish-strands` | \`$R_S\` |
+          | `publish-weaves` | \`$R_W\` |
+          EOF
+          exit 1

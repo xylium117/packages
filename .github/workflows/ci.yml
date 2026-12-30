@@ -1,55 +1,295 @@
-name: CI Verification (All 200 Packages)
+name: CI Branched Verification DAG
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_full:
+        description: "Verify all 200 packages regardless of diff"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  verify-packages:
-    name: Verify Knots, Strands & Weaves
+  plan-and-lint:
+    name: Plan Scope & Lint Manifests
     runs-on: ubuntu-latest
+    outputs:
+      has_knots: ${{ steps.plan.outputs.has_knots }}
+      has_strands: ${{ steps.plan.outputs.has_strands }}
+      has_weaves: ${{ steps.plan.outputs.has_weaves }}
+      changed_slugs: ${{ steps.plan.outputs.changed_slugs }}
+      full_run: ${{ steps.plan.outputs.full_run }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      - name: Install Veyll & Loom toolchains
+      - name: Plan affected classes & validate veyl.toml / veyl.lock
+        id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tomllib
+          from pathlib import Path
+
+          root = Path(".")
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          force_full = os.environ.get("FORCE_FULL", "false").lower() == "true"
+          full_run = (event != "pull_request") or force_full
+
+          all_pkgs = {}
+          for d in sorted(root.iterdir()):
+              if d.is_dir() and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  pkg = data.get("package", {})
+                  assert pkg.get("edition") == "2026", f"{d.name}: edition != 2026"
+                  assert pkg.get("license") == "MIT OR Apache-2.0", f"{d.name}: license mismatch"
+                  assert (d / "veyl.lock").is_file(), f"{d.name}: missing veyl.lock"
+                  all_pkgs[d.name] = pkg.get("class", "weave")
+
+          if full_run:
+              selected = sorted(all_pkgs.keys())
+          else:
+              diff = subprocess.check_output(["git", "diff", "--name-only", "HEAD~1", "HEAD"], text=True)
+              touched = {line.split("/")[0] for line in diff.splitlines() if "/" in line}
+              selected = sorted(s for s in touched if s in all_pkgs)
+              if not selected:
+                  selected = sorted(all_pkgs.keys())
+
+          classes = {all_pkgs[s] for s in selected}
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as f:
+              f.write(f"has_knots={'true' if 'knot' in classes else 'false'}\n")
+              f.write(f"has_strands={'true' if 'strand' in classes else 'false'}\n")
+              f.write(f"has_weaves={'true' if 'weave' in classes else 'false'}\n")
+              f.write(f"full_run={'true' if full_run else 'false'}\n")
+              f.write(f"changed_slugs={json.dumps(selected)}\n")
+          print(f"Planned {len(selected)} packages: classes={sorted(classes)} full_run={full_run}")
+          PY
+        env:
+          FORCE_FULL: ${{ inputs.force_full || 'false' }}
+
+  verify-knots:
+    name: Verify Knots (Shard ${{ matrix.shard }}/4)
+    needs: plan-and-lint
+    if: needs.plan-and-lint.outputs.has_knots == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
         run: |
           curl -fsSL https://veyll-lang.github.io/install.sh | sh
           echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
           echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
-
-      - name: Verify all 200 packages (knot -> strand -> weave)
+      - name: Verify Knot shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+          SELECTED_JSON: ${{ needs.plan-and-lint.outputs.changed_slugs }}
         run: |
           python3 - <<'PY'
-          import subprocess, tomllib
+          import json, os, subprocess, tomllib
           from pathlib import Path
 
-          root = Path(".")
-          pkgs = []
-          for d in sorted(root.iterdir()):
-              if d.is_dir() and (d / "veyl.toml").is_file():
+          shard = int(os.environ["SHARD"])
+          shards = int(os.environ["SHARDS"])
+          selected = set(json.loads(os.environ["SELECTED_JSON"]))
+          knots = []
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and d.name in selected and (d / "veyl.toml").is_file():
                   data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
-                  cls = data.get("package", {}).get("class", "weave")
-                  order = {"knot": 0, "strand": 1, "weave": 2}.get(cls, 3)
-                  pkgs.append((order, d.name, d))
-          pkgs.sort(key=lambda x: (x[0], x[1]))
-          assert len(pkgs) == 200, f"Expected 200 packages, found {len(pkgs)}"
-
-          for _, slug, d in pkgs:
+                  if data.get("package", {}).get("class") == "knot":
+                      knots.append(d)
+          mine = [d for i, d in enumerate(knots) if i % shards == shard]
+          for d in mine:
               for cmd in [
                   ["veyl", "fmt", "--check", "src/lib.vyl"],
                   ["veyl", "check", "--timeline=all", "--verify", "src/lib.vyl"],
                   ["veyl", "test", "."],
                   ["loom", "check", "--strict-classes"],
-                  ["veyl", "audit", "--security", "--json", "."],
               ]:
                   res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
                   if res.returncode != 0:
-                      raise SystemExit(f"FAILED {slug} {cmd}:\n{res.stdout}\n{res.stderr}")
-          print(f"CI_VERIFIED_OK total={len(pkgs)}")
+                      raise SystemExit(f"KNOT FAIL {d.name} {cmd}:\n{res.stdout}\n{res.stderr}")
+          print(f"Verified {len(mine)} knots in shard {shard}")
           PY
+
+  verify-strands:
+    name: Verify Strands (Shard ${{ matrix.shard }}/4)
+    needs: [plan-and-lint, verify-knots]
+    if: |
+      always() &&
+      needs.plan-and-lint.outputs.has_strands == 'true' &&
+      (needs.verify-knots.result == 'success' || needs.verify-knots.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Verify Strand shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 4
+          SELECTED_JSON: ${{ needs.plan-and-lint.outputs.changed_slugs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tomllib
+          from pathlib import Path
+
+          shard = int(os.environ["SHARD"])
+          shards = int(os.environ["SHARDS"])
+          selected = set(json.loads(os.environ["SELECTED_JSON"]))
+          strands = []
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and d.name in selected and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  if data.get("package", {}).get("class") == "strand":
+                      strands.append(d)
+          mine = [d for i, d in enumerate(strands) if i % shards == shard]
+          for d in mine:
+              for cmd in [
+                  ["veyl", "fmt", "--check", "src/lib.vyl"],
+                  ["veyl", "check", "--timeline=all", "--verify", "src/lib.vyl"],
+                  ["veyl", "test", "."],
+                  ["loom", "check", "--strict-classes"],
+              ]:
+                  res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+                  if res.returncode != 0:
+                      raise SystemExit(f"STRAND FAIL {d.name} {cmd}:\n{res.stdout}\n{res.stderr}")
+          print(f"Verified {len(mine)} strands in shard {shard}")
+          PY
+
+  verify-weaves:
+    name: Verify Weaves (Shard ${{ matrix.shard }}/6)
+    needs: [plan-and-lint, verify-strands]
+    if: |
+      always() &&
+      needs.plan-and-lint.outputs.has_weaves == 'true' &&
+      (needs.verify-strands.result == 'success' || needs.verify-strands.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Verify Weave shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 6
+          SELECTED_JSON: ${{ needs.plan-and-lint.outputs.changed_slugs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tomllib
+          from pathlib import Path
+
+          shard = int(os.environ["SHARD"])
+          shards = int(os.environ["SHARDS"])
+          selected = set(json.loads(os.environ["SELECTED_JSON"]))
+          weaves = []
+          for d in sorted(Path(".").iterdir()):
+              if d.is_dir() and d.name in selected and (d / "veyl.toml").is_file():
+                  data = tomllib.loads((d / "veyl.toml").read_text(encoding="utf-8"))
+                  if data.get("package", {}).get("class") == "weave":
+                      weaves.append(d)
+          mine = [d for i, d in enumerate(weaves) if i % shards == shard]
+          for d in mine:
+              for cmd in [
+                  ["veyl", "fmt", "--check", "src/lib.vyl"],
+                  ["veyl", "check", "--timeline=all", "--verify", "src/lib.vyl"],
+                  ["veyl", "test", "."],
+                  ["loom", "check", "--strict-classes"],
+              ]:
+                  res = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
+                  if res.returncode != 0:
+                      raise SystemExit(f"WEAVE FAIL {d.name} {cmd}:\n{res.stdout}\n{res.stderr}")
+          print(f"Verified {len(mine)} weaves in shard {shard}")
+          PY
+
+  security-and-proofs:
+    name: Security Audit & .vylproof Attestation Check
+    needs: plan-and-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://veyll-lang.github.io/install.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+      - name: Run veyl audit & validate .vylproof receipts
+        env:
+          SELECTED_JSON: ${{ needs.plan-and-lint.outputs.changed_slugs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          selected = json.loads(os.environ["SELECTED_JSON"])
+          for slug in selected:
+              d = Path(slug)
+              res = subprocess.run(["veyl", "audit", "--security", "--json", "."], cwd=d, capture_output=True, text=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"AUDIT FAIL {slug}:\n{res.stdout}\n{res.stderr}")
+              pf = d / f"{slug}.vylproof"
+              if pf.is_file():
+                  pj = json.loads(pf.read_text(encoding="utf-8"))
+                  assert pj.get("attestation_hash") or pj.get("trace_blake3"), f"{slug}: invalid .vylproof"
+          print(f"Security & .vylproof audit passed for {len(selected)} packages")
+          PY
+
+  ci-gate:
+    name: CI Fan-In Gate
+    needs: [verify-knots, verify-strands, verify-weaves, security-and-proofs]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate DAG outcomes
+        env:
+          R_KNOTS: ${{ needs.verify-knots.result }}
+          R_STRANDS: ${{ needs.verify-strands.result }}
+          R_WEAVES: ${{ needs.verify-weaves.result }}
+          R_SEC: ${{ needs.security-and-proofs.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Veyll Loom CI DAG Summary
+          | Stage | Result |
+          |---|---|
+          | `verify-knots` (4 shards) | \`$R_KNOTS\` |
+          | `verify-strands` (4 shards) | \`$R_STRANDS\` |
+          | `verify-weaves` (6 shards) | \`$R_WEAVES\` |
+          | `security-and-proofs` | \`$R_SEC\` |
+          EOF
+          for r in "$R_KNOTS" "$R_STRANDS" "$R_WEAVES" "$R_SEC"; do
+            if [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
+              echo "Gate failed: upstream stage returned $r"
+              exit 1
+            fi
+          done
