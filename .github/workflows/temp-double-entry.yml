@@ -1,0 +1,86 @@
+name: Temp Double Entry
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run loom publish with --dry-run"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - "double-entry/**"
+      - ".github/workflows/temp-double-entry.yml"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
+      - name: Verify double-entry
+        working-directory: double-entry
+        run: |
+          veyl fmt --check src/lib.vyl
+          veyl check --timeline=all --verify src/lib.vyl
+          veyl test .
+          loom check --strict-classes
+          veyl audit --security --json .
+
+  pack-and-prove:
+    name: Pack & Proof
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
+      - name: Generate trace, proof & .vylpkg
+        working-directory: double-entry
+        run: |
+          veyl run --save-trace /tmp/double-entry.vyltrace src/lib.vyl
+          veyl-trace verify --json /tmp/double-entry.vyltrace
+          veyl-trace prove --timeline 1 --tick 0 --key Assets /tmp/double-entry.vyltrace -o double-entry.vylproof
+          loom pack --with-proofs --out double-entry-1.0.0.vylpkg --json
+
+  publish:
+    name: Publish
+    needs: pack-and-prove
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Veyll & Loom
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/veyll/main/scripts/veylup.sh | VEYLL_NO_LOOM=1 sh -s -- --no-loom
+          curl -fsSL https://raw.githubusercontent.com/veyll-lang/loom/main/scripts/loomup.sh | sh
+          echo "$HOME/.veyll/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.loom/bin" >> "$GITHUB_PATH"
+          echo "VEYLL_STD_PATH=$HOME/.veyll/std" >> "$GITHUB_ENV"
+      - name: Publish @veyll/double-entry
+        working-directory: double-entry
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || true }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            loom publish --strict-classes --dry-run --json
+          else
+            loom publish --strict-classes --oidc --json
+          fi
